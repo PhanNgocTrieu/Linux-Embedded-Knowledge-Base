@@ -76,6 +76,41 @@ for d in /sys/bus/usb/devices/[0-9]*-[0-9]*; do
 done
 ```
 
+## Where each field comes from
+
+`usb-devices` is a shell script, so every value it prints is a sysfs attribute you can also read directly — useful on targets without usbutils and in your own scripts:
+
+| usb-devices field | sysfs attribute (under `/sys/bus/usb/devices/<dev>/`) |
+|---|---|
+| `Bus`, `Dev#` | `busnum`, `devnum` |
+| `Lev`, `Port` | derived from the device name (`1-1.2` = bus 1, port 1, then port 2) and `devpath` |
+| `Spd` | `speed` (1.5, 12, 480, 5000, 10000, 20000) |
+| `MxCh` | `maxchild` (hubs only) |
+| `Ver`, `Cls`, `MxPS`, `#Cfgs` | `version`, `bDeviceClass`, `bMaxPacketSize0`, `bNumConfigurations` |
+| `Vendor`, `ProdID`, `Rev` | `idVendor`, `idProduct`, `bcdDevice` |
+| `S:` strings | `manufacturer`, `product`, `serial` |
+| `C:` `Cfg#`, `Atr`, `MxPwr` | `bConfigurationValue`, `bmAttributes`, `bMaxPower` |
+| `I:` interface lines | `<dev>:<cfg>.<if>/bInterfaceNumber`, `bAlternateSetting`, `bNumEndpoints`, `bInterfaceClass`, `driver` link |
+
+## Worked example: why is the device at Full Speed?
+
+```text
+T:  Bus=01 Lev=01 Prnt=01 Port=00 Cnt=01 Dev#=  7 Spd=12   MxCh= 0
+D:  Ver= 2.00 Cls=00(>ifc ) Sub=00 Prot=00 MxPS=64 #Cfgs=  1
+```
+
+`Ver=2.00` says the device *supports* USB 2.0, but `Spd=12` shows the link trained at Full Speed. High Speed is negotiated by the chirp handshake after reset; when it fails the device stays at 12 Mbit/s. Typical causes:
+
+1. The port is served by a companion (OHCI) controller only, or the EHCI/xHCI node is disabled in the device tree.
+2. Signal-quality problems: long or unshielded cable, missing PHY tuning (eye-diagram parameters in the PHY node), a USB 1.1 hub in between.
+3. A gadget whose UDC was limited with `max_speed` (configfs `max_speed` attribute or `maximum-speed` in the DT).
+
+```bash
+cat /sys/bus/usb/devices/1-1/speed          # 12
+dmesg | grep -E '1-1: (new|reset) '         # "new full-speed USB device" vs "new high-speed"
+lsusb -t                                    # which controller/bus the port belongs to
+```
+
 ## Common problems
 
 | Symptom | Cause |

@@ -94,6 +94,41 @@ for c in udc typec usb_role; do for d in /sys/class/$c/*; do [ -e "$d" ] && echo
 for d in /sys/bus/platform/devices/*; do [ -e $d/driver ] || echo "${d##*/}"; done | head
 ```
 
+## From kernel objects to files
+
+Each sysfs element is created by a specific kernel object, which tells you where to look in the source when an attribute behaves strangely:
+
+| In /sys | Kernel object | Created by |
+|---|---|---|
+| Directory under `devices/` | `struct device` (embeds a `kobject`) | `device_add()` — called by bus code, `device_create()`, platform/USB core |
+| Attribute file | `struct device_attribute` with `show()`/`store()` | `DEVICE_ATTR_RO/RW()` in an attribute group of the driver, class or bus |
+| `bus/<type>/` | `struct bus_type` | `bus_register()` (usb, platform, i2c, spi, pci) |
+| `bus/<type>/drivers/<name>/` | `struct device_driver` | `driver_register()` via `usb_register()`, `platform_driver_register()` |
+| `class/<name>/` | `struct class` | `class_register()` (net, tty, udc, typec, usb_role) |
+| `module/<name>/` | `struct module` | Module loader; `parameters/` from `module_param()` |
+
+A `show()` returns text for one value; reads larger than `PAGE_SIZE` are not supported (`sysfs_emit()` enforces this). That is why sysfs holds "one value per file", and why bulk data goes to debugfs, a character device or binary attributes.
+
+## From a device node to its sysfs directory
+
+```bash
+ls -l /dev/ttyACM0                     # crw-rw---- 1 root dialout 166, 0 ...
+readlink -f /sys/dev/char/166:0        # /sys/devices/.../1-1:1.0/tty/ttyACM0
+ls -l /dev/sda                         # brw-rw---- 8, 0
+readlink -f /sys/dev/block/8:0
+```
+
+`/sys/dev/{char,block}/MAJ:MIN` exists for every device node, so any `/dev` entry can be traced back to the controller, port and driver behind it.
+
+## Synthesizing events and checking ABI stability
+
+```bash
+echo change | sudo tee /sys/class/net/usb0/uevent     # resend a uevent (re-run udev rules)
+echo add    | sudo tee /sys/bus/usb/devices/1-1/uevent
+```
+
+The kernel documents attributes in `Documentation/ABI/`: `stable/` (guaranteed for at least two years), `testing/` (believed stable, may still change), `obsolete/` and `removed/`. Before building a product feature on an attribute, look it up there; `testing/sysfs-bus-usb` and `testing/sysfs-class-typec` cover most USB attributes used on this site.
+
 ## Common problems
 
 | Symptom | Cause |

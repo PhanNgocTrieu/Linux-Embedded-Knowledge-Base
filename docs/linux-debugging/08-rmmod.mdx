@@ -82,6 +82,44 @@ for i in $(seq 100); do sudo insmod demo_usb.ko && sudo rmmod demo_usb || break;
 echo scan | sudo tee /sys/kernel/debug/kmemleak; sudo cat /sys/kernel/debug/kmemleak
 ```
 
+## How the kernel tracks "in use"
+
+The reference count shown by `lsmod` is not magic: it is taken by code paths that would crash if the module disappeared.
+
+| Mechanism | Who takes the reference | Example |
+|---|---|---|
+| `.owner = THIS_MODULE` in `file_operations` | VFS, on every `open()` of the device node, released on last `close()` | `/dev/ttyACM0` open in a terminal pins `cdc_acm` |
+| Symbol dependency | Module loader (`ref_module()`), shown under `holders/` | `cdc_ncm` → `usbnet` |
+| `try_module_get()` / `module_put()` | Frameworks that call into a provider module | A filesystem mounted pins its module; a gadget function instance pins `usb_f_*` |
+
+```mermaid
+sequenceDiagram
+  participant U as rmmod
+  participant K as kernel/module/main.c
+  participant M as Module
+  U->>K: delete_module("demo_usb", O_NONBLOCK)
+  K->>K: holders list empty? (other modules using it)
+  K->>K: try_stop_module(): refcount 0 → state GOING
+  K->>M: module_exit(): deregister driver
+  Note over M: driver core calls remove()/disconnect() for every bound device
+  K->>K: free sections, sysfs entries, symbols
+  K-->>U: 0 or -EBUSY / -EWOULDBLOCK
+```
+
+Because `module_exit()` triggers `remove()` for every bound device, unloading is a good test of the remove path. Everything started in probe — IRQs, timers, work items, kthreads, DMA, sysfs files — must be stopped there, otherwise a callback later jumps into freed module memory. The classic crash after rmmod is a timer or work item firing into code that no longer exists.
+
+## Checklist for a clean exit path
+
+```bash
+# 1. load, exercise, unload, repeat with debug options enabled
+#    CONFIG_DEBUG_OBJECTS_TIMERS, CONFIG_DEBUG_OBJECTS_WORK, CONFIG_KASAN, CONFIG_DEBUG_KMEMLEAK
+# 2. after rmmod nothing of the module may remain:
+grep demo /proc/interrupts            # IRQ freed?
+ls /sys/class/demo 2>/dev/null        # class/device removed?
+cat /proc/timer_list | grep -i demo   # no pending timers
+dmesg | grep -iE 'ODEBUG|KASAN|BUG|WARNING'
+```
+
 ## Common problems
 
 | Error | Cause |

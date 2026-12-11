@@ -117,6 +117,47 @@ stateDiagram-v2
 
 Services can hook into sleep with `Before=sleep.target` + `StopWhenUnneeded=yes`, or with inhibitor locks through logind (`systemd-inhibit`) — e.g. delay suspend until a USB update copy completes.
 
+## Implicit dependencies of targets
+
+Targets behave differently from services in one important way (see `systemd.target(5)`): unless `DefaultDependencies=no` is set, a target automatically adds `After=` for every unit it `Wants=` or `Requires=`. "Target reached" therefore means its wanted units have **finished starting** — for a `Type=notify` service, that it has sent `READY=1`; for `Type=oneshot`, that the command exited.
+
+Targets also get `Conflicts=shutdown.target` and `Before=shutdown.target` by default, so they are stopped cleanly on shutdown.
+
+```mermaid
+sequenceDiagram
+  participant PID1 as systemd (PID 1)
+  participant G as usb-service-gadget.service
+  participant N as usb-manager.service
+  participant T as factory-test.target
+  PID1->>G: start (WantedBy=factory-test.target)
+  PID1->>N: start
+  G-->>PID1: ExecStart exited 0 (oneshot done)
+  N-->>PID1: sd_notify READY=1
+  PID1->>T: all wanted units started, target active
+  Note over T: units ordered After=factory-test.target start now
+```
+
+## Inspecting a target
+
+```bash
+systemctl list-dependencies factory-test.target          # what it pulls in (tree)
+systemctl list-dependencies --reverse usb-manager.service # which targets want this unit
+systemctl show factory-test.target -p Wants -p Requires -p After -p Conflicts
+systemd-analyze critical-chain factory-test.target        # what delayed reaching it
+systemd-analyze verify /usr/lib/systemd/system/factory-test.target
+sudo systemctl add-wants factory-test.target debug-shell.service   # creates the .wants/ symlink
+```
+
+`systemctl enable` reads `[Install] WantedBy=` and creates a symlink in `factory-test.target.wants/`. `add-wants` does the same without needing an `[Install]` section, which is useful for units you do not control.
+
+## Boot into a product mode safely
+
+When an image can boot into several modes, select the target early and keep a way back:
+
+- Pass `systemd.unit=factory-test.target` from the bootloader (U-Boot `bootargs`) only when a hardware strap or a signed token says so — not from a user-writable file.
+- Keep `rescue.target` and `emergency.target` reachable for development builds, and protect them with a root password (or disable them) in production; both give a root shell.
+- For "try new mode, fall back on failure" combine `OnFailure=` on the critical service with a target that restores the normal mode.
+
 ## Common problems
 
 | Symptom | Cause |

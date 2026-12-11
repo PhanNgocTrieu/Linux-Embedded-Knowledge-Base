@@ -73,6 +73,42 @@ cat /proc/$(pidof usb-manager)/fdinfo/3
 fuser -m /media/usb                     # BusyBox fuser applet
 ```
 
+## Reading /proc the way lsof does
+
+Every entry lsof prints comes from a symlink in `/proc/PID/fd/`. Knowing the link formats lets you debug on targets where lsof is not installed:
+
+| Link target | Meaning | Next step |
+|---|---|---|
+| `/dev/ttyACM0` | Device node | `ls -l` it for major:minor, then `/sys/dev/char/MAJ:MIN` |
+| `socket:[48213]` | Socket with inode 48213 | `ss -xp`, `ss -tunp` show the owner; search the inode in `/proc/net/unix` |
+| `pipe:[48190]` | Anonymous pipe | The process at the other end has the same inode |
+| `anon_inode:[eventfd]`, `[eventpoll]`, `[timerfd]`, `[signalfd]` | Kernel objects without a path | `fdinfo` shows counters, watched fds, timer settings |
+| `/memfd:name (deleted)` | memfd (shared memory) | Normal for Wayland, PipeWire, sd-bus |
+| `/var/log/app.log (deleted)` | Unlinked file still open | Space is freed only when the descriptor closes |
+
+```bash
+P=$(pidof usb-manager)
+ls -l /proc/$P/fd
+cat /proc/$P/fdinfo/7          # pos, flags (octal O_*), mnt_id; for epoll: one "tfd:" line per watched fd
+ss -xp | grep "pid=$P,"        # unix sockets incl. the D-Bus connection
+```
+
+`fdinfo` for an epoll descriptor lists every watched fd with its event mask — a quick way to confirm a daemon really waits on the uevent socket or the gadget's `/dev/hidg0`.
+
+## Kernel users are invisible to lsof
+
+lsof reports **processes**. A busy resource held by the kernel has no process to show:
+
+| Holder | How to see it |
+|---|---|
+| Mounted filesystem on a USB disk | `findmnt /dev/sda1`, `cat /proc/mounts` |
+| Loop device backing a file | `losetup -a` |
+| Block device used by device-mapper / swap | `dmsetup ls --tree`, `swapon --show` |
+| Gadget function bound to a UDC | `cat /sys/kernel/config/usb_gadget/*/UDC` |
+| Network interface held by a bridge/bond | `ip -d link show usb0` (master) |
+
+This is the usual explanation for "lsof shows nothing but `umount`/`rmmod` still says busy".
+
 ## Common problems
 
 | Symptom | Cause |

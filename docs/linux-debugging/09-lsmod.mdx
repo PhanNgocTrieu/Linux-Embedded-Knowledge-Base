@@ -70,6 +70,44 @@ ls /sys/bus/usb/drivers/cdc_ncm/                         # bound devices appear 
 
 `cat /proc/sys/kernel/tainted` (bitmask) or `/sys/module/*/taint` shows why the kernel is "tainted": `P` proprietary module, `O` out-of-tree, `E` unsigned, `W` warning occurred, `D` oops occurred. Oops reports print these flags; maintainers may ask you to reproduce without proprietary modules.
 
+## Inside /proc/modules
+
+`lsmod` reads `/proc/modules`, which has more columns than lsmod shows:
+
+```bash
+grep -E '^(usb_f_ncm|u_ether) ' /proc/modules
+# usb_f_ncm 32768 2 - Live 0x0000000000000000
+# u_ether 24576 1 usb_f_ncm, Live 0x0000000000000000
+```
+
+| Field | Meaning |
+|---|---|
+| name, size | Same as lsmod |
+| refcount | Number of active users (open files, framework references) |
+| dependents | Modules that use symbols from this one (`-` if none) |
+| state | `Live`, `Loading` (`module_init()` still running) or `Unloading` |
+| address | Load address of the core section — printed as zeros unless `kptr_restrict` and your privileges allow it |
+| taint | Optional `(O)`, `(E)`, `(P)` flags for this module |
+
+A module stuck in `Loading` usually means its `module_init()` is blocked (waiting for firmware, a mutex or a device). `cat /proc/$(pidof insmod)/stack` or `echo w > /proc/sysrq-trigger` shows where.
+
+## Comparing two systems
+
+When "it works on board A but not on board B", compare the module sets:
+
+```bash
+ssh root@boardA "cut -d' ' -f1 /proc/modules | sort" > a.txt
+ssh root@boardB "cut -d' ' -f1 /proc/modules | sort" > b.txt
+diff a.txt b.txt                         # modules loaded on only one board
+ssh root@boardB "zcat /proc/config.gz" | grep -E 'CONFIG_USB_(DWC3|F_NCM|CONFIGFS)='   # built in instead?
+```
+
+A module missing on one board is either not built, built in (check `modules.builtin`), blacklisted (`modprobe -c | grep blacklist`), or never requested because the device was not found (check the device tree and `/sys/kernel/debug/devices_deferred`).
+
+## Memory footprint
+
+The `Size` column is the sum of the module's memory regions (`module_total_size()`). The init regions (`__init` code and data) are freed after `module_init()` succeeds and stop being counted, so the value read while the module is `Loading` is larger than the steady-state one. Use `/sys/module/NAME/coresize` and `initsize` for the split (6.x kernels), and `/sys/module/NAME/sections/` for per-section addresses when decoding an oops by hand.
+
 ## Common problems
 
 | Symptom | Cause |

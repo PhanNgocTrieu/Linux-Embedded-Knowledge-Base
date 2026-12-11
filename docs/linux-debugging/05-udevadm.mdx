@@ -90,6 +90,44 @@ systemd-hwdb query 'usb:v0BDAp8153'
 sudo systemd-hwdb update                         # after adding /etc/udev/hwdb.d/*.hwdb
 ```
 
+## Worked example: a stable name and permissions for a USB serial device
+
+Goal: a CDC-ACM device `1d6b:0104` should always appear as `/dev/demo-console`, be usable by group `dialout`, and start a service when it appears.
+
+```bash
+# 1. Find attributes to match (walks from the tty up through the USB interface and device)
+udevadm info -a -n /dev/ttyACM0 | grep -E 'SUBSYSTEMS?==|ATTRS\{id(Vendor|Product)\}|ATTRS\{serial\}' | head
+```
+
+```text title="/etc/udev/rules.d/70-demo-console.rules"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0104", \
+  SYMLINK+="demo-console", GROUP="dialout", MODE="0660", \
+  TAG+="systemd", ENV{SYSTEMD_WANTS}+="demo-console.service"
+```
+
+```bash
+# 2. Syntax check (udevadm verify exists since systemd 254)
+sudo udevadm verify /etc/udev/rules.d/70-demo-console.rules
+# 3. Dry run against the real device: shows the matching rule lines and resulting SYMLINK/GROUP
+sudo udevadm test /sys/class/tty/ttyACM0 2>&1 | grep -E '70-demo|SYMLINK|GROUP|MODE'
+# 4. Apply without replugging
+sudo udevadm control --reload
+sudo udevadm trigger --action=add /sys/class/tty/ttyACM0
+ls -l /dev/demo-console
+```
+
+`ATTRS{}` (plural) matches the device **or any parent**; `ATTR{}` matches only the device the event is for. Keys from different parents cannot be mixed in one rule: all `ATTRS`/`SUBSYSTEMS`/`DRIVERS` keys must match on the **same** parent device.
+
+## Rule files and ordering
+
+| Directory | Owner | Note |
+|---|---|---|
+| `/usr/lib/udev/rules.d/` | Distribution / packages | Do not edit |
+| `/etc/udev/rules.d/` | Administrator / product | A file with the **same name** overrides the one in `/usr/lib` |
+| `/run/udev/rules.d/` | Runtime-generated | Highest priority, lost on reboot |
+
+All files are sorted by name across the directories and processed in that order, so a rule in `99-local.rules` sees properties set by `60-persistent-*.rules`. Assignments with `=` override earlier ones; `+=` appends; `:=` makes a value final so later rules cannot change it.
+
 ## Common problems
 
 | Symptom | Diagnosis |

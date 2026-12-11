@@ -89,6 +89,44 @@ cat /sys/bus/usb/devices/1-1:1.0/modalias
 modprobe -R "$(cat /sys/bus/usb/devices/1-1:1.0/modalias)"   # which module would be loaded
 ```
 
+## Loading modules at boot
+
+udev loads drivers for devices it sees. Modules that have **no device to trigger them** (a gadget function library, a filesystem, a protocol module) must be listed explicitly:
+
+```text title="/etc/modules-load.d/usb-gadget.conf"
+# loaded by systemd-modules-load.service early in boot
+libcomposite
+usb_f_ncm
+```
+
+```bash
+systemctl status systemd-modules-load.service
+journalctl -b -u systemd-modules-load.service      # failures to load are logged here
+```
+
+Equivalent kernel command line forms: `modules_load=libcomposite,usb_f_ncm` (handled by systemd) and, to block one module everywhere including the initramfs, `module_blacklist=rndis_host` (handled by the kernel itself).
+
+## Inspecting the module database
+
+```bash
+D=/lib/modules/$(uname -r)
+grep -w usb_f_ncm $D/modules.dep                    # path and dependencies
+grep -E 'alias usb:.*ic02isc0D' $D/modules.alias | head   # which module claims CDC-NCM interfaces
+grep usbcore $D/modules.builtin                     # built in? (then modprobe is a no-op)
+modinfo usbcore                                     # works for built-ins too, via modules.builtin.modinfo
+modprobe --show-depends -a usb_f_ncm libcomposite   # insmod lines modprobe would run
+```
+
+| File | Produced by | Content |
+|---|---|---|
+| `modules.dep(.bin)` | `depmod` | Module → modules it needs (from undefined symbols) |
+| `modules.alias(.bin)` | `depmod` | `MODULE_ALIAS` / device-table aliases → module |
+| `modules.softdep` | `depmod` | `MODULE_SOFTDEP()` declarations |
+| `modules.builtin`, `modules.builtin.modinfo` | kernel build | Modules compiled in (`=y`) and their modinfo |
+| `modules.order` | kernel build | Link order, used to break ties |
+
+On Yocto/Buildroot images these files are generated at image build time; if you copy a new `.ko` to the target by hand, run `depmod -a` there before `modprobe` can find it.
+
 ## Debugging load failures
 
 | Error | Cause |

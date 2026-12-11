@@ -123,6 +123,49 @@ Reading first and subscribing second leaves a window in which changes are lost.
 - Use `arg0` matches on `PropertiesChanged` to receive only interfaces of interest.
 - Broadcast cost grows with the number of match rules on the broker; keep them specific.
 
+## Testing signals from the command line
+
+You can emit and observe signals without writing code. This is useful for testing a client before the real service exists:
+
+```bash
+# terminal 1: observe by interface (not by sender: the test emitter has only a unique name)
+busctl --system monitor --match "interface='com.example.UsbManager1.Port'"
+# terminal 2: emit a test signal with GLib's gdbus ...
+gdbus emit --system --object-path /com/example/UsbManager1/ports/port0 \
+  --signal com.example.UsbManager1.Port.DeviceAttached "{'vid': <uint16 7531>}"
+# ... or with systemd's busctl (emit exists since systemd 242)
+busctl --system emit /com/example/UsbManager1/ports/port0 com.example.UsbManager1.Port \
+  DeviceAttached 'a{sv}' 1 vid q 7531
+```
+
+On the system bus, policy files (`/usr/share/dbus-1/system.d/*.conf`) can restrict who may send or receive a signal. The default policy allows signals, but if a product policy denies one, the broker drops the message and logs the rejection in the journal of `dbus.service` (or `dbus-broker.service`).
+
+A signal emitted by a test tool comes from that tool's unique name (`:1.N`), so clients that match `sender='com.example.UsbManager1'` will not receive it. Test such clients by running a small mock service that owns the name.
+
+## Ordering and delivery guarantees
+
+| Property | Guarantee |
+|---|---|
+| Order between messages from **one** sender to one receiver | Preserved: a method reply sent before a signal is received before it |
+| Order between **different** senders | None |
+| Delivery | At most once; no persistence — a client that is not connected (or whose match is not yet added) misses the signal |
+| Slow receiver | The broker queues messages up to a per-connection limit, then disconnects or drops (policy depends on broker) |
+
+These rules explain the race-free pattern above: correctness must come from *subscribe, then read state*, not from hoping a signal arrives.
+
+## Asynchronous match registration
+
+`sd_bus_match_signal()` and `sd_bus_add_match()` block until the broker confirms the match. In a daemon's startup path use the asynchronous variants so a slow broker does not stall initialization:
+
+```c
+sd_bus_match_signal_async(bus, NULL, "com.example.UsbManager1", NULL,
+			  "com.example.UsbManager1.Port", "DeviceAttached",
+			  on_attached, on_match_installed, NULL);
+/* on_match_installed() is called once AddMatch completes: read initial state there */
+```
+
+Reading the initial state in the install callback gives the race-free order automatically.
+
 ## Common problems
 
 | Symptom | Cause |

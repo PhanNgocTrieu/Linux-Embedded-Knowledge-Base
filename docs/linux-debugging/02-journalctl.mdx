@@ -99,6 +99,48 @@ journalctl -b -1 --no-pager -o export | xz > prev-boot.journal.xz   # importable
 | Kernel function flow, latency | [ftrace](/docs/linux-debugging/ftrace), [trace-cmd](/docs/linux-debugging/trace-cmd) |
 | CPU hotspots | [perf](/docs/linux-debugging/perf) |
 
+## Kernel messages in the journal
+
+journald reads `/dev/kmsg` and stores every kernel line with structured fields. Filtering by those fields is more reliable than grepping text:
+
+| Field | Example value | Use |
+|---|---|---|
+| `_TRANSPORT` | `kernel` | All kernel messages (same as `-k`, but combinable with other matches) |
+| `PRIORITY` | `3` (err) … `7` (debug) | `-p err` / `-p warning..err` |
+| `_KERNEL_SUBSYSTEM` | `usb`, `net`, `platform` | Messages printed with `dev_*()` for a device of that subsystem |
+| `_KERNEL_DEVICE` | `+usb:1-1`, `n3` (net ifindex), `c189:3` (char dev) | Exactly one device |
+| `_UDEV_SYSNAME` | `1-1`, `usb0` | Kernel name of the device (added by journald via udev) |
+| `_BOOT_ID` | 128-bit ID | One boot; `-b` uses it |
+
+```bash
+journalctl -k -b -o verbose -n 3                  # see which fields a kernel line carries
+journalctl -k -b _KERNEL_SUBSYSTEM=usb -o short-precise
+journalctl -k -b _UDEV_SYSNAME=usb0               # everything the kernel said about usb0
+journalctl /dev/ttyACM0                           # device-node match: kernel messages for that device
+journalctl -k -b -g 'over-current|reset (high|full|super)'   # regex, case-insensitive if all lower case
+```
+
+Only messages printed with `dev_err()`, `dev_info()` and friends carry device fields; plain `pr_err()` lines do not — another reason drivers should prefer the `dev_*()` helpers.
+
+## Keeping logs across reboots on a target
+
+Many embedded images run the journal in RAM (`/run/log/journal`), so the evidence disappears with the reboot you are debugging.
+
+```ini title="/etc/systemd/journald.conf.d/10-persistent.conf"
+[Journal]
+Storage=persistent
+SystemMaxUse=32M
+RuntimeMaxUse=8M
+```
+
+```bash
+sudo mkdir -p /var/log/journal && sudo systemctl restart systemd-journald
+journalctl --list-boots | tail -3
+journalctl --disk-usage
+```
+
+With the default `Storage=auto`, creating `/var/log/journal` is enough to switch to persistent storage. On flash with limited write endurance keep `SystemMaxUse` small, or forward to a host with `systemd-journal-upload`. Kernel crashes that kill the system before journald can flush are captured better by **pstore/ramoops** (see [Kernel Panic Debugging](/docs/linux-debugging/kernel-panic-debugging)).
+
 ## Common problems
 
 | Symptom | Cause |

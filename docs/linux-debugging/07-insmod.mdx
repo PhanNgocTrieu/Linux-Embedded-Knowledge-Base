@@ -75,6 +75,35 @@ modinfo ./demo_usb.ko                    # vermagic, depends, parameters, licens
 modinfo -F vermagic ./demo_usb.ko; uname -r
 ```
 
+## Kernel side: what can refuse a module
+
+insmod passes the file descriptor to `finit_module(2)`. Inside the kernel (`kernel/module/main.c`) the load can stop at several gates before your code runs:
+
+| Gate | Controlled by | Typical error |
+|---|---|---|
+| Module loading disabled | `sysctl kernel.modules_disabled=1` (one-way switch until reboot) | `Operation not permitted` |
+| Signature check | `CONFIG_MODULE_SIG_FORCE`, `module.sig_enforce=1`, lockdown / Secure Boot | `Key was rejected by service` |
+| vermagic and modversions | `CONFIG_MODVERSIONS`; flags `MODULE_INIT_IGNORE_VERMAGIC` / `_MODVERSIONS` (what `insmod -f` / `modprobe -f` request) | `Invalid module format`, `disagrees about version of symbol` |
+| Compressed module | In-kernel decompression with `CONFIG_MODULE_DECOMPRESS` and flag `MODULE_INIT_COMPRESSED_FILE` (6.4+); otherwise kmod decompresses | `Invalid module format` for `.ko.xz` without support |
+| Symbol resolution | Exported symbols, GPL-only exports, symbol namespaces (`MODULE_IMPORT_NS`) | `Unknown symbol`, `module uses symbol (sym) from namespace X, but does not import it` |
+| `module_init()` | Your code | The `-errno` you returned |
+
+<Callout type="warning">
+Forcing past vermagic or modversions checks (`-f`) loads code compiled against different structure layouts. It "works" until the first mismatched struct access and then corrupts memory. Rebuild against the running kernel's headers instead.
+</Callout>
+
+## Debug output from the first instruction
+
+Dynamic debug can be enabled for a module **as it loads**, so `pr_debug()`/`dev_dbg()` in `module_init()` and probe are visible:
+
+```bash
+sudo insmod ./demo_usb.ko dyndbg=+p          # all debug prints of this module
+sudo insmod ./demo_usb.ko dyndbg='func demo_probe +pfl'
+# requires CONFIG_DYNAMIC_DEBUG (or CONFIG_DYNAMIC_DEBUG_CORE + -DDYNAMIC_DEBUG_MODULE)
+```
+
+For built-in code use `demo_usb.dyndbg=+p` on the kernel command line.
+
 ## Common problems
 
 | Symptom | Cause |

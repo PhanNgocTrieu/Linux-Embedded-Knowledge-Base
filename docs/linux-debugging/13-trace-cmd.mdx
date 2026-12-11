@@ -94,6 +94,45 @@ trace-cmd report | grep -E 'sched_switch|sched_wakeup' | head
 
 Event names differ between kernels and SoCs — always check `trace-cmd list -e` on the target first.
 
+## trace-cmd and raw tracefs
+
+trace-cmd is a convenience layer: every option maps to tracefs files under `/sys/kernel/tracing`. Knowing the mapping helps when trace-cmd is not available on the target or when you script tracing at boot.
+
+| trace-cmd | tracefs equivalent |
+|---|---|
+| `-e dwc3` | `echo 1 > events/dwc3/enable` |
+| `-e dwc3:dwc3_ep0` | `echo 1 > events/dwc3/dwc3_ep0/enable` |
+| `-f 'len > 512'` (after `-e`) | `echo 'len > 512' > events/<sys>/<event>/filter` |
+| `-p function_graph` | `echo function_graph > current_tracer` |
+| `-l 'dwc3_*'` | `echo 'dwc3_*' > set_ftrace_filter` |
+| `-P PID` | `echo PID > set_event_pid` (events) / `set_ftrace_pid` (functions) |
+| `-b 20000` | `echo 20000 > buffer_size_kb` |
+| `report` | `cat trace` (text), but trace-cmd reads the binary `per_cpu/*/trace_pipe_raw` instead |
+
+## Long-running "flight recorder" mode
+
+`record` streams to a file for the duration of a command. For rare problems that happen after hours, keep tracing in the ring buffer and save it only when the problem occurs:
+
+```bash
+sudo trace-cmd start -e dwc3 -e gadget -b 8192      # tracing on, nothing written to disk
+# ... wait for the failure (or stop it from a script that detects it) ...
+sudo trace-cmd stop                                  # freeze the buffer
+sudo trace-cmd extract -o failure.dat                # save what is in the buffer
+sudo trace-cmd reset
+```
+
+The buffer is a ring: it keeps the **last** `buffer_size_kb` per CPU, which is exactly the window before the failure. The kernel can also stop tracing by itself with a trigger, for example `echo 'traceoff' > events/dwc3/dwc3_ep0/trigger` (stop at the first EP0 event), or the `ftrace_dump_on_oops` boot parameter prints the buffer to the console on an oops.
+
+## Kernel configuration
+
+| Option | Needed for |
+|---|---|
+| `CONFIG_FTRACE`, `CONFIG_TRACING` | tracefs and the ring buffer |
+| `CONFIG_EVENT_TRACING` | Tracepoint events (`-e`); selected automatically by tracers |
+| `CONFIG_FUNCTION_TRACER`, `CONFIG_DYNAMIC_FTRACE` | `-p function`, `-l` filters with low overhead when off |
+| `CONFIG_FUNCTION_GRAPH_TRACER` | `-p function_graph`, `-g` |
+| `CONFIG_IRQSOFF_TRACER`, `CONFIG_PREEMPT_TRACER`, `CONFIG_SCHED_TRACER` | Latency tracers (`-p irqsoff`, `wakeup_rt`) |
+
 ## Common problems
 
 | Symptom | Cause |

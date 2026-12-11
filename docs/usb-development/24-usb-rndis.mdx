@@ -85,6 +85,49 @@ flowchart LR
 
 Test matrix after migration: all supported host OS versions, IP assignment (DHCP server on the gadget or static/IPv6 link-local), reconnect after host suspend, and throughput.
 
+## Kernel sources and configuration
+
+| Component | Source (6.12) | Kconfig |
+|---|---|---|
+| Host driver | `drivers/net/usb/rndis_host.c` (usbnet minidriver) | `CONFIG_USB_NET_RNDIS_HOST` (depends on `USB_USBNET`, selects `USB_NET_CDCETHER`) |
+| Wireless host variant | `rndis_wlan` — not present in the 6.12 tree | — |
+| Gadget function | `drivers/usb/gadget/function/f_rndis.c` | `CONFIG_USB_F_RNDIS` |
+| Gadget message engine | `drivers/usb/gadget/function/rndis.c`, `rndis.h` | (part of the function) |
+| configfs support | — | `CONFIG_USB_CONFIGFS_RNDIS` |
+| Shared definitions | `include/linux/rndis.h` (OIDs, message types) | — |
+
+To remove the attack surface completely, leave all of these disabled: a host kernel without `rndis_host` cannot be attacked by a malicious RNDIS device, and a gadget kernel without `usb_f_rndis` cannot be attacked by a malicious host.
+
+## Control message flow at connect
+
+```mermaid
+sequenceDiagram
+  participant H as Host (rndis_host or Windows)
+  participant G as Gadget (f_rndis and rndis.c)
+  H->>G: SEND_ENCAPSULATED_COMMAND REMOTE_NDIS_INITIALIZE_MSG
+  G-->>H: interrupt IN RESPONSE_AVAILABLE
+  H->>G: GET_ENCAPSULATED_RESPONSE
+  G-->>H: INITIALIZE_CMPLT (max transfer size, packet alignment)
+  H->>G: QUERY_MSG OID_802_3_PERMANENT_ADDRESS
+  G-->>H: QUERY_CMPLT with MAC (via notify and get response)
+  H->>G: SET_MSG OID_GEN_CURRENT_PACKET_FILTER
+  G-->>H: SET_CMPLT, link reported up
+  H->>G: bulk OUT PACKET_MSG with Ethernet frame
+```
+
+Every QUERY or SET is parsed by `rndis.c` on the gadget (`rndis_msg_parser()`) or by `rndis_command()` in `rndis_host`. These parsers handle lengths and offsets supplied by the other side, which is where the historical bugs were.
+
+## Verifying on a Linux host
+
+```bash
+lsusb -t | grep -i rndis                         # Driver=rndis_host on interfaces 0 and 1
+ip -br link | grep -E 'usb|enx'                  # interface created by usbnet
+ethtool -i usb0 | head -2                        # driver: rndis_host
+dmesg | grep -i rndis
+```
+
+If the interface binds as `cdc_ether` with no traffic, or does not bind at all, the host kernel lacks `rndis_host` — prefer switching the device to NCM rather than enabling it.
+
 ## Common problems
 
 | Symptom | Cause |

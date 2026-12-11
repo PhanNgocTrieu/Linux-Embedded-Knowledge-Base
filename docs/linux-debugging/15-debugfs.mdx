@@ -94,6 +94,51 @@ cat /sys/kernel/debug/usb/38100000.usb/ep0out/trb_ring 2>/dev/null | head
 - Production kernels should disable debugfs (`CONFIG_DEBUG_FS=n`) or restrict it (`debugfs=off` / `debugfs=no-mount` boot parameter, kernel lockdown) — it exposes kernel internals.
 - Do not build product functionality on debugfs files; use sysfs/configfs ABIs.
 
+## Worked example: a USB port that never comes up
+
+The board boots, but `/sys/class/udc` is empty and nothing happens on connect. A debugfs walk from the top of the bring-up map:
+
+```bash
+D=/sys/kernel/debug
+cat $D/devices_deferred
+# 38100000.usb    platform: supplier 381f0040.usb-phy not ready
+```
+
+The controller is waiting for its PHY. Continue with the PHY's own resources:
+
+```bash
+grep -i -A1 'usb.*phy\|hsio' $D/clk/clk_summary | head      # PHY reference clock enabled?
+grep -i -B1 -A3 'usb' $D/regulator/regulator_summary        # PHY supply on?
+grep -i usb $D/pm_genpd/pm_genpd_summary                    # power domain on?
+ls /sys/bus/platform/devices/381f0040.usb-phy/driver 2>/dev/null || echo "PHY has no driver"
+```
+
+Here the PHY device exists but has no driver — `CONFIG_PHY_FSL_IMX8MQ_USB` (in this example) was missing from the kernel configuration. After enabling it, `devices_deferred` is empty and the UDC appears. The same walk works for any "probe never happens" problem: find who you wait for, then check that supplier's clock, regulator, power domain, pins and driver.
+
+## Enabling driver debug messages
+
+`dynamic_debug/control` switches individual `dev_dbg()`/`pr_debug()` call sites on and off at runtime (`CONFIG_DYNAMIC_DEBUG`):
+
+```bash
+C=/sys/kernel/debug/dynamic_debug/control
+grep dwc3 $C | head                                  # list call sites: file:line [module]func =flags "format"
+echo 'module dwc3 +p' > $C                           # all of dwc3
+echo 'file drivers/usb/dwc3/gadget.c +pfl' > $C      # one file, prefix function and line
+echo 'func dwc3_gadget_conndone_interrupt +p' > $C   # one function
+echo 'module dwc3 -p' > $C                           # off again
+# at boot: dyndbg="module dwc3 +p"   or   dwc3.dyndbg=+p
+```
+
+## Restricting debugfs in products
+
+| Option (6.12) | Effect |
+|---|---|
+| `CONFIG_DEBUG_FS=n` | No debugfs at all (smallest attack surface) |
+| `CONFIG_DEBUG_FS_ALLOW_ALL` (default) | Normal behaviour |
+| `CONFIG_DEBUG_FS_DISALLOW_MOUNT` | API works for kernel code, filesystem not mountable |
+| `CONFIG_DEBUG_FS_ALLOW_NONE` | API calls fail, nothing registered |
+| `debugfs=on/no-mount/off` boot parameter | Overrides the build-time default |
+
 ## Common problems
 
 | Symptom | Cause |

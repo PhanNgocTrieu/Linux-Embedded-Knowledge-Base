@@ -88,6 +88,62 @@ cat /sys/kernel/debug/usb/ohci/*/registers
 lsusb -t                                # FS/LS devices appear on the OHCI bus (12M / 1.5M)
 ```
 
+## Transfer flow through ohci-hcd
+
+How a URB submitted by a class driver (for example `usbhid` polling a keyboard) travels through the OHCI driver in Linux 6.12 (`drivers/usb/host/ohci-hcd.c`, `ohci-q.c`):
+
+```mermaid
+sequenceDiagram
+  participant CD as usbhid
+  participant CORE as usbcore (hcd.c)
+  participant DRV as ohci-hcd
+  participant HC as OHCI hardware
+  CD->>CORE: usb_submit_urb(urb)
+  CORE->>DRV: ohci_urb_enqueue()
+  DRV->>DRV: ed_get() find or create ED for the endpoint
+  DRV->>DRV: td_submit_urb() fill TDs, append to ED queue
+  DRV->>DRV: ed_schedule() link ED (periodic tree slot by interval, or control or bulk list)
+  HC->>HC: each 1 ms frame walk lists, execute TDs
+  HC->>HC: retire TDs to done queue, write HccaDoneHead
+  HC->>DRV: interrupt WDH (writeback done head)
+  DRV->>DRV: ohci_irq() then update_done_list()
+  DRV->>DRV: ohci_work() then process_done_list() then takeback_td()
+  DRV->>CORE: finish_urb() then usb_hcd_giveback_urb()
+  CORE->>CD: urb complete() callback
+```
+
+The interrupt tree is balanced by `balance()`: an endpoint with `bInterval` 8 ms is linked into 4 of the 32 HCCA slots (every eighth frame), choosing the branch with the least load so bandwidth stays below the periodic budget.
+
+## Kconfig and sources
+
+```kconfig
+CONFIG_USB_OHCI_HCD=y            # core driver
+CONFIG_USB_OHCI_HCD_PLATFORM=y   # "generic-ohci" device-tree glue
+CONFIG_USB_OHCI_HCD_PCI=m        # PCI companions (x86 chipsets, PCI cards)
+CONFIG_USB_EHCI_HCD=y            # usually needed alongside on SoCs
+```
+
+| File | Content |
+|---|---|
+| `drivers/usb/host/ohci-hcd.c` | Driver entry points, IRQ handler, init and reset |
+| `drivers/usb/host/ohci-q.c` | ED/TD queue management, done list, URB completion |
+| `drivers/usb/host/ohci-hub.c` | Root-hub emulation, port status, suspend/resume |
+| `drivers/usb/host/ohci-mem.c` | DMA pools for EDs and TDs |
+| `drivers/usb/host/ohci-dbg.c` | debugfs files (`async`, `periodic`, `registers`) |
+| `drivers/usb/host/ohci-platform.c` | Generic platform/DT glue |
+| `include/linux/usb/ohci_pdriver.h` | Platform data for board files |
+
+## Debugging a Full-Speed device behind OHCI
+
+```bash
+lsusb -t                                     # device on a 12M bus driven by ohci-platform/ohci-pci?
+cat /sys/kernel/debug/usb/ohci/*/periodic    # interrupt EDs per frame slot: is our endpoint scheduled?
+cat /sys/kernel/debug/usb/ohci/*/async       # control and bulk ED lists with their TDs
+dmesg | grep -i ohci                          # "frame counter not updating", "unrecoverable error"
+```
+
+A stalled endpoint shows as an ED with the halted bit and a TD condition code (for example STALL or DATAUNDERRUN). The class driver sees the result as the URB status in its completion handler: `-EPIPE` for a STALL, `-EREMOTEIO` for a short packet when `URB_SHORT_NOT_OK` was set.
+
 ## Common problems
 
 | Symptom | Cause |

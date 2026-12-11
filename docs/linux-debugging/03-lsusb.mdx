@@ -96,6 +96,35 @@ lsusb -t -s 001:004 2>/dev/null || lsusb -t
 xxd /sys/bus/usb/devices/1-1.2/descriptors | head
 ```
 
+## Worked example: checking a gadget from the host
+
+A board running an NCM gadget (configfs, VID:PID `1d6b:0104`) is connected to a Linux PC. The questions are: did it enumerate, at which speed, with which interfaces, and which host driver bound?
+
+```bash
+lsusb -d 1d6b:0104
+# Bus 003 Device 012: ID 1d6b:0104 Linux Foundation Multifunction Composite Gadget
+lsusb -t | grep -B1 -A2 'Dev 012'
+#     |__ Port 002: Dev 012, If 0, Class=Communications, Driver=cdc_ncm, 480M
+#     |__ Port 002: Dev 012, If 1, Class=CDC Data, Driver=cdc_ncm, 480M
+sudo lsusb -v -d 1d6b:0104 | grep -E 'bcdUSB|bInterfaceClass|bInterfaceSubClass|bEndpointAddress|wMaxPacketSize|MaxPower'
+```
+
+Expected descriptor facts for CDC-NCM:
+
+| Field | Expected | If different |
+|---|---|---|
+| Communication interface | `bInterfaceClass 2`, `bInterfaceSubClass 13` (NCM) | Function linked into the wrong config, or ECM (`6`) configured |
+| Data interface | `bInterfaceClass 10`, alt 0 with no endpoints, alt 1 with bulk IN + OUT | Host cannot start traffic until it selects alt 1 |
+| Bulk `wMaxPacketSize` | `0x0200` (512) at High Speed, `0x0400` (1024) at SuperSpeed | `0x0040` (64) means the link fell back to Full Speed |
+| Notification endpoint | Interrupt IN, small `wMaxPacketSize` (16 bytes in `f_ncm`) | — |
+| `MaxPower` | Value from `configs/c.1/MaxPower` | Host may refuse configuration on a low-power port |
+
+If `lsusb` shows the device but `Driver=` is empty, the host has no matching driver (check `CONFIG_USB_NET_CDC_NCM` on the host). If the device does not appear at all, the problem is on the gadget side (UDC not bound, role is host, VBUS not detected) — continue with [USB Debugging](/docs/linux-debugging/usb-debugging).
+
+<Callout type="tip">
+`lsusb -v` prints descriptors exactly as the device reports them. It does not show what the kernel *selected* (active configuration, current altsetting). For that read `bConfigurationValue` and the interface `bAlternateSetting` files in sysfs.
+</Callout>
+
 ## Common problems
 
 | Symptom | Cause |

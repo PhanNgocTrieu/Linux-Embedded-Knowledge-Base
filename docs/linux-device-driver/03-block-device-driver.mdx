@@ -176,7 +176,7 @@ MODULE_LICENSE("GPL");
 ```
 
 <Callout type="version">
-The block API changes often. In **6.9** `blk_mq_alloc_disk()` gained a `struct queue_limits *` argument and limits setters like `blk_queue_logical_block_size()` were deprecated in favour of passing limits at allocation. Kernels before 6.9 use `blk_mq_alloc_disk(&tag_set, NULL)` and set limits afterwards. Compare with `drivers/block/null_blk/` in your exact kernel version.
+The block API changes often. In **6.9** `blk_mq_alloc_disk()` gained a `struct queue_limits *` argument and limits setters like `blk_queue_logical_block_size()` were deprecated in favour of passing limits at allocation (they are gone from the 6.12 tree; use `queue_limits_start_update()`/`queue_limits_commit_update()` to change limits later). Kernels before 6.9 use `blk_mq_alloc_disk(&tag_set, NULL)` and set limits afterwards. Compare with `drivers/block/null_blk/` in your exact kernel version.
 </Callout>
 
 ### Execution sequence

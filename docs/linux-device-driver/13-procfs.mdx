@@ -120,6 +120,105 @@ echo 8 | sudo tee /proc/sys/kernel/printk      # console loglevel
 cat /proc/self/status | head
 ```
 
+## Listing many items with seq_file iterators
+
+`proc_create_single()` suits a few lines. For a list of unknown length, implement the iterator so seq_file can resume correctly when the reader's buffer fills:
+
+```c title="demo_list_proc.c"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+
+struct demo_item {
+	struct list_head node;
+	int id;
+};
+
+static LIST_HEAD(items);
+static DEFINE_MUTEX(items_lock);
+
+static void *demo_start(struct seq_file *m, loff_t *pos)
+{
+	mutex_lock(&items_lock);
+	return seq_list_start_head(&items, *pos);   /* position 0 = header line */
+}
+
+static void *demo_next(struct seq_file *m, void *v, loff_t *pos)
+{
+	return seq_list_next(v, &items, pos);
+}
+
+static void demo_stop(struct seq_file *m, void *v)
+{
+	mutex_unlock(&items_lock);
+}
+
+static int demo_show(struct seq_file *m, void *v)
+{
+	if (v == &items) {
+		seq_puts(m, "id\n");
+		return 0;
+	}
+	seq_printf(m, "%d\n", list_entry(v, struct demo_item, node)->id);
+	return 0;
+}
+
+static const struct seq_operations demo_seq_ops = {
+	.start = demo_start,
+	.next  = demo_next,
+	.stop  = demo_stop,
+	.show  = demo_show,
+};
+
+static struct proc_dir_entry *dir;
+
+static int __init demo_list_init(void)
+{
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		struct demo_item *it = kzalloc(sizeof(*it), GFP_KERNEL);
+
+		if (!it)
+			break;
+		it->id = i;
+		list_add_tail(&it->node, &items);
+	}
+	dir = proc_mkdir("demo", NULL);                       /* /proc/demo/ */
+	if (!dir || !proc_create_seq("items", 0444, dir, &demo_seq_ops))
+		goto err;
+	return 0;
+err:
+	proc_remove(dir);
+	return -ENOMEM;
+}
+
+static void __exit demo_list_exit(void)
+{
+	struct demo_item *it, *tmp;
+
+	proc_remove(dir);                                     /* removes the whole subtree */
+	list_for_each_entry_safe(it, tmp, &items, node) {
+		list_del(&it->node);
+		kfree(it);
+	}
+}
+
+module_init(demo_list_init);
+module_exit(demo_list_exit);
+MODULE_LICENSE("GPL");
+```
+
+`start()` is called again for every `read()` with the saved position, which is why the lock is taken in `start()` and released in `stop()` — never across two `read()` calls. To pass per-entry data use `proc_create_data()` / `proc_create_single_data()` and retrieve it with `pde_data(inode)` (named `PDE_DATA()` before 5.17).
+
+## Tunables: /proc/sys from a driver
+
+A driver that needs an administrator-tunable value should normally use a module parameter or sysfs attribute. Subsystem-wide tunables use sysctl, registered with `register_sysctl("dev/demo", table)` and visible as `/proc/sys/dev/demo/*`. Since Linux 6.6 `register_sysctl()` is a macro that passes `ARRAY_SIZE(table)` to `register_sysctl_sz()`, so the empty sentinel entry at the end of the table is no longer needed; older kernels require it.
+
 ## Common problems
 
 | Symptom | Cause |
