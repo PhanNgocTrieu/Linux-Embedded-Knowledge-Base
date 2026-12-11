@@ -114,10 +114,192 @@ systemd-analyze dot 'app.service' | dot -Tsvg > deps.svg
 - Boot time: systemd's parallelism plus `systemd-analyze` make boot optimization systematic.
 - Watchdog: `RuntimeWatchdogSec=` in `system.conf` feeds the hardware watchdog; services can use `WatchdogSec=` with `sd_notify("WATCHDOG=1")`.
 
-## Common problems
+## Execution flow: from kernel to a running service
+
+```mermaid
+sequenceDiagram
+  participant K as Kernel
+  participant P1 as systemd PID 1
+  participant GEN as Generators
+  participant EX as Service child process
+  participant SVC as Service main process
+  K->>P1: exec /sbin/init (or init= from the command line)
+  P1->>P1: mount API filesystems: /proc, /sys, /dev, /run, cgroup2
+  P1->>GEN: run generators (fstab, getty, gpt-auto) into /run/systemd/generator
+  P1->>P1: load units, build transaction for default.target
+  P1->>EX: fork the child for app.service
+  EX->>EX: join cgroup system.slice/app.service
+  EX->>EX: apply sandboxing: namespaces, capabilities, seccomp, rlimits
+  EX->>SVC: execve ExecStart binary
+  SVC-->>P1: sd_notify READY=1 over the notify socket (Type=notify)
+  P1->>P1: mark active, start units ordered After= app.service
+  K-->>P1: SIGCHLD and cgroup empty notification when processes exit
+```
+
+<Callout type="verify">
+Recent systemd releases (255 and later) perform the child-side setup in a separate `systemd-executor` binary, and can create the child directly inside its cgroup with `clone3(CLONE_INTO_CGROUP)` on kernels that support it. The logical steps above are the same; check `systemd --version` and the release notes of your version for the exact mechanism.
+</Callout>
+
+## User space and kernel space interaction
+
+systemd is a heavy user of kernel interfaces. Knowing which one backs a feature tells you which kernel option it needs and where to look when it fails.
+
+| systemd feature | Kernel interface |
+|---|---|
+| Process tracking, resource control | cgroup v2 filesystem (`/sys/fs/cgroup`), `cgroup.procs`, `cgroup.events`, controller files (`memory.max`, `cpu.weight`) |
+| Detecting service exit | `SIGCHLD` via `signalfd()`, `pidfd_open()`, `waitid()` |
+| Event loop | `epoll`, `timerfd`, `signalfd`, `inotify` (path units) |
+| Device units, udev | `NETLINK_KOBJECT_UEVENT` sockets, sysfs, devtmpfs |
+| Sandboxing (`PrivateTmp=`, `ProtectSystem=`, `SystemCallFilter=`) | Mount namespaces, `pivot_root`, bind mounts, seccomp-BPF, capabilities, `no_new_privs` |
+| Socket activation | Sockets created by PID 1 and passed as file descriptors (`LISTEN_FDS`) |
+| Hardware watchdog (`RuntimeWatchdogSec=`) | `/dev/watchdog0` ioctls (`WDIOC_SETTIMEOUT`, `WDIOC_KEEPALIVE`) |
+| Shutdown and reboot | `reboot()` system call, `kexec_load()` for `systemctl kexec` |
+| Kernel command line options (`systemd.unit=`, `systemd.log_level=`) | `/proc/cmdline` |
+
+## Interaction with kernel subsystems
+
+- **cgroup v2** — every unit maps to a cgroup; `MemoryMax=` writes `memory.max`, OOM events from `memory.events` trigger `OOMPolicy=`.
+- **Device model and uevents** — udev turns kernel uevents into `.device` units; a USB gadget UDC appearing can start a service through `SYSTEMD_WANTS`.
+- **Namespaces and LSMs** — sandboxing options create namespaces at exec time; SELinux/AppArmor labels are applied per service.
+- **Watchdog subsystem** — PID 1 pets the hardware watchdog; if PID 1 hangs, the board resets.
+- **Power management** — `systemd-suspend.service` writes to `/sys/power/state`; inhibitor locks from logind delay it.
+
+## Practical example — a service that reports its kernel-side view
+
+The program below runs as a `Type=notify` service with a software watchdog. It prints the cgroup systemd placed it in and the memory limit the kernel enforces, which makes the systemd → cgroup mapping visible.
+
+```c title="cgview.c"
+#include <systemd/sd-daemon.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <stdint.h>
+
+static void read_line(const char *path, char *buf, size_t len)
+{
+	FILE *f = fopen(path, "r");
+
+	buf[0] = '\0';
+	if (f) {
+		if (fgets(buf, (int)len, f))
+			buf[strcspn(buf, "\n")] = '\0';
+		fclose(f);
+	}
+}
+
+int main(void)
+{
+	char cg[512], path[640], mem[64];
+	uint64_t wd_usec = 0;
+
+	read_line("/proc/self/cgroup", cg, sizeof(cg));      /* "0::/system.slice/cgview.service" */
+	snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.max", cg + 3);
+	read_line(path, mem, sizeof(mem));
+	printf("cgroup=%s memory.max=%s\n", cg + 3, mem);
+	fflush(stdout);
+
+	sd_notifyf(0, "READY=1\nSTATUS=cgroup %s, memory.max %s", cg + 3, mem);
+
+	int wd = sd_watchdog_enabled(0, &wd_usec);          /* >0 if WatchdogSec= is set */
+	for (;;) {
+		/* real work would go here */
+		if (wd > 0)
+			sd_notify(0, "WATCHDOG=1");
+		usleep(wd > 0 ? wd_usec / 2 : 1000000);
+	}
+}
+```
+
+```ini title="/etc/systemd/system/cgview.service"
+[Unit]
+Description=Show the cgroup view of a service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/cgview
+WatchdogSec=5
+MemoryMax=32M
+Restart=on-failure
+```
+
+```makefile title="Makefile"
+CFLAGS += -Wall -O2 $(shell pkg-config --cflags libsystemd)
+LDLIBS += $(shell pkg-config --libs libsystemd)
+cgview: cgview.c
+```
+
+```bash
+make && sudo install cgview /usr/local/bin/
+sudo systemctl daemon-reload && sudo systemctl start cgview
+systemctl status cgview          # Status: "cgroup /system.slice/cgview.service, memory.max 33554432"
+journalctl -u cgview -o cat
+```
+
+Stop sending `WATCHDOG=1` (for example with `kill -STOP`) and systemd kills and restarts the service after 5 seconds.
+
+## Important interfaces and functions
+
+| Name | Where | Purpose |
+|---|---|---|
+| `sd_notify()` / `sd_notifyf()` | libsystemd | Send `READY=1`, `STATUS=`, `WATCHDOG=1`, `STOPPING=1` to the manager |
+| `sd_watchdog_enabled()` | libsystemd | Read the watchdog interval systemd configured |
+| `sd_listen_fds()` | libsystemd | Get sockets passed by socket activation |
+| `org.freedesktop.systemd1.Manager` | D-Bus | `StartUnit`, `StopUnit`, `ListUnits`, `Subscribe` — what `systemctl` calls |
+| `/run/systemd/notify` | Unix socket | Where notifications are sent (`NOTIFY_SOCKET`) |
+| `cgroup.events` (`populated`) | Kernel | Tells systemd when a cgroup becomes empty |
+
+## Kernel configuration required by systemd
+
+systemd documents its kernel requirements in the `README` of its source tree. The essential options:
+
+```kconfig
+CONFIG_DEVTMPFS=y
+CONFIG_CGROUPS=y
+CONFIG_INOTIFY_USER=y
+CONFIG_SIGNALFD=y
+CONFIG_TIMERFD=y
+CONFIG_EPOLL=y
+CONFIG_UNIX=y
+CONFIG_SYSFS=y
+CONFIG_PROC_FS=y
+CONFIG_FHANDLE=y
+CONFIG_AUTOFS_FS=y                # automount units
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_TMPFS_XATTR=y
+CONFIG_SECCOMP=y                  # SystemCallFilter=
+CONFIG_SECCOMP_FILTER=y
+CONFIG_CGROUP_BPF=y               # IPAddressDeny=, device access control
+CONFIG_MEMCG=y                    # MemoryMax= and OOM handling
+CONFIG_WATCHDOG=y                 # RuntimeWatchdogSec= with a hardware watchdog driver
+```
+
+<Callout type="verify">
+The exact required and recommended option list changes with each systemd release (for example minimum kernel versions and new BPF features). Check the `README` file of the systemd version your distribution ships.
+</Callout>
+
+On Yocto and Buildroot, systemd components are switched on and off at build time (meson options such as `-Dnetworkd=false`, `-Dresolve=false`), which is how embedded images reduce its size.
+
+## Debugging procedure
+
+1. **Boot problems** — add `systemd.log_level=debug systemd.log_target=kmsg` to the kernel command line; with `systemd.debug_shell` a root shell is available on tty9 during boot.
+2. **What is the manager doing?** `systemctl list-jobs` shows queued and running jobs; a job stuck in `running` names the blocking unit.
+3. **Why did a unit fail?** `systemctl status app`, then `journalctl -b -u app -o verbose` for exit codes and the signal.
+4. **Dependency problems** — `systemd-analyze verify app.service` checks unit files; `systemctl list-dependencies app` and `systemd-analyze critical-chain` show what pulls in what.
+5. **Kernel-side** — `systemd-cgls` and `cat /sys/fs/cgroup/system.slice/app.service/cgroup.procs` show which processes the kernel counts; `memory.events` shows OOM kills.
+6. **Sandboxing** — when a service works by hand but not under systemd, compare with `systemd-run --pty --property=... /usr/bin/app` adding properties one at a time; `systemd-analyze security app` lists active restrictions.
+
+## Common errors and troubleshooting
 
 | Symptom | Cause |
 |---|---|
 | `Job for x.service failed because of unavailable resources or another system error` | Dependency failed or ExecStart path invalid — `systemctl status`, `journalctl -xeu` |
 | Ordering cycle warnings at boot (`Found ordering cycle`) | Conflicting `After=`/`Before=` — systemd breaks the cycle by dropping a job |
 | Service processes survive stop | `KillMode=none`/`process` or processes escaped to another cgroup |
+| Service killed after `WatchdogSec=` | Main loop blocked or `WATCHDOG=1` never sent — check with `systemctl show -p WatchdogTimestamp` |
+| `Failed to mount API filesystems` at boot | Kernel missing `CONFIG_DEVTMPFS`, cgroups or another required option |
+
+## Theory vs. implementation
+
+- systemd is often described as "an init system". Architecturally it is a **service manager plus a kernel-resource manager**: most of its behavior comes from cgroups, namespaces and file descriptors provided by the kernel.
+- Transactions are described as atomic. In practice, if a job in a transaction fails, units already started stay started; only conflicting jobs are rolled back before execution begins.
+

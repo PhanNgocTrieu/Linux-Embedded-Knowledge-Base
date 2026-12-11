@@ -15,7 +15,11 @@ related:
   - linux-debugging/debugfs
   - linux-debugging/kernel-panic-debugging
   - linux-device-driver/introduction-to-device-drivers
+  - linux-debugging/trace-cmd
+  - linux-kernel/kernel-architecture
 references:
+  - Linux kernel documentation, "Dynamic debug" — https://docs.kernel.org/admin-guide/dynamic-debug-howto.html
+  - Linux kernel documentation, "Using the TRACE_EVENT() macro" and samples/trace_events in the kernel source tree
   - Linux kernel documentation, "Debugging kernel and modules via gdb" — https://docs.kernel.org/dev-tools/gdb-kernel-debugging.html
   - Linux kernel documentation, "Using kgdb, kdb and the kernel debugger internals" — https://docs.kernel.org/dev-tools/kgdb.html
   - Linux kernel documentation, "Fault injection capabilities infrastructure" — https://docs.kernel.org/fault-injection/fault-injection.html
@@ -25,6 +29,46 @@ references:
 ## Overview
 
 Driver bugs fall into a few classes: the driver **does not bind**, it binds but the **hardware does not respond**, it works but **fails under load or races**, or it **crashes** on error/removal paths. Each class has a different first tool.
+
+## Architecture of the kernel debugging facilities
+
+```mermaid
+flowchart TB
+  subgraph US["User-space tools"]
+    T1["dmesg, journalctl"]
+    T2["trace-cmd, perf, bpftrace"]
+    T3["cat and echo on debugfs"]
+    T4["gdb, crash"]
+  end
+  subgraph IF["Kernel interfaces"]
+    KMSG["/dev/kmsg, syslog syscall"]
+    TFS["tracefs /sys/kernel/tracing"]
+    PERF["perf_event_open syscall"]
+    DFS["debugfs /sys/kernel/debug"]
+    KGDB["kgdb over serial, kdump vmcore"]
+  end
+  subgraph CORE["Kernel debug infrastructure"]
+    PRINTK["printk ring buffer and consoles"]
+    DYN["dynamic debug: per call site switches"]
+    FT["ftrace: function hooks, tracepoints, kprobes"]
+    SAN["sanitizers: KASAN, lockdep, KCSAN, kmemleak"]
+    FI["fault injection: failslab, fail_page_alloc"]
+  end
+  DRV["Your driver: dev_dbg, tracepoints, debugfs files"]
+  T1 --> KMSG --> PRINTK
+  T2 --> TFS --> FT
+  T2 --> PERF --> FT
+  T3 --> DFS
+  T4 --> KGDB
+  DRV --> PRINTK
+  DRV --> DYN
+  DRV --> FT
+  DRV --> DFS
+  SAN --> PRINTK
+  FI --> DRV
+```
+
+Every tool on the left is a front end for one kernel facility. Picking a tool means picking the facility: **printk** for rare events, **tracepoints** for frequent events, **debugfs** for state snapshots, **sanitizers** for memory and locking bugs, **debuggers** for hangs and crashes.
 
 ## Decision tree
 
@@ -114,11 +158,236 @@ echo 1 > /proc/self/make-it-fail && modprobe demo_usb
 
 For USB drivers, also test: unplug during I/O, suspend/resume while transferring, rapid plug cycles, and malformed descriptors (e.g. with a programmable gadget or syzkaller's USB fuzzing).
 
-## Common problems
+## Execution flow: what one dev_dbg() costs and where it goes
 
-| Symptom | Likely cause |
+```mermaid
+sequenceDiagram
+  participant U as User (echo to control)
+  participant DD as dynamic debug core
+  participant SK as static key at the call site
+  participant DRV as driver code
+  participant PK as printk ring buffer
+  participant J as journald and consoles
+  U->>DD: file demo.c +p
+  DD->>SK: enable the static key for matching call sites
+  DRV->>SK: reach dev_dbg call
+  SK->>PK: branch taken, format the message
+  PK->>J: /dev/kmsg readers and console drivers
+```
+
+With `CONFIG_DYNAMIC_DEBUG`, a disabled `dev_dbg()` is a patched-out branch (a no-op instruction), so leaving debug statements in production code costs almost nothing. When enabled, the message goes through the normal printk path; on a slow serial console that can change timing enough to hide a race — prefer tracepoints for hot paths.
+
+## User space and kernel space interaction
+
+| Interface | Kernel side | Typical command |
+|---|---|---|
+| `/dev/kmsg`, `syslog(2)` | printk ring buffer | `dmesg -w`, `journalctl -k` |
+| `/sys/kernel/debug/dynamic_debug/control` | dynamic debug | `echo 'module demo_dbg +p' > control` |
+| `/sys/kernel/tracing/` | ftrace, tracepoints, kprobe events | `trace-cmd record -e demo` |
+| `perf_event_open(2)` | perf events (also tracepoints) | `perf record -e demo:demo_xfer -a` |
+| `/sys/kernel/debug/...` | debugfs files created by drivers | `cat /sys/kernel/debug/demo_dbg/state` |
+| `/proc/sysrq-trigger` | SysRq handlers | `echo w > /proc/sysrq-trigger` (blocked tasks) |
+| `/sys/fs/pstore/` | pstore (RAM or flash) | Logs of the previous crash after reboot |
+| Serial line with kgdboc | KGDB | `gdb vmlinux` then `target remote /dev/ttyUSB0` |
+
+## Interaction with other kernel subsystems
+
+- **Compiler and code patching** — ftrace relies on compiler-inserted entry hooks (`-fpatchable-function-entry` or `mcount`) patched at runtime; kprobes place breakpoint instructions; dynamic debug uses static keys.
+- **Locking** — lockdep hooks into every spinlock, mutex and RCU primitive to build a dependency graph.
+- **Memory management** — KASAN keeps shadow memory and is instrumented by the compiler; kmemleak scans memory like a garbage collector.
+- **Consoles and TTY** — printk output reaches serial consoles synchronously or through console threads (nbcon consoles in recent kernels); this affects timing.
+- **Crash handling** — panic, kdump (`kexec` into a capture kernel) and pstore preserve state across reboots.
+
+## Practical example — instrumenting a driver for debugging
+
+A small module showing the three instrumentation styles a driver should have: **dynamic debug** messages, a **custom tracepoint**, and a **debugfs state file**. A timer stands in for hardware completions.
+
+```c title="demo_trace.h — tracepoint definition"
+/* SPDX-License-Identifier: GPL-2.0 */
+#undef TRACE_SYSTEM
+#define TRACE_SYSTEM demo
+
+#if !defined(_DEMO_TRACE_H) || defined(TRACE_HEADER_MULTI_READ)
+#define _DEMO_TRACE_H
+
+#include <linux/tracepoint.h>
+
+TRACE_EVENT(demo_xfer,
+	TP_PROTO(unsigned int ep, int len, int status),
+	TP_ARGS(ep, len, status),
+	TP_STRUCT__entry(
+		__field(unsigned int, ep)
+		__field(int, len)
+		__field(int, status)
+	),
+	TP_fast_assign(
+		__entry->ep = ep;
+		__entry->len = len;
+		__entry->status = status;
+	),
+	TP_printk("ep=%u len=%d status=%d",
+		  __entry->ep, __entry->len, __entry->status)
+);
+
+#endif /* _DEMO_TRACE_H */
+
+#undef TRACE_INCLUDE_PATH
+#define TRACE_INCLUDE_PATH .
+#define TRACE_INCLUDE_FILE demo_trace
+#include <trace/define_trace.h>
+```
+
+```c title="demo_dbg.c"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/timer.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
+#include <linux/random.h>
+
+#define CREATE_TRACE_POINTS
+#include "demo_trace.h"
+
+static struct timer_list xfer_timer;
+static struct dentry *dbg_dir;
+static u32 n_ok, n_err;
+static int last_status;
+
+static void xfer_complete(struct timer_list *t)
+{
+	int len = get_random_u32_below(512);
+	int status = (get_random_u32_below(20) == 0) ? -EPROTO : 0;
+
+	trace_demo_xfer(1, len, status);              /* cheap, for every event */
+	if (status) {
+		n_err++;
+		pr_debug("xfer failed: %d\n", status);    /* off unless enabled */
+	} else {
+		n_ok++;
+	}
+	last_status = status;
+	mod_timer(&xfer_timer, jiffies + msecs_to_jiffies(10));
+}
+
+static int state_show(struct seq_file *m, void *unused)
+{
+	seq_printf(m, "ok=%u err=%u last_status=%d\n", n_ok, n_err, last_status);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(state);
+
+static int __init demo_dbg_init(void)
+{
+	dbg_dir = debugfs_create_dir("demo_dbg", NULL);
+	debugfs_create_file("state", 0444, dbg_dir, NULL, &state_fops);
+	debugfs_create_u32("errors", 0644, dbg_dir, &n_err);   /* writable: reset counter */
+	timer_setup(&xfer_timer, xfer_complete, 0);
+	mod_timer(&xfer_timer, jiffies + msecs_to_jiffies(10));
+	return 0;
+}
+
+static void __exit demo_dbg_exit(void)
+{
+	timer_delete_sync(&xfer_timer);
+	debugfs_remove(dbg_dir);                     /* removes the directory recursively */
+}
+
+module_init(demo_dbg_init);
+module_exit(demo_dbg_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Debug instrumentation example: dynamic debug, tracepoint, debugfs");
+```
+
+```makefile title="Makefile"
+obj-m += demo_dbg.o
+CFLAGS_demo_dbg.o := -I$(src)      # lets define_trace.h find demo_trace.h
+KDIR ?= /lib/modules/$(shell uname -r)/build
+all:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+```
+
+```bash
+sudo insmod demo_dbg.ko
+cat /sys/kernel/debug/demo_dbg/state                       # ok=... err=... last_status=...
+echo 'module demo_dbg +p' | sudo tee /sys/kernel/debug/dynamic_debug/control
+dmesg -w                                                   # "xfer failed: -71" lines
+sudo trace-cmd record -e demo:demo_xfer -f 'status != 0' sleep 5 && trace-cmd report | head
+sudo rmmod demo_dbg
+```
+
+<Callout type="version">
+`get_random_u32_below()` exists since Linux 6.2 (older code used `prandom_u32_max()`), and `timer_delete_sync()` since 6.2. `debugfs_remove()` removes recursively since 5.x; `debugfs_remove_recursive()` is an older alias.
+</Callout>
+
+## Important kernel functions and macros
+
+| Name | Purpose |
 |---|---|
-| Probe never called | Compatible string typo, node disabled, driver not registered for that bus |
-| `probe ... failed with error -22` | Invalid DT property / missing resource |
-| Works once, fails after unbind/bind | Resources not released or state not reinitialized |
-| Hang when reading a register | Block clock-gated or in reset |
+| `dev_dbg()` / `pr_debug()` | Debug messages controlled by dynamic debug |
+| `dev_err_probe()` | Error logging in probe that records deferral reasons |
+| `dev_warn_ratelimited()` / `dev_err_once()` | Avoid log storms in hot paths |
+| `TRACE_EVENT()` / `trace_<name>()` | Define and emit a tracepoint |
+| `trace_printk()` | Quick temporary tracing into the ftrace buffer (development only — prints a warning banner) |
+| `debugfs_create_dir()` / `debugfs_create_file()` / `debugfs_create_u32()` | Expose state for inspection |
+| `DEFINE_SHOW_ATTRIBUTE()` | Generate `file_operations` for a seq_file show function |
+| `WARN_ON()` / `WARN_ONCE()` | Report impossible states with a backtrace without crashing |
+| `print_hex_dump_debug()` | Dump buffers (descriptors, packets) through dynamic debug |
+
+## Kconfig and Makefile
+
+A development kernel for driver work (the kernel tree also ships `kernel/configs/debug.config`, applied with `make debug.config`):
+
+```kconfig
+CONFIG_DEBUG_INFO_DWARF5=y        # symbols for gdb, decode_stacktrace.sh, crash
+CONFIG_DYNAMIC_DEBUG=y
+CONFIG_DEBUG_FS=y
+CONFIG_FTRACE=y
+CONFIG_FUNCTION_TRACER=y
+CONFIG_FUNCTION_GRAPH_TRACER=y
+CONFIG_KPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_PROVE_LOCKING=y            # lockdep
+CONFIG_DEBUG_ATOMIC_SLEEP=y
+CONFIG_KASAN=y
+CONFIG_DEBUG_KMEMLEAK=y
+CONFIG_DEBUG_OBJECTS_TIMERS=y
+CONFIG_DEBUG_OBJECTS_WORK=y
+CONFIG_FAULT_INJECTION=y
+CONFIG_FAILSLAB=y
+CONFIG_FAULT_INJECTION_DEBUG_FS=y
+CONFIG_MAGIC_SYSRQ=y
+CONFIG_KGDB=y
+CONFIG_KGDB_SERIAL_CONSOLE=y
+CONFIG_GDB_SCRIPTS=y
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y               # keep the last oops across a warm reset
+```
+
+These options cost memory and speed (KASAN roughly doubles memory use and slows the kernel considerably). Keep a separate debug build of the product kernel instead of enabling them in production.
+
+## Debugging procedure (summary)
+
+1. **Classify** the problem with the decision tree above.
+2. **Collect state before changing anything**: `dmesg`, `devices_deferred`, resource summaries, `/proc/interrupts`, debugfs state files.
+3. **Reproduce reliably** — a script that triggers the bug (bind/unbind loop, plug cycle, stress test) is worth more than any tool.
+4. **Instrument at the right level** — dynamic debug for control flow, tracepoints for timing and frequent events, function graph tracing for "which code ran".
+5. **Turn on sanitizers** in a debug build: most "random" driver bugs are lifetime, locking or context bugs that KASAN, lockdep and `DEBUG_ATOMIC_SLEEP` report precisely.
+6. **For hangs and crashes**, use SysRq (`w`, `l`, `t`), kgdb or JTAG, and decode oopses with `scripts/decode_stacktrace.sh` — see [Kernel Panic Debugging](/docs/linux-debugging/kernel-panic-debugging).
+7. **Confirm the fix** with the same reproduction script and keep it as a regression test.
+
+## Common errors and troubleshooting
+
+| Symptom | Likely cause | Next step |
+|---|---|---|
+| Probe never called | Compatible string typo, node disabled, driver not registered for that bus | Compare `modalias` with the match table |
+| `probe ... failed with error -22` | Invalid DT property / missing resource | Add `dev_err_probe()` messages at each failure point |
+| Works once, fails after unbind/bind | Resources not released or state not reinitialized | Bind/unbind loop with KASAN and `DEBUG_OBJECTS` |
+| Hang when reading a register | Block clock-gated or in reset | Check `clk_summary`, runtime PM status, reset lines |
+| Bug disappears when debug prints are added | Timing-dependent race; console output changes timing | Use tracepoints instead of printk; enable lockdep/KCSAN |
+| Tracepoint does not appear in `events/` | `CREATE_TRACE_POINTS` missing in exactly one `.c` file, or include path wrong | Check the build log and `CFLAGS_x.o := -I$(src)` |
+| debugfs empty | Not mounted or `CONFIG_DEBUG_FS` off, or restricted by `debugfs=` boot option | `mount -t debugfs none /sys/kernel/debug` |
+
+## Theory vs. implementation
+
+- The decision tree assumes one bug at a time. Real failures are often chains (a deferral hides a missing regulator, which hides a wrong DT property); fix the first visible error, then re-run the whole procedure.
+- Debug kernels behave differently from production kernels: sanitizers change timing and memory layout. A bug that only reproduces in production may need lighter instrumentation (tracepoints, pstore) rather than a full debug build.

@@ -77,6 +77,42 @@ flowchart TB
 - **Drivers** plug into the cores through *framework APIs* — a network driver registers a `net_device` with `net/`, a block driver registers a `gendisk` with `block/`, a USB function registers with the USB core.
 - **Arch code** isolates everything CPU-specific so that the rest of the kernel is portable.
 
+## User space and kernel space interaction: one system call end to end
+
+All interaction from user space enters the kernel through an exception: a system call, a page fault or an interrupt. Following a `read()` on a character device on Arm64 shows how the layers connect.
+
+```mermaid
+sequenceDiagram
+  participant APP as Application
+  participant LIBC as C library
+  participant ENTRY as arch entry code (arm64)
+  participant SYS as syscall table
+  participant VFS as VFS (fs/read_write.c)
+  participant DRV as driver read method
+  APP->>LIBC: read(fd, buf, n)
+  LIBC->>ENTRY: svc 0 with syscall number in x8
+  ENTRY->>ENTRY: el0t_64_sync, el0_svc, save registers
+  ENTRY->>SYS: invoke_syscall
+  SYS->>VFS: __arm64_sys_read, ksys_read, vfs_read
+  VFS->>DRV: file f_op read
+  DRV->>DRV: wait for data (may sleep), copy_to_user
+  DRV-->>VFS: bytes copied or negative errno
+  VFS-->>ENTRY: return value in x0
+  ENTRY->>ENTRY: exit work: signals, reschedule if needed
+  ENTRY-->>LIBC: eret to EL0
+  LIBC-->>APP: return value, errno set if negative
+```
+
+| Step | What crosses the boundary | Rule |
+|---|---|---|
+| Entry | Registers only (syscall number and arguments) | The kernel never trusts them: every pointer is a user address |
+| Data in | `copy_from_user()`, `get_user()` | May fault and sleep; returns the number of bytes **not** copied |
+| Data out | `copy_to_user()`, `put_user()` | Same; check the return value |
+| Errors | Negative errno in the return register | The C library converts it to `-1` and `errno` |
+| Exit | Pending signals and rescheduling are handled before returning | A long-running kernel loop should call `cond_resched()` or check `signal_pending()` |
+
+Other entry points follow the same pattern: page faults enter through the exception vector and `do_page_fault()` (arch code) into `handle_mm_fault()`; interrupts enter through the IRQ vector into the generic IRQ layer.
+
 ## Execution contexts
 
 Every piece of kernel code runs in one of a few **contexts**, and the context determines what it is allowed to do:
@@ -185,29 +221,168 @@ sequenceDiagram
   NET->>APP: wake reader, recv() returns data
 ```
 
-## Linux commands
+## Practical example — observing execution contexts
+
+The module below runs code in four contexts — module init (process context), a work item (kernel thread), a timer (softirq) and an hrtimer (hard IRQ on most configurations) — and prints what the kernel reports in each.
+
+```c title="ctxdemo.c"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/timer.h>
+#include <linux/hrtimer.h>
+#include <linux/workqueue.h>
+#include <linux/preempt.h>
+#include <linux/sched.h>
+
+static struct timer_list demo_timer;
+static struct hrtimer demo_hrtimer;
+static struct work_struct demo_work;
+
+static void report(const char *where)
+{
+	pr_info("%-8s task=%d hardirq=%d serving_softirq=%d preemptible=%d comm=%s cpu=%d\n",
+		where, !!in_task(), !!in_hardirq(), !!in_serving_softirq(),
+		!!preemptible(), current->comm, raw_smp_processor_id());
+}
+
+static void demo_work_fn(struct work_struct *w)
+{
+	report("work");                 /* may sleep here */
+}
+
+static void demo_timer_fn(struct timer_list *t)
+{
+	report("timer");                /* softirq: must not sleep */
+	schedule_work(&demo_work);      /* defer sleeping work */
+}
+
+static enum hrtimer_restart demo_hrtimer_fn(struct hrtimer *t)
+{
+	report("hrtimer");
+	return HRTIMER_NORESTART;
+}
+
+static int __init ctxdemo_init(void)
+{
+	report("init");
+	INIT_WORK(&demo_work, demo_work_fn);
+	timer_setup(&demo_timer, demo_timer_fn, 0);
+	mod_timer(&demo_timer, jiffies + msecs_to_jiffies(100));
+	hrtimer_init(&demo_hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	demo_hrtimer.function = demo_hrtimer_fn;
+	hrtimer_start(&demo_hrtimer, ms_to_ktime(50), HRTIMER_MODE_REL);
+	return 0;
+}
+
+static void __exit ctxdemo_exit(void)
+{
+	hrtimer_cancel(&demo_hrtimer);
+	timer_delete_sync(&demo_timer);
+	cancel_work_sync(&demo_work);
+}
+
+module_init(ctxdemo_init);
+module_exit(ctxdemo_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Print the execution context of common kernel callbacks");
+```
+
+Typical output on a non-RT kernel:
+
+```text
+init     task=1 hardirq=0 serving_softirq=0 preemptible=1 comm=insmod cpu=2
+hrtimer  task=0 hardirq=1 serving_softirq=0 preemptible=0 comm=swapper/2 cpu=2
+timer    task=0 hardirq=0 serving_softirq=1 preemptible=0 comm=swapper/2 cpu=2
+work     task=1 hardirq=0 serving_softirq=0 preemptible=1 comm=kworker/2:1 cpu=2
+```
+
+<Callout type="version">
+`timer_delete_sync()` exists since Linux 6.2 (older code uses `del_timer_sync()`). Newer kernels (6.13 and later) add `hrtimer_setup()`, and `hrtimer_init()` plus assigning `.function` was removed in a later release; on 6.12 the code above is correct. With `CONFIG_PREEMPT_RT` (mainline since 6.12) most softirq work and many hrtimers run in threads, so the printed contexts differ — which is exactly why drivers must use the right APIs instead of assuming a context.
+</Callout>
+
+## Important kernel functions
+
+| Function / macro | Purpose | Context rule |
+|---|---|---|
+| `schedule()` | Give up the CPU; the core of sleeping | Process context only |
+| `might_sleep()` | Debug assertion placed in functions that can sleep | Triggers a warning in atomic context with `CONFIG_DEBUG_ATOMIC_SLEEP` |
+| `cond_resched()` | Voluntary preemption point in long loops | Process context |
+| `copy_to_user()` / `copy_from_user()` | Move data across the user/kernel boundary | Process context, may sleep |
+| `container_of()` | Get the outer object from an embedded member | Any |
+| `kmalloc()` / `kfree()` | General-purpose allocation | `GFP_KERNEL` may sleep; `GFP_ATOMIC` does not |
+| `request_irq()` / `request_threaded_irq()` | Connect a handler to an interrupt line | Called in process context |
+| `queue_work()` / `schedule_work()` | Defer work to a kernel thread | Callable from any context |
+| `device_add()` | Register a device in the device model, create sysfs entries, emit a uevent | Process context |
+| `kobject_uevent()` | Send a hotplug event to user space | Process context |
+| `printk()` / `pr_info()` / `dev_info()` | Log to the kernel ring buffer | Any context |
+
+## Kconfig and Makefile
+
+Architecture-level options decide how the whole kernel behaves:
+
+```kconfig
+CONFIG_SMP=y                  # multiprocessor support: real concurrency
+CONFIG_PREEMPT=y              # full preemption (alternatives: PREEMPT_NONE, PREEMPT_VOLUNTARY)
+# CONFIG_PREEMPT_RT is not set  # real-time preemption, mainline since 6.12
+CONFIG_HZ_250=y               # timer tick frequency
+CONFIG_NO_HZ_IDLE=y           # no periodic tick on idle CPUs
+CONFIG_MODULES=y              # loadable module support
+CONFIG_MMU=y                  # virtual memory (always on Arm64 and x86-64)
+CONFIG_DEBUG_ATOMIC_SLEEP=y   # development kernels: catch sleeping in atomic context
+CONFIG_PROVE_LOCKING=y        # development kernels: lockdep
+```
+
+Kbuild mirrors the architecture diagram: each subsystem directory is pulled into the build by the top-level `Kbuild`/`Makefile` and then by its own `Makefile` (abridged):
+
+```makefile
+# top level (simplified): one directory per subsystem
+obj-y	+= init/ kernel/ mm/ fs/ ipc/ security/ crypto/ block/
+obj-y	+= drivers/ sound/ net/ lib/ arch/$(SRCARCH)/
+
+# kernel/Makefile (excerpt): core infrastructure is always built in
+obj-y	+= fork.o exec_domain.o panic.o cpu.o exit.o softirq.o resource.o
+obj-y	+= sched/ locking/ power/ printk/ irq/ rcu/ time/
+```
+
+<Callout type="verify">
+Both excerpts are simplified for teaching. In current kernels the top-level list lives partly in the top-level `Kbuild` file and is ordered for link-time initialization, and `kernel/Makefile` contains many more objects. Read the files in your tree for the exact contents.
+</Callout>
+
+## Linux commands for testing
 
 ```bash
 uname -r; cat /proc/version
 cat /proc/interrupts                      # IRQ subsystem
 cat /proc/softirqs                        # softirq activity per CPU
 ls /sys/bus/*/drivers | head              # drivers per bus
-cat /proc/slabinfo | head                 # slab allocator caches (root)
-ps -eo pid,comm | grep -E '\[(kworker|ksoftirqd|rcu)'
+sudo cat /proc/slabinfo | head            # slab allocator caches
+ps -eo pid,comm | grep -E 'kworker|ksoftirqd|rcu'
 zcat /proc/config.gz | grep -E 'CONFIG_PREEMPT(_RT)?=|CONFIG_SMP='
+sudo insmod ctxdemo.ko && dmesg | tail -4 && sudo rmmod ctxdemo
+sudo strace -e trace=read cat /dev/null    # watch the system call boundary from user space
 ```
 
-## Debugging hints
+## Debugging procedure
 
-- Enable `CONFIG_DEBUG_ATOMIC_SLEEP`, `CONFIG_PROVE_LOCKING` (lockdep), `CONFIG_KASAN` and `CONFIG_DEBUG_OBJECTS` in development kernels: they turn silent context, locking and memory bugs into clear reports.
-- Read oops messages carefully: they include the context (`in_interrupt`), the call trace and the registers — see [Kernel Panic Debugging](/docs/linux-debugging/kernel-panic-debugging).
+1. **Identify the context** of the failing code first: an oops prints `in_interrupt`/`softirq` hints and the task name; a `kworker` or `irq/NN-` thread in the trace tells you which deferred mechanism ran it.
+2. **Identify the subsystem boundary** that was crossed: the call trace shows the transition (for example `vfs_read` → driver, `usb_hcd_giveback_urb` → driver completion).
+3. **Turn on the matching debug option**: lockdep for deadlocks, `DEBUG_ATOMIC_SLEEP` for context violations, KASAN for memory corruption, `DEBUG_OBJECTS` for timer/work lifetime bugs.
+4. **Trace the path**: `ftrace` function graph on the subsystem entry function (for example `vfs_read`) shows which code ran and how long it took — see [ftrace](/docs/linux-debugging/ftrace).
+5. Read oops messages carefully: they include the context, the call trace and the registers — see [Kernel Panic Debugging](/docs/linux-debugging/kernel-panic-debugging).
 
-## Common problems
+## Common errors and troubleshooting
 
-| Message / symptom | Meaning |
-|---|---|
-| `BUG: scheduling while atomic` | Code slept while holding a spinlock or in IRQ/softirq context |
-| `BUG: sleeping function called from invalid context` | Same, detected earlier by `might_sleep()` |
-| `Unable to handle kernel NULL pointer dereference` | Classic oops; often lifetime/probe-order bug |
-| `possible circular locking dependency detected` | lockdep found a potential deadlock |
-| Module fails with `Unknown symbol` | Using an internal API not exported (or `EXPORT_SYMBOL_GPL` from a non-GPL module) |
+| Message / symptom | Meaning | What to do |
+|---|---|---|
+| `BUG: scheduling while atomic` | Code slept while holding a spinlock or in IRQ/softirq context | Move the sleeping part to a work item or threaded IRQ |
+| `BUG: sleeping function called from invalid context` | Same, detected earlier by `might_sleep()` | Read the stack to find the sleeping call |
+| `Unable to handle kernel NULL pointer dereference` | Classic oops; often lifetime/probe-order bug | Check reference counting and init order |
+| `possible circular locking dependency detected` | lockdep found a potential deadlock | Define one lock order and follow it |
+| Module fails with `Unknown symbol` | Using an internal API not exported (or `EXPORT_SYMBOL_GPL` from a non-GPL module) | Use an exported API, fix the license |
+| `rcu_sched self-detected stall` | A CPU looped in the kernel without scheduling | Add `cond_resched()`, look for infinite loops with IRQs disabled |
+| `soft lockup - CPU#N stuck` | Same class of problem, detected by the watchdog | Inspect the reported stack |
+
+## Theory vs. implementation
+
+- Textbooks often describe the kernel as layers. In practice subsystems call each other in both directions (the block layer calls into memory management for reclaim, memory management calls back into filesystems for writeback), so the diagram shows **dependencies**, not a strict stack.
+- Execution context rules are fixed in theory but configuration-dependent in practice: `CONFIG_PREEMPT_RT` turns most spinlocks into sleeping locks and runs interrupt handlers in threads. Code that follows the documented API rules works in both worlds; code that relies on observed behavior does not.

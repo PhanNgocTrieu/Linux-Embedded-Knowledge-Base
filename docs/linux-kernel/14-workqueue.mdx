@@ -218,7 +218,90 @@ In a real product, ID-pin based role detection is usually already handled by gen
 
 Use a system workqueue for occasional short work; allocate your own when you need specific flags, ordering, or `flush_workqueue()` semantics (flushing system workqueues is forbidden).
 
-## Debugging
+## Execution flow
+
+```mermaid
+sequenceDiagram
+  participant SRC as Caller (IRQ handler or driver)
+  participant WQ as queue_work
+  participant POOL as worker pool (per CPU or unbound)
+  participant KW as kworker thread
+  participant FN as work function
+  SRC->>WQ: queue_work(wq, work)
+  WQ->>WQ: test_and_set PENDING bit, return false if already pending
+  WQ->>POOL: insert into the pool worklist via the pool_workqueue
+  POOL->>KW: wake an idle worker if no worker is running
+  KW->>KW: worker_thread picks the next item
+  KW->>FN: process_one_work clears PENDING, calls fn
+  FN-->>KW: return
+  Note over POOL,KW: if fn sleeps, concurrency management may wake another worker
+```
+
+The `PENDING` bit explains a common surprise: queuing an item that is already pending does nothing, but queuing it while it is **running** schedules one more execution.
+
+## User space and kernel space interaction
+
+| Interface | Purpose |
+|---|---|
+| `ps`, `top` (`kworker/2:1`, `kworker/u8:3`, `kworker/1:1H`) | Worker threads: bound per CPU, unbound (`u`), high priority (`H`) |
+| `/sys/devices/virtual/workqueue/` | Workqueues created with `WQ_SYSFS`: `cpumask`, `nice`, `max_active`, `affinity_scope` (6.5+) |
+| `/sys/devices/virtual/workqueue/cpumask` | Global CPU mask for unbound workqueues (isolate real-time CPUs) |
+| Boot parameters `workqueue.power_efficient`, `workqueue.default_affinity_scope` | Global policy |
+| tracefs `events/workqueue/*` | `workqueue_queue_work`, `workqueue_activate_work`, `workqueue_execute_start`, `workqueue_execute_end` |
+
+## Interaction with other kernel subsystems
+
+- **Scheduler** — workers are normal kernel threads (CFS/EEVDF; `WQ_HIGHPRI` uses nice −20). Concurrency management hooks into the scheduler to notice when a worker sleeps.
+- **Power management** — `WQ_FREEZABLE` workqueues are frozen by the freezer during suspend; `system_power_efficient_wq` may run on any CPU to avoid waking idle ones.
+- **Memory reclaim** — `WQ_MEM_RECLAIM` creates a rescuer thread so the workqueue can make progress when new workers cannot be allocated.
+- **CPU hotplug** — per-CPU pools are unbound from an offlined CPU; work queued for it runs elsewhere.
+- **Interrupts and timers** — `queue_work()` and `mod_delayed_work()` are safe from hard IRQ context; delayed work uses a timer internally.
+
+## Important kernel functions
+
+| Function | Purpose |
+|---|---|
+| `INIT_WORK()` / `INIT_DELAYED_WORK()` | Initialize a work item |
+| `alloc_workqueue()` / `alloc_ordered_workqueue()` / `destroy_workqueue()` | Create and destroy a workqueue |
+| `queue_work()` / `schedule_work()` | Queue on a given workqueue / on `system_wq` |
+| `queue_delayed_work()` / `mod_delayed_work()` | Queue after a delay / change the delay of a pending item |
+| `flush_work()` | Wait for one item to finish |
+| `cancel_work_sync()` / `cancel_delayed_work_sync()` | Cancel and wait; required before freeing the containing structure |
+| `disable_work_sync()` / `enable_work()` (6.10+) | Cancel and keep the item from being queued again until enabled |
+| `flush_workqueue()` | Wait for all items on your own workqueue (never on system workqueues) |
+| `process_one_work()` / `worker_thread()` (internal) | Execution loop in `kernel/workqueue.c`; appear in stack traces |
+
+## Kconfig and Makefile
+
+```kconfig
+CONFIG_WQ_WATCHDOG=y                     # detect stalled worker pools ("workqueue lockup")
+CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y      # power-efficient workqueues unbound by default (mobile/embedded)
+CONFIG_WQ_CPU_INTENSIVE_REPORT=y         # report items that should be WQ_CPU_INTENSIVE (6.5+)
+```
+
+The implementation is a single always-built file: `obj-y += workqueue.o` in `kernel/Makefile`.
+
+## Linux commands for testing
+
+```bash
+ps -eo pid,ni,comm | grep kworker
+ls /sys/devices/virtual/workqueue/
+cat /sys/devices/virtual/workqueue/cpumask
+cd /sys/kernel/tracing && echo 1 > events/workqueue/workqueue_execute_start/enable && cat trace_pipe
+# Driver example above: toggle the ID line and watch one role change per stable edge
+dmesg -w | grep 'role ->'
+```
+
+## Debugging procedure
+
+1. **Is the item queued?** Trace `workqueue_queue_work` filtered on your function (`echo 'function == "cable_det_work"' > events/workqueue/workqueue_queue_work/filter`).
+2. **Does it start and finish?** Compare `workqueue_execute_start` and `workqueue_execute_end` timestamps; a start without an end means the function is blocked.
+3. **Where is it blocked?** `cat /proc/PID/stack` of the `kworker` or `echo w > /proc/sysrq-trigger` (dump blocked tasks).
+4. **Pool stalled?** `BUG: workqueue lockup` messages from the watchdog print the pool and the busy items; `tools/workqueue/wq_dump.py` (drgn) shows the full state.
+5. **Lifetime bug?** Enable `CONFIG_DEBUG_OBJECTS_WORK` to catch freeing of active work items.
+
+## Debugging tools and warnings
+
 
 ```bash
 ps -eo pid,comm | grep kworker                  # kworker/CPU:ID[H] (bound), kworker/uN:ID (unbound)
@@ -233,7 +316,7 @@ Kernel warnings worth knowing:
 - `workqueue: <fn> hogged CPU for >10000us` — CPU-intensive work on a per-CPU workqueue; use `WQ_UNBOUND` or `WQ_CPU_INTENSIVE`.
 - `BUG: workqueue lockup - pool cpus=0 ... stuck for 30s!` — a work item blocked forever (deadlock or waiting on hardware).
 
-## Common problems
+## Common errors and troubleshooting
 
 | Symptom | Cause |
 |---|---|
@@ -241,3 +324,9 @@ Kernel warnings worth knowing:
 | Deadlock in `cancel_work_sync()` | Called while holding a lock that the work function also takes |
 | Work runs only once despite several `queue_work` calls | Expected: queuing a pending item is a no-op; use a counter/list for events |
 | Work executes during suspend and accesses suspended hardware | Use `WQ_FREEZABLE` or cancel in `suspend()` |
+
+## Theory vs. implementation
+
+- Older books describe one kernel thread per workqueue per CPU. Since 2.6.36 Linux uses **concurrency-managed workqueues**: workqueues are front ends, and shared worker pools execute the items. This is why `ps` shows `kworker` threads instead of one thread per driver.
+- Ordering is guaranteed only on ordered workqueues. On normal workqueues two items can run in parallel on different CPUs, even if they were queued in a fixed order.
+

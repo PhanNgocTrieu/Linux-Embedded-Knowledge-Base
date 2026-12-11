@@ -175,12 +175,124 @@ echo 1 > /sys/kernel/tracing/events/gadget/enable   # gadget core trace events
 echo 1 > /sys/kernel/tracing/events/dwc3/enable     # controller-level trace events
 ```
 
-## Common problems
+## User space and kernel space interaction
 
-| Symptom | Cause |
-|---|---|
-| `echo ... > UDC` → `No such device` | Wrong name or controller in host role / gadget support not built |
-| `Device or resource busy` | Another gadget bound to that UDC |
-| Host sees nothing after binding | No VBUS detected, pull-up not enabled (role switch says host/none), cable |
-| `usb_ep_autoconfig` failure → bind error | Not enough endpoints for all functions on this UDC |
-| Windows shows unknown device | Missing IAD/OS descriptors or unsupported class combination |
+| User-space action | Kernel side | Effect |
+|---|---|---|
+| `mkdir functions/ncm.usb0` | `drivers/usb/gadget/configfs.c` calls `usb_get_function_instance("ncm")` | Loads `usb_f_ncm.ko` if needed and allocates an instance |
+| `ln -s functions/ncm.usb0 configs/c.1/` | configfs link handler | Adds the function to the configuration (not yet bound) |
+| `echo NAME > UDC` | `gadget_dev_desc_UDC_store()` → `usb_gadget_register_driver()` | Calls `bind()` of every function, starts the UDC |
+| `echo "" > UDC` | `usb_gadget_unregister_driver()` | Disconnects from the host and unbinds |
+| write to FunctionFS `ep0` | `f_fs.c` | Supplies descriptors and strings of a user-space function |
+| `read`/`write` on `/dev/ttyGS0`, traffic on `usb0` | `u_serial.c`, `u_ether.c` | Data path of kernel functions |
+| reading `/sys/class/udc/NAME/state` | `udc/core.c` | Observing attach/configured/suspended |
+
+Uevents from `/sys/class/udc` (add/remove of the UDC, and `change` events when the gadget state changes) are what a USB manager listens to.
+
+## Interaction between kernel subsystems
+
+- **configfs** provides the directory tree and calls into the composite framework.
+- **Networking** — `u_ether.c` registers the `usb0` netdev for NCM/ECM/RNDIS functions.
+- **TTY** — `u_serial.c` registers `/dev/ttyGS*` for ACM and generic serial.
+- **Block/VFS** — `f_mass_storage` opens a backing file or block device through the VFS.
+- **Role switch / Type-C** — decide whether the UDC is usable at all; on DWC3 the gadget side only runs in the device role.
+- **PHY, clocks, regulators** — the UDC driver powers them in `udc_start()`.
+
+## Important kernel functions
+
+| Function | File | Purpose |
+|---|---|---|
+| `usb_add_gadget_udc()` | `drivers/usb/gadget/udc/core.c` | UDC driver registers its controller |
+| `usb_gadget_register_driver()` | `drivers/usb/gadget/udc/core.c` | Binds a gadget driver (composite) to a UDC |
+| `usb_composite_probe()` | `drivers/usb/gadget/composite.c` | Registers a legacy composite driver (`g_ether`, `g_zero`) |
+| `usb_add_function()` | `drivers/usb/gadget/composite.c` | Adds a function to a configuration and calls its `bind()` |
+| `usb_interface_id()` | `drivers/usb/gadget/composite.c` | Allocates an interface number inside `bind()` |
+| `usb_ep_autoconfig()` | `drivers/usb/gadget/epautoconf.c` | Picks a hardware endpoint matching a descriptor |
+| `config_ep_by_speed()` | `drivers/usb/gadget/composite.c` | Selects FS/HS/SS descriptors for the connected speed |
+| `usb_ep_enable()` / `usb_ep_queue()` / `usb_ep_dequeue()` | `include/linux/usb/gadget.h` | Endpoint control and I/O |
+| `usb_gadget_connect()` / `usb_gadget_disconnect()` | `drivers/usb/gadget/udc/core.c` | Turn the D+ pull-up on or off (soft connect) |
+
+## Kconfig and Makefile
+
+```kconfig
+CONFIG_USB_GADGET=y
+CONFIG_USB_LIBCOMPOSITE=m              # selected by the options below
+CONFIG_USB_CONFIGFS=m
+CONFIG_USB_CONFIGFS_NCM=y
+CONFIG_USB_CONFIGFS_ECM=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_CONFIGFS_MASS_STORAGE=y
+CONFIG_USB_CONFIGFS_F_FS=y
+CONFIG_USB_CONFIGFS_F_HID=y
+CONFIG_USB_CONFIGFS_F_LB_SS=y          # loopback and source/sink test functions
+CONFIG_USB_ZERO=m                      # legacy g_zero for testing
+CONFIG_USB_DWC3=y                      # an example UDC driver
+CONFIG_USB_DWC3_GADGET=y               # or CONFIG_USB_DWC3_DUAL_ROLE=y
+```
+
+Each function is its own module, built from small objects (abridged from `drivers/usb/gadget/function/Makefile`):
+
+```makefile
+usb_f_ncm-y			:= f_ncm.o
+obj-$(CONFIG_USB_F_NCM)		+= usb_f_ncm.o
+usb_f_acm-y			:= f_acm.o
+obj-$(CONFIG_USB_F_ACM)		+= usb_f_acm.o
+u_ether-y			:= u_ether.o
+obj-$(CONFIG_USB_U_ETHER)	+= u_ether.o
+```
+
+The `CONFIG_USB_CONFIGFS_*` symbols are user-visible switches; they `select` the hidden `CONFIG_USB_F_*` symbols that build the modules.
+
+## Linux commands for testing
+
+```bash
+# Device side
+ls /sys/class/udc/
+cat /sys/class/udc/*/state                 # expect: configured
+ip link show usb0 && ip addr add 192.168.7.1/24 dev usb0 && ip link set usb0 up
+cat /dev/ttyGS0 &                          # ACM console data from host
+
+# Host side (Linux PC)
+lsusb -d 1d6b:0104 -v | grep -E 'bInterfaceClass|iInterface'
+ip link                                    # enx... interface from cdc_ncm
+ping 192.168.7.1
+screen /dev/ttyACM0 115200
+
+# Throughput test over NCM
+iperf3 -s                                  # on the device
+iperf3 -c 192.168.7.1 -t 20                # on the host
+```
+
+## Debugging procedure
+
+1. **UDC present?** `ls /sys/class/udc`. Empty means the controller is in host role, not probed, or built without gadget support.
+2. **Bind succeeded?** `cat .../UDC` must contain the UDC name; a failed write logs the reason in `dmesg` (often `usb_ep_autoconfig` failure).
+3. **Host saw it?** On the device: `cat /sys/class/udc/*/state`. `not attached` means no VBUS or pull-up off; `default`/`addressed` means enumeration stalled; `configured` means the host selected a configuration.
+4. **Which request failed?** Enable gadget trace events and read the trace:
+
+```bash
+cd /sys/kernel/tracing
+echo 1 > events/gadget/enable
+echo 1 > events/dwc3/dwc3_ctrl_req/enable   # EP0 setup packets on DWC3
+cat trace_pipe
+```
+
+5. **Function-level?** Check the function's own state: `usb0` carrier (`cat /sys/class/net/usb0/carrier`), `ttyGS0` open by a reader, FunctionFS daemon running.
+6. **Host-side view** — capture with usbmon on the host to see descriptors and failed requests.
+
+## Common errors and troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `echo ... > UDC` → `No such device` | Wrong name or controller in host role / gadget support not built | Check `/sys/class/udc`, current role, Kconfig |
+| `Device or resource busy` | Another gadget bound to that UDC | Unbind the other gadget first |
+| Host sees nothing after binding | No VBUS detected, pull-up not enabled (role switch says host/none), cable | Check role, VBUS detection, `state` |
+| `usb_ep_autoconfig` failure → bind error | Not enough endpoints for all functions on this UDC | Remove a function or use a UDC with more endpoints |
+| Windows shows unknown device | Missing IAD/OS descriptors or unsupported class combination | Set `bDeviceClass 0xEF/0x02/0x01` and OS descriptors |
+| FunctionFS gadget refuses to bind | Daemon has not written descriptors to `ep0` yet | Start the daemon before writing `UDC` |
+| `rmdir` of a function fails with `EBUSY` | Function still linked into a configuration | Remove the symlink first, unbind the UDC first |
+
+## Theory vs. implementation
+
+- The specification sees one **device**. Linux splits it into the UDC (hardware), the composite driver (device-level behavior) and functions (interface-level behavior). That split is a Linux design choice, not part of USB.
+- Endpoint numbers in the descriptors are assigned at bind time by `usb_ep_autoconfig()`. They depend on the UDC and the order functions are linked, so do not hard-code them on the host side.

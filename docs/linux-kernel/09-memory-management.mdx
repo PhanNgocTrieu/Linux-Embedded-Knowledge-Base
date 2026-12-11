@@ -204,7 +204,129 @@ flowchart LR
 
 Reclaim drops clean page-cache pages, writes back dirty pages, and swaps anonymous pages (if swap or zram exists). When nothing works, the **OOM killer** kills the process with the highest `oom_score` (adjustable via `/proc/PID/oom_score_adj`; systemd: `OOMScoreAdjust=`). Protect critical services (e.g. `-1000` for the USB manager) and let the HMI be the victim.
 
-## Linux commands
+## Execution flow of a kernel allocation
+
+```mermaid
+sequenceDiagram
+  participant DRV as Driver
+  participant SLUB as SLUB (mm/slub.c)
+  participant PCP as Per-CPU slab
+  participant BUD as Buddy allocator (mm/page_alloc.c)
+  participant RECL as kswapd and direct reclaim
+  participant OOM as OOM killer
+  DRV->>SLUB: kmalloc(200, GFP_KERNEL)
+  SLUB->>SLUB: pick kmalloc-256 cache
+  SLUB->>PCP: fast path: take object from per-CPU freelist
+  alt freelist empty
+    SLUB->>BUD: allocate a new slab (one or more pages)
+    BUD->>BUD: get_page_from_freelist above watermark
+    alt below watermark
+      BUD->>RECL: wake kswapd, then direct reclaim and compaction
+      RECL-->>BUD: pages freed or not
+      opt still no memory and GFP allows
+        BUD->>OOM: out_of_memory selects a victim
+      end
+    end
+    BUD-->>SLUB: pages
+  end
+  SLUB-->>DRV: object pointer or NULL
+```
+
+The fast path is a few instructions with no locks. Everything below the "freelist empty" branch is the slow path, and only `GFP_KERNEL`-style allocations may enter reclaim (which sleeps). `GFP_ATOMIC` stops at the watermark check and may dip into reserves.
+
+## User space and kernel space interaction
+
+User processes never call the kernel allocators directly. They ask for **virtual** memory, and physical pages are attached lazily on the first access:
+
+```mermaid
+sequenceDiagram
+  participant APP as Application
+  participant LIBC as malloc in the C library
+  participant MMAP as mmap and brk syscalls
+  participant MMU as CPU MMU
+  participant FAULT as page fault handler
+  participant BUD as Buddy allocator
+  APP->>LIBC: malloc(1 MiB)
+  LIBC->>MMAP: mmap anonymous region
+  MMAP-->>LIBC: virtual range, a new VMA, no pages yet
+  APP->>MMU: first write to the buffer
+  MMU->>FAULT: translation fault
+  FAULT->>FAULT: find VMA, handle_mm_fault
+  FAULT->>BUD: allocate a zeroed page
+  FAULT-->>MMU: install page table entry
+  MMU-->>APP: write completes
+```
+
+| Interface | Purpose |
+|---|---|
+| `mmap()`, `munmap()`, `brk()`, `mprotect()` | Create and change virtual memory areas |
+| `mlock()` / `mlockall()` | Pin pages in RAM (real-time and security-sensitive code) |
+| `madvise()` | Hints: `MADV_DONTNEED`, `MADV_HUGEPAGE`, ... |
+| `/proc/meminfo`, `/proc/PID/status`, `/proc/PID/smaps_rollup` | System-wide and per-process accounting |
+| `/proc/sys/vm/*` (`min_free_kbytes`, `overcommit_memory`, `swappiness`, `drop_caches`) | Tuning |
+| cgroup v2 `memory.max`, `memory.high`, `memory.events` | Per-service limits (systemd `MemoryMax=`) |
+| Driver `mmap` file operation | Map device or DMA memory into a process — see [File Operations](/docs/linux-device-driver/file-operations) |
+
+## Interaction with other kernel subsystems
+
+- **VFS and filesystems** — the page cache is the largest memory user; reclaim drops clean file pages and asks filesystems to write back dirty ones.
+- **Block layer** — writeback and swap-out generate block I/O; this is why I/O paths must use `GFP_NOIO` to avoid recursion.
+- **Scheduler** — `kswapd` and `kcompactd` are kernel threads; direct reclaim runs in the context of the allocating task and adds latency to it.
+- **cgroups (memcg)** — every page is charged to a memory cgroup; limits trigger reclaim and OOM inside the cgroup before the global OOM killer.
+- **DMA mapping and IOMMU** — `dma_alloc_coherent()` gets pages from CMA or the buddy allocator and maps them for the device.
+
+## Important kernel functions
+
+| Function | File | Purpose |
+|---|---|---|
+| `kmalloc()` / `kfree()` | `mm/slub.c`, `include/linux/slab.h` | General object allocation |
+| `kmem_cache_create()` / `kmem_cache_alloc()` / `kmem_cache_free()` | `mm/slab_common.c`, `mm/slub.c` | Dedicated object caches |
+| `vmalloc()` / `vfree()` | `mm/vmalloc.c` | Virtually contiguous allocations |
+| `alloc_pages()` / `__free_pages()` | `mm/page_alloc.c` | Buddy allocator entry points |
+| `get_page_from_freelist()` | `mm/page_alloc.c` | Fast path of the page allocator |
+| `__alloc_pages_slowpath()` | `mm/page_alloc.c` | Reclaim, compaction, retries |
+| `handle_mm_fault()` | `mm/memory.c` | Generic page fault handling |
+| `out_of_memory()` | `mm/oom_kill.c` | Victim selection and kill |
+| `cma_alloc()` | `mm/cma.c` | Contiguous allocation from a CMA area |
+
+<Callout type="version">
+Since Linux 6.10 (memory allocation profiling) many allocator entry points are macros around functions with a `_noprof` suffix, for example `__alloc_pages_noprof()`. Stack traces on 6.12 therefore show these names. SLOB was removed in 6.4 and SLAB in 6.8, so on 6.12 **SLUB is the only slab allocator**.
+</Callout>
+
+## Kconfig and Makefile
+
+```kconfig
+CONFIG_SLUB=y                  # the only slab allocator since 6.8
+CONFIG_SLUB_DEBUG=y            # allows slub_debug= at boot (low cost when unused)
+CONFIG_ARM64_4K_PAGES=y        # page size (16K and 64K are alternatives on Arm64)
+CONFIG_CMA=y
+CONFIG_DMA_CMA=y
+CONFIG_CMA_SIZE_MBYTES=64      # default global CMA area if the DT does not define one
+CONFIG_MEMCG=y                 # memory cgroups (needed for systemd MemoryMax=)
+CONFIG_ZRAM=m                  # compressed swap in RAM, common on embedded systems
+CONFIG_TRANSPARENT_HUGEPAGE=y
+# Development kernels only:
+CONFIG_KASAN=y
+CONFIG_DEBUG_KMEMLEAK=y
+CONFIG_PAGE_OWNER=y
+```
+
+How allocator code is selected (abridged from `mm/Makefile`):
+
+```makefile
+obj-y			+= page_alloc.o vmalloc.o slab_common.o oom_kill.o
+obj-$(CONFIG_SLUB)	+= slub.o
+obj-$(CONFIG_CMA)	+= cma.o
+obj-$(CONFIG_MEMCG)	+= memcontrol.o
+obj-$(CONFIG_KASAN)	+= kasan/
+obj-$(CONFIG_DEBUG_KMEMLEAK) += kmemleak.o
+```
+
+<Callout type="verify">
+The `mm/Makefile` excerpt is abridged: some of these objects are listed in grouped variables (`mmu-y`, `obj-y` lists over several lines) in the real file. Check your tree for the exact form.
+</Callout>
+
+## Linux commands for testing
 
 ```bash
 free -h; cat /proc/meminfo | head -25       # MemAvailable is the number to watch
@@ -227,7 +349,16 @@ echo scan > /sys/kernel/debug/kmemleak; cat /sys/kernel/debug/kmemleak   # with 
 | `slub_debug=FZPU` boot parameter | Red zones, poisoning, user tracking for slab objects |
 | `CONFIG_PAGE_OWNER` + `page_owner=on` | Who allocated each page (`/sys/kernel/debug/page_owner`) |
 
-## Common problems
+### Debugging procedure
+
+1. **Is memory really short?** Look at `MemAvailable`, not `MemFree`. Low `MemFree` with high `MemAvailable` is just the page cache doing its job.
+2. **Who uses it?** Split into user space (`smaps_rollup` per process, cgroup `memory.current`) and kernel (`Slab`, `SUnreclaim`, `VmallocUsed`, `CmaTotal - CmaFree` in `/proc/meminfo`).
+3. **Is it growing?** Sample `slabtop -o` and `/proc/meminfo` every few minutes; a monotonically growing `SUnreclaim` or one slab cache means a kernel leak — confirm with kmemleak.
+4. **Is it fragmentation?** `/proc/buddyinfo` with zeros in high orders while plenty of memory is free; try `echo 1 > /proc/sys/vm/compact_memory` and see whether the failing allocation succeeds.
+5. **Is it corruption?** KASAN or `slub_debug=FZPU` reports out-of-bounds and use-after-free with allocation and free stacks.
+6. **Was there an OOM kill?** `dmesg` contains a full report: the memory state, the task list with RSS and `oom_score_adj`, and the victim.
+
+## Common errors and troubleshooting
 
 | Symptom | Cause |
 |---|---|
@@ -236,3 +367,9 @@ echo scan > /sys/kernel/debug/kmemleak; cat /sys/kernel/debug/kmemleak   # with 
 | `MemAvailable` slowly decreasing | Leak — compare `slabtop` over time, use kmemleak |
 | Camera driver fails to allocate buffers after days of uptime | No CMA region; buddy allocator fragmented |
 | Random process killed | OOM killer — check `dmesg`, tune `oom_score_adj`, reduce memory |
+
+## Theory vs. implementation
+
+- The zone and buddy descriptions are the classic model. Modern kernels add per-CPU page lists, migrate types (movable, unmovable, reclaimable) inside each zone, and memory cgroups — so "free memory" in a zone is not one simple number.
+- `kmalloc` sizes are powers of two in theory; in practice SLUB also has 96- and 192-byte caches, and debugging options add red zones, so the real footprint of an object differs from `sizeof`.
+

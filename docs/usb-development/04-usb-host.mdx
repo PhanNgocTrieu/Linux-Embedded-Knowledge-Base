@@ -136,13 +136,122 @@ lsusb -t
 
 Check that **VBUS** is actually enabled (regulator, GPIO, or the Type-C controller in source role). No VBUS means devices never connect.
 
-## Common problems
+## User space and kernel space interaction
 
-| Symptom | Cause |
-|---|---|
-| Nothing in `dmesg` on plug | No VBUS, controller in device mode, PHY not powered, port power off |
-| `new high-speed USB device` but no driver | Module missing — check `MODALIAS` and `modinfo` |
-| `over-current change` | Device draws too much, short, or OC pin misconfigured |
-| `unable to enumerate USB device` | Electrical/protocol issues during enumeration — see [USB Enumeration](/docs/usb-development/usb-enumeration) |
-| libusb `LIBUSB_ERROR_ACCESS` | udev permissions |
-| libusb `LIBUSB_ERROR_BUSY` | Kernel driver bound to interface — detach it or use auto-detach |
+| Interface | Direction | Example |
+|---|---|---|
+| uevent (netlink) | kernel → user | `ACTION=add`, `DEVTYPE=usb_interface`, `MODALIAS=usb:v...` triggers udev rules and module autoload |
+| sysfs attributes | both | `/sys/bus/usb/devices/1-1/authorized` (0 blocks the device), `power/control`, `bConfigurationValue` |
+| `authorized_default` on a root hub | user → kernel | `echo 0 > /sys/bus/usb/devices/usb1/authorized_default` makes new devices wait for approval (used by USBGuard-style policy daemons) |
+| usbfs `/dev/bus/usb/BBB/DDD` | both | libusb transfers, `USBDEVFS_RESET`, `USBDEVFS_DISCONNECT` |
+| Class device nodes | both | `/dev/sda`, `enx001122334455`, `/dev/input/event3`, `/dev/ttyACM0` |
+
+A product **USB manager** on the host side typically listens to uevents, applies an allow/deny policy through `authorized`, and announces approved devices to applications over D-Bus.
+
+## Interaction between kernel subsystems
+
+```mermaid
+flowchart LR
+  HUBD["Hub driver"] -->|"usb_new_device"| DM["Driver model<br/>(bus matching, probe)"]
+  DM --> CLSD["Class driver probe"]
+  CLSD -->|"register_netdev"| NET["Networking"]
+  CLSD -->|"scsi_add_host"| SCSI["SCSI and block"]
+  CLSD -->|"input_register_device"| INP["Input"]
+  CLSD -->|"tty_port_register_device"| TTY["TTY"]
+  HCDD["xHCI driver"] -->|"dma_alloc_coherent rings"| DMA["DMA API, IOMMU"]
+  HCDD -->|"phy_power_on, regulator_enable"| PWR["PHY, regulator"]
+  HUBD -->|"pm_runtime"| PM["Runtime PM"]
+```
+
+The class driver is the bridge: from USB it receives URB completions; towards its target subsystem it behaves like any other driver of that subsystem (a NIC driver, a SCSI host, an input device).
+
+## Important kernel functions (host side)
+
+| Function | File | Purpose |
+|---|---|---|
+| `usb_add_hcd()` / `usb_remove_hcd()` | `drivers/usb/core/hcd.c` | Register or remove a host controller and its root hubs |
+| `usb_hcd_poll_rh_status()` | `drivers/usb/core/hcd.c` | Report root-hub port changes to the hub driver |
+| `hub_event()` | `drivers/usb/core/hub.c` | Process port status changes from a workqueue |
+| `hub_port_connect()` / `hub_port_init()` | `drivers/usb/core/hub.c` | Allocate the device, reset the port, set address, read the first descriptor |
+| `usb_new_device()` | `drivers/usb/core/hub.c` | Read full descriptors and register the device |
+| `usb_choose_configuration()` | `drivers/usb/core/generic.c` | Pick the configuration the generic driver will set |
+| `usb_set_configuration()` | `drivers/usb/core/message.c` | Send SET_CONFIGURATION and create interfaces |
+| `usb_disconnect()` | `drivers/usb/core/hub.c` | Tear down a device and all its children |
+
+## Kconfig and Makefile
+
+```kconfig
+CONFIG_USB=y
+CONFIG_USB_XHCI_HCD=y           # USB 3.x and most modern USB 2.0 ports
+CONFIG_USB_XHCI_PLATFORM=y      # needed when xHCI is a platform device (DWC3, CDNS3)
+CONFIG_USB_EHCI_HCD=m           # legacy USB 2.0 controllers
+CONFIG_USB_OHCI_HCD=m           # USB 1.1 companions
+CONFIG_USB_STORAGE=m
+CONFIG_USB_UAS=m
+CONFIG_USB_NET_DRIVERS=m
+CONFIG_USB_USBNET=m
+CONFIG_USB_NET_CDC_NCM=m
+CONFIG_USB_HID=m
+CONFIG_USB_ACM=m
+CONFIG_USB_TEST=m               # usbtest, pairs with g_zero for stress tests
+```
+
+The xHCI driver is assembled from several objects (abridged from `drivers/usb/host/Makefile`):
+
+```makefile
+xhci-hcd-y := xhci.o xhci-mem.o xhci-ext-caps.o
+xhci-hcd-y += xhci-ring.o xhci-hub.o xhci-dbg.o
+xhci-hcd-y += xhci-trace.o
+
+obj-$(CONFIG_USB_XHCI_HCD)	+= xhci-hcd.o
+obj-$(CONFIG_USB_XHCI_PCI)	+= xhci-pci.o
+obj-$(CONFIG_USB_XHCI_PLATFORM)	+= xhci-plat-hcd.o
+```
+
+<Callout type="verify">
+Abridged: the real Makefile adds more objects conditionally (for example debug capability and vendor-specific glue). Check `drivers/usb/host/Makefile` of your tree.
+</Callout>
+
+## Linux commands for testing
+
+```bash
+lsusb -t                                   # every device, its port path, speed and bound driver
+udevadm monitor --kernel --property --subsystem-match=usb
+cat /sys/bus/usb/devices/1-1/{speed,maxchild,bMaxPower}
+cat /sys/bus/usb/devices/1-1/power/{control,runtime_status,autosuspend_delay_ms}
+
+# De-authorize and re-authorize a device (simulates unplug/plug without touching the cable)
+echo 0 | sudo tee /sys/bus/usb/devices/1-1/authorized
+echo 1 | sudo tee /sys/bus/usb/devices/1-1/authorized
+
+# Stress test against a Linux gadget running g_zero (needs CONFIG_USB_TEST and tools/usb/testusb)
+sudo modprobe usbtest
+sudo ./testusb -a -t 1 -c 1000             # test 1: bulk OUT, 1000 iterations
+```
+
+## Debugging procedure
+
+1. **Is the controller up?** `dmesg | grep -i xhci` must show `new USB bus registered`. `lsusb` must list `1d6b:0002` and `1d6b:0003` root hubs.
+2. **Is VBUS present?** Measure it, or check `cat /sys/kernel/debug/regulator/regulator_summary` for the VBUS regulator.
+3. **Is the port seeing a connection?** `cat /sys/kernel/debug/usb/xhci/*/ports/port*/portsc` shows the raw PORTSC register: `CCS` set means connected.
+4. **Did enumeration finish?** Enable core debug output: `echo 'module usbcore +p' > /sys/kernel/debug/dynamic_debug/control` and replug.
+5. **Did a driver bind?** `lsusb -t` shows `Driver=` for each interface; `udevadm test /sys/bus/usb/devices/1-1:1.0` shows which modules udev would load.
+6. **Is data moving?** `modprobe usbmon`, then capture `usbmonN` in Wireshark or read `/sys/kernel/debug/usb/usbmon/Nu`.
+
+## Common errors and troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Nothing in `dmesg` on plug | No VBUS, controller in device mode, PHY not powered, port power off | Check regulator, `dr_mode`, current role, `portsc` |
+| `new high-speed USB device` but no driver | Module missing | Compare `MODALIAS` with `modinfo` aliases; enable the class driver |
+| `over-current change` | Device draws too much, short, or OC pin misconfigured | Check the device, board OC wiring and the `over-current` DT properties of your controller |
+| `unable to enumerate USB device` | Electrical/protocol issues during enumeration | See [USB Enumeration](/docs/usb-development/usb-enumeration) |
+| `device descriptor read/64, error -110` | Timeout: device not responding | Power budget, cable length, device firmware stuck |
+| libusb `LIBUSB_ERROR_ACCESS` | udev permissions | Add a udev rule with `MODE`/`GROUP` or `TAG+="uaccess"` |
+| libusb `LIBUSB_ERROR_BUSY` | Kernel driver bound to interface | Detach it or use `libusb_set_auto_detach_kernel_driver()` |
+| Device works, then disappears after idle | Autosuspend unsupported by device | `power/control=on` for that device or a `USB_QUIRK_*` entry |
+
+## Theory vs. implementation
+
+- The specification describes enumeration as one fixed sequence. Linux deviates on purpose: by default it uses the "new scheme" that reads 64 bytes of the device descriptor before SET_ADDRESS, because many devices misbehave with the strict sequence. The `old_scheme_first` and `use_both_schemes` parameters of `usbcore` control this.
+- Root hubs are **emulated** in software by `hcd.c` and the HCD's `hub_control()`; there is no physical hub chip behind `usb1`.

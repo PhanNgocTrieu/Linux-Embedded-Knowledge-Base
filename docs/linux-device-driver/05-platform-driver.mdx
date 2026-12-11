@@ -305,7 +305,68 @@ cat /sys/kernel/debug/devices_deferred                     # if probe was deferr
 
 Testing without real hardware: build a QEMU `virt` machine DT overlay with the node, or test the probe paths with KUnit (`drivers/base/test/`) style tests.
 
-## Common problems
+## User space and kernel space interaction
+
+| Path | Implemented by | Notes |
+|---|---|---|
+| `/sys/bus/platform/devices/30200000.demo-blink/period_ms` | `.dev_groups` attribute `show`/`store` in the driver | Created before the `KOBJ_ADD` uevent, so udev rules can use it immediately |
+| `irq_count` attribute | Driver | Read-only counter for testing |
+| `/sys/bus/platform/drivers/demo-blink/bind`, `unbind` | Driver core | Manual bind control |
+| `/sys/bus/platform/devices/.../of_node` | Driver core | Link to the DT node in `/sys/firmware/devicetree/base` |
+| `/sys/bus/platform/devices/.../modalias` | Platform bus | `of:Ndemo-blinkT(null)Cdemo,blink-v1` used for autoloading |
+| `/proc/interrupts` | IRQ core | Shows the `demo-blink` handler and its count |
+
+Platform drivers rarely create device nodes themselves. If user space needs a data path, the driver registers with a framework (LED class, misc device, IIO) instead of inventing sysfs files for bulk data.
+
+## Interaction with other kernel subsystems
+
+```mermaid
+flowchart LR
+  P["demo_blink_probe"] -->|"devm_clk_get_enabled"| CLK["Common clock framework"]
+  P -->|"devm_reset_control_get"| RST["Reset controller framework"]
+  P -->|"devm_gpiod_get"| GPIO["GPIO subsystem"]
+  P -->|"devm_request_irq"| IRQ["Generic IRQ layer"]
+  P -->|"devm_platform_ioremap_resource"| MMIO["Resource tree and ioremap"]
+  P -->|"schedule_delayed_work"| WQ["Workqueues"]
+  OF["Device tree (OF) core"] -->|"of_platform_populate"| PB["Platform bus"]
+  PB --> P
+```
+
+Each `devm_*` call is a **consumer** request to another framework. If the provider is not yet registered, that framework returns `-EPROBE_DEFER` and the driver core retries later. This is why probe order bugs show up as deferrals rather than crashes.
+
+## Kconfig and Makefile
+
+```kconfig title="drivers/misc/Kconfig (addition)"
+config DEMO_BLINK
+	tristate "Demo blink platform driver"
+	depends on OF || COMPILE_TEST
+	depends on GPIOLIB && COMMON_CLK
+	select RESET_CONTROLLER
+	help
+	  Example platform driver for the "demo,blink-v1" IP block.
+```
+
+```makefile title="drivers/misc/Makefile (addition)"
+obj-$(CONFIG_DEMO_BLINK)	+= demo_blink.o
+```
+
+Use `depends on` for subsystems the driver calls into, and `select` only for library-like symbols without their own dependencies; selecting a symbol with unmet dependencies produces Kconfig warnings.
+
+<Callout type="verify">
+Whether `select RESET_CONTROLLER` is appropriate depends on the architecture: some platforms enable it unconditionally, and some drivers use `depends on RESET_CONTROLLER` or nothing at all because the reset API has stubs when the option is off. Check the conventions in the subsystem you upstream to.
+</Callout>
+
+## Debugging procedure
+
+1. **Device created?** `ls /sys/bus/platform/devices/ | grep demo-blink`. If missing, check that the node's parent is a bus that populates children (`simple-bus`) and that `status = "okay"`.
+2. **Driver registered?** `ls /sys/bus/platform/drivers/demo-blink`.
+3. **Match?** `cat /sys/bus/platform/devices/30200000.demo-blink/modalias` versus `modinfo demo_blink.ko | grep alias`.
+4. **Probe result?** `dmesg | grep demo-blink`, then `devices_deferred`. Enable `dynamic_debug` for `drivers/base/dd.c` to see the return value of each probe attempt.
+5. **Resources correct?** `cat /proc/iomem | grep 30200000`, `grep demo-blink /proc/interrupts`, `cat /sys/kernel/debug/clk/clk_summary | grep blink`, `cat /sys/kernel/debug/gpio`.
+6. **Hardware access?** If the first `readl()` causes an SError or hang, the clock or power domain is off — verify with `clk_summary` and `/sys/kernel/debug/pm_genpd/pm_genpd_summary`.
+7. **Teardown?** Run the bind/unbind loop from the testing section with KASAN and `CONFIG_DEBUG_OBJECTS_WORK`.
+
+## Common errors and troubleshooting
 
 | Symptom | Cause |
 |---|---|
@@ -314,3 +375,10 @@ Testing without real hardware: build a QEMU `virt` machine DT overlay with the n
 | `devm_ioremap_resource: ... can't request region` | Another driver already claimed that register range |
 | Data abort / SError on first `readl` | Clock or power domain not enabled; wrong `reg` address |
 | Oops after unbind | Work/timer still running — cancel synchronously in `remove` |
+| Driver works only when built in | Relies on initcall order instead of deferral — let `devm_*` getters return `-EPROBE_DEFER` and propagate it |
+
+## Theory vs. implementation
+
+- A platform device is described as "a device that cannot be discovered". In practice on DT systems, platform devices are created by `of_platform_populate()` for every child of a `simple-bus` node with a `compatible`, so the device tree is the discovery mechanism.
+- The `devm_*` cleanup order is reliable but implicit. Code review should still check that nothing (work, timers, IRQ) can run after the memory it uses is released.
+

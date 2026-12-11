@@ -129,18 +129,149 @@ queue_work(system_bh_wq, &d->bh_work);      /* hard IRQ handler */
 cancel_work_sync(&d->bh_work);              /* remove */
 ```
 
-## Linux commands
+## Practical example — comparing tasklet, BH workqueue and workqueue latency
+
+This module simulates an interrupt with an hrtimer (hard IRQ context on non-RT kernels) every 100 ms, defers work through three mechanisms, and reports the average delay of each on unload. It works on any 6.9+ kernel without special hardware.
+
+```c title="bhcompare.c"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/hrtimer.h>
+#include <linux/interrupt.h>
+#include <linux/workqueue.h>
+#include <linux/math64.h>
+
+static struct hrtimer tick;
+static struct tasklet_struct tl;
+static struct work_struct bh_work, wq_work;
+static ktime_t t_fire;
+static u64 sum_tl, sum_bh, sum_wq;
+static unsigned int n_tl, n_bh, n_wq;
+
+static u64 since_fire(void)
+{
+	return ktime_to_ns(ktime_sub(ktime_get(), READ_ONCE(t_fire)));
+}
+
+static void tl_fn(struct tasklet_struct *t)   { sum_tl += since_fire(); n_tl++; }
+static void bh_fn(struct work_struct *w)       { sum_bh += since_fire(); n_bh++; }
+static void wq_fn(struct work_struct *w)       { sum_wq += since_fire(); n_wq++; }
+
+static enum hrtimer_restart tick_fn(struct hrtimer *t)
+{
+	WRITE_ONCE(t_fire, ktime_get());
+	tasklet_schedule(&tl);
+	queue_work(system_bh_wq, &bh_work);
+	queue_work(system_wq, &wq_work);
+	hrtimer_forward_now(t, ms_to_ktime(100));
+	return HRTIMER_RESTART;
+}
+
+static int __init bhcompare_init(void)
+{
+	tasklet_setup(&tl, tl_fn);
+	INIT_WORK(&bh_work, bh_fn);
+	INIT_WORK(&wq_work, wq_fn);
+	hrtimer_init(&tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	tick.function = tick_fn;
+	hrtimer_start(&tick, ms_to_ktime(100), HRTIMER_MODE_REL);
+	return 0;
+}
+
+static void __exit bhcompare_exit(void)
+{
+	hrtimer_cancel(&tick);          /* stop the "interrupt source" first */
+	tasklet_kill(&tl);
+	cancel_work_sync(&bh_work);
+	cancel_work_sync(&wq_work);
+	pr_info("avg delay ns: tasklet=%llu bh_wq=%llu wq=%llu (samples %u/%u/%u)\n",
+		n_tl ? div_u64(sum_tl, n_tl) : 0, n_bh ? div_u64(sum_bh, n_bh) : 0,
+		n_wq ? div_u64(sum_wq, n_wq) : 0, n_tl, n_bh, n_wq);
+}
+
+module_init(bhcompare_init);
+module_exit(bhcompare_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Compare deferral latency of tasklet, BH workqueue and workqueue");
+```
+
+```makefile
+obj-m += bhcompare.o
+KDIR ?= /lib/modules/$(shell uname -r)/build
+all:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+```
+
+Expected pattern on an idle non-RT system: tasklet and BH workqueue delays are similar (both run at `irq_exit()` on the same CPU), the normal workqueue is slower because a `kworker` thread must be scheduled. Under heavy softirq load, both softirq-based paths move to `ksoftirqd` and their delay grows. Absolute numbers depend on the CPU and configuration — measure on your target instead of trusting published figures.
+
+## User space and kernel space interaction
+
+Tasklets have no user-space API. They are visible only indirectly:
+
+| Interface | What it shows |
+|---|---|
+| `/proc/softirqs` rows `TASKLET` and `HI` | How often tasklet softirqs ran on each CPU |
+| `ksoftirqd/N` threads in `top` | Softirq work (including tasklets) deferred to thread context under load |
+| tracefs `irq:softirq_entry`/`softirq_exit` (vec=6 is `TASKLET`, vec=0 is `HI`) | Timing of softirq processing |
+| tracefs `irq:tasklet_entry`/`tasklet_exit` (if present in your kernel) | Individual tasklet functions |
+
+## Interaction with other kernel subsystems
+
+- **Softirq core** (`kernel/softirq.c`) — tasklets are implemented on top of two softirq vectors, `HI_SOFTIRQ` and `TASKLET_SOFTIRQ`.
+- **Interrupt handling** — `tasklet_schedule()` is usually called from a hard IRQ handler; the softirq runs on `irq_exit()`.
+- **Scheduler** — under load, softirqs are handed to the per-CPU `ksoftirqd` thread, which competes with normal tasks.
+- **Workqueues** — since 6.9 the BH workqueue implementation reuses the same softirq vectors, which is why it can replace tasklets with identical context rules.
+
+## Important kernel functions (internals)
+
+| Function | File | Role |
+|---|---|---|
+| `tasklet_setup()` | `kernel/softirq.c` | Initialize a tasklet with a callback that receives the `tasklet_struct` |
+| `tasklet_schedule()` → `__tasklet_schedule()` | `include/linux/interrupt.h`, `kernel/softirq.c` | Set the SCHED bit, add to the per-CPU list, raise the softirq |
+| `raise_softirq_irqoff()` | `kernel/softirq.c` | Mark a softirq vector pending on this CPU |
+| `tasklet_action()` / `tasklet_hi_action()` | `kernel/softirq.c` | Softirq handlers that walk the per-CPU tasklet lists |
+| `tasklet_kill()` | `kernel/softirq.c` | Wait until the tasklet is neither scheduled nor running |
+| `from_tasklet()` | `include/linux/interrupt.h` | `container_of` wrapper for the callback |
+
+## Kconfig and Makefile
+
+There is no Kconfig option for tasklets: they are part of the always-built softirq code (`obj-y += softirq.o` in `kernel/Makefile`). Options that change their behavior:
+
+```kconfig
+# CONFIG_PREEMPT_RT is not set   # with RT, softirqs (and tasklets) run in thread context
+CONFIG_TRACING=y                  # softirq and tasklet tracepoints
+CONFIG_IRQSOFF_TRACER=y           # find long non-preemptible sections (development)
+```
+
+## Linux commands for testing
 
 ```bash
 grep -E 'TASKLET|HI' /proc/softirqs          # tasklet softirq activity per CPU
+sudo insmod bhcompare.ko; sleep 10; sudo rmmod bhcompare; dmesg | tail -1
 git grep -c tasklet_setup drivers/usb | head # (in kernel tree) remaining users
-trace-cmd record -e irq:tasklet_entry -e irq:tasklet_exit -- sleep 2   # check availability: ls /sys/kernel/tracing/events/irq/
+ls /sys/kernel/tracing/events/irq/           # check which tasklet tracepoints exist
+sudo trace-cmd record -e irq:softirq_entry -e irq:softirq_exit -- sleep 2
 ```
 
-## Common problems
+## Debugging procedure
 
-| Symptom | Cause |
-|---|---|
-| Oops after module unload | Tasklet still scheduled/running — call `tasklet_kill()` after disabling the IRQ source |
-| `BUG: scheduling while atomic` from tasklet | Sleeping call in tasklet — move to workqueue/threaded IRQ |
-| Tasklet never runs | `tasklet_disable()` count not balanced |
+1. **Is the tasklet scheduled?** Add a counter or `trace_printk()` next to `tasklet_schedule()`; check `/proc/softirqs` `TASKLET` counts increase.
+2. **Is it running?** Trace `softirq_entry` with `vec=6` and look for your function with the function tracer (`set_ftrace_filter`).
+3. **Is it disabled?** Unbalanced `tasklet_disable()` keeps it from ever running; grep the driver for every disable/enable pair.
+4. **Teardown crash?** Make sure the interrupt source is disabled before `tasklet_kill()`; otherwise the IRQ may schedule the tasklet again.
+5. **Latency issue?** Measure with the module above or with `trace-cmd`; consider moving work to a threaded IRQ.
+
+## Common errors and troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Oops after module unload | Tasklet still scheduled/running | Disable the IRQ source, then `tasklet_kill()` |
+| `BUG: scheduling while atomic` from tasklet | Sleeping call in tasklet | Move work to a workqueue or threaded IRQ |
+| Tasklet never runs | `tasklet_disable()` count not balanced | Pair every disable with an enable |
+| High latency for user tasks | Long tasklets keep the CPU in softirq context | Shorten the tasklet, move bulk work to a thread |
+| Build error: `tasklet_init` signature | Old driver code | Convert to `tasklet_setup()` (5.9+) or to a BH workqueue (6.9+) |
+
+## Theory vs. implementation
+
+- Books describe tasklets as "the" bottom half for drivers. That is historical: today the preferred order is threaded IRQ, then workqueue, then BH workqueue when softirq context is truly needed.
+- The "same tasklet never runs on two CPUs" guarantee is real, but different tasklets of the same driver can run in parallel on different CPUs, so shared data still needs locking.

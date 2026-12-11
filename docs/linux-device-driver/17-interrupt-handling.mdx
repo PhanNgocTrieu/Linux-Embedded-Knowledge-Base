@@ -122,7 +122,94 @@ static int demo_resume(struct device *dev)
 ```
 User space controls it via `/sys/devices/.../power/wakeup` (`enabled`/`disabled`). Example: a USB VBUS-detect or Type-C interrupt waking an automotive head unit when a phone is plugged in.
 
-## Testing
+## Execution flow: threaded handler on a level-triggered I2C chip
+
+```mermaid
+sequenceDiagram
+  participant CHIP as I2C chip (Type-C controller)
+  participant GPIO as GPIO controller irq_chip
+  participant CORE as genirq core
+  participant THR as irq thread demo_thread_fn
+  participant I2C as I2C bus driver
+  CHIP->>GPIO: assert line low
+  GPIO->>CORE: chained handler, generic_handle_domain_irq
+  CORE->>CORE: mask line (IRQF_ONESHOT), wake thread
+  CORE->>THR: thread runs in process context
+  THR->>I2C: read status register (sleeps during transfer)
+  I2C-->>THR: status
+  THR->>I2C: write status to clear, chip releases the line
+  THR-->>CORE: IRQ_HANDLED
+  CORE->>GPIO: unmask line
+```
+
+If the thread returns before the chip releases the line (for example the status write failed), the line fires again right after unmask: that is the usual source of interrupt storms with I2C chips.
+
+## User space and kernel space interaction
+
+| Interface | Purpose |
+|---|---|
+| `/proc/interrupts` | Count per CPU; your handler name appears in the last column |
+| `/sys/kernel/irq/N/` | `type`, `wakeup`, `actions`, `chip_name`, `hwirq` |
+| `/proc/irq/N/smp_affinity_list` | Move a hard IRQ to another CPU (threaded handlers follow by default) |
+| `/sys/devices/.../power/wakeup` | Enable or disable wakeup for the device |
+| `/sys/kernel/debug/wakeup_sources` | Which source woke the system and how often |
+| `chrt -p PID` on `irq/N-name` | Threaded handler priority (`SCHED_FIFO` 50 by default) |
+
+## Interaction with other kernel subsystems
+
+- **GPIO and pinctrl** — GPIO interrupts require the pin muxed as GPIO and the GPIO controller acting as an interrupt controller (`interrupt-controller` in DT).
+- **I2C/SPI** — threaded handlers sleep on bus transfers; the bus driver itself uses its own (hard) interrupt to complete them.
+- **Power management** — `suspend_device_irqs()` disables non-wake interrupts during system suspend; wake IRQs are armed by `enable_irq_wake()`.
+- **Workqueues** — debounce and long processing move to delayed work.
+- **Scheduler** — threaded handlers compete with real-time tasks; on PREEMPT_RT almost all handlers are threads.
+
+## Important kernel functions
+
+| Function | Purpose |
+|---|---|
+| `devm_request_irq()` / `devm_request_threaded_irq()` | Register handlers, released automatically on unbind |
+| `platform_get_irq()` / `platform_get_irq_optional()` | IRQ number from DT; the optional form does not log when absent |
+| `gpiod_to_irq()` | IRQ number of a GPIO line |
+| `disable_irq()` / `enable_irq()` / `disable_irq_nosync()` | Mask and unmask; the sync form waits for running handlers |
+| `synchronize_irq()` | Wait for running handlers without masking |
+| `enable_irq_wake()` / `disable_irq_wake()` | Arm the interrupt as a wakeup source |
+| `device_init_wakeup()` / `device_may_wakeup()` | Declare and query wakeup capability |
+| `irq_get_trigger_type()` | Trigger type configured from DT |
+
+## Kconfig and Makefile
+
+Interrupt support itself is always built; driver-relevant options are mostly for development:
+
+```kconfig
+CONFIG_GPIOLIB_IRQCHIP=y          # GPIO controllers providing interrupts (selected by drivers)
+CONFIG_GENERIC_IRQ_DEBUGFS=y      # /sys/kernel/debug/irq/irqs/N
+CONFIG_DEBUG_SHIRQ=y              # calls shared handlers at request/free time to catch bugs
+CONFIG_PM_SLEEP=y                 # system suspend and wake IRQs
+```
+
+```kconfig title="Typical driver dependency"
+config DEMO_TYPEC_CHIP
+	tristate "Demo Type-C controller"
+	depends on I2C
+	select REGMAP_I2C
+```
+
+```makefile
+obj-$(CONFIG_DEMO_TYPEC_CHIP)	+= demo_typec.o
+```
+
+`CONFIG_DEBUG_SHIRQ` is useful because it fires shared handlers when they are registered and unregistered: a handler that crashes when its device is idle shows up immediately instead of months later.
+
+## Debugging procedure
+
+1. **Registered?** Your name in `/proc/interrupts`. If `devm_request_irq()` failed, `dmesg` has `genirq:` messages explaining the flag mismatch or a missing trigger type.
+2. **Firing?** Watch the count while toggling the input (or reading the chip's status register to check it asserts).
+3. **Correct trigger?** `cat /sys/kernel/irq/N/type` must match the hardware (`level` vs `edge`, polarity).
+4. **Handler time?** Trace `irq_handler_entry`/`exit`; for threaded handlers also trace `sched_switch` of the `irq/N` thread.
+5. **Storm?** If the count grows thousands per second, log the status register in the thread and verify the clear sequence with the chip datasheet.
+6. **Wakeup?** After a resume, `cat /sys/kernel/debug/wakeup_sources` and `/sys/power/pm_wakeup_irq` (the IRQ that woke the system, if recorded).
+
+## Linux commands for testing
 
 ```bash
 grep -E 'demo|cable' /proc/interrupts           # count increases on each event?
@@ -132,7 +219,7 @@ cat /sys/kernel/tracing/trace_pipe | grep demo
 cat /sys/kernel/debug/wakeup_sources | head     # which source woke the system
 ```
 
-## Common problems
+## Common errors and troubleshooting
 
 | Symptom | Cause |
 |---|---|
@@ -141,3 +228,10 @@ cat /sys/kernel/debug/wakeup_sources | head     # which source woke the system
 | Interrupt storm, CPU 100% in `irq/N` thread | Level interrupt not cleared at the source; wrong polarity |
 | Missed edges | Edge-triggered + slow handler; read the current level after enabling |
 | Device does not wake the system | Missing `enable_irq_wake`, GPIO controller not wake-capable, or `power/wakeup` disabled |
+| `irq N: nobody cared` | Handler returns `IRQ_NONE` although its device asserted the line — check the status mask and shared line ownership |
+
+## Theory vs. implementation
+
+- The decision diagram gives the usual choice; vendor drivers sometimes use a hard handler plus a workqueue where a threaded handler would be simpler. When maintaining such code, converting to `request_threaded_irq()` usually removes locking and lifetime bugs.
+- Hardware debounce through `gpiod_set_debounce()` is only available when the GPIO controller supports it; the call returns `-ENOTSUPP` otherwise, and the driver must fall back to software debounce.
+

@@ -152,7 +152,7 @@ static int demo_adc_probe(struct spi_device *spi)
 	ret = demo_adc_read_channel(adc, 0);   /* sanity check */
 	if (ret < 0)
 		return dev_err_probe(&spi->dev, ret, "ADC not responding\n");
-	dev_info(&spi->dev, "mode %u, %u Hz, ch0=%d\n", spi->mode & SPI_MODE_X_MASK,
+	dev_info(&spi->dev, "mode %u, %u Hz, ch0=%d\n", (u32)(spi->mode & SPI_MODE_X_MASK),
 		 spi->max_speed_hz, ret);
 	return 0;
 }

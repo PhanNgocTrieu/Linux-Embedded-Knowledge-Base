@@ -411,6 +411,84 @@ busctl call com.example.UsbManager1 /com/example/UsbManager1 com.example.UsbMana
 busctl monitor com.example.UsbManager1
 ```
 
+## Kernel interfaces used by the manager, and what they call
+
+The manager never calls kernel functions directly; every action crosses the user/kernel boundary through a file write. Knowing which kernel path each write takes makes debugging much faster.
+
+| Manager action | User-space interface | Kernel path (v6.12) |
+|---|---|---|
+| Request a data role swap on a Type-C port | write `host`/`device` to `/sys/class/typec/portN/data_role` | Type-C class `data_role_store()` → port operation `dr_set` (for TCPM: `tcpm_dr_set()`), which runs the PD DR_Swap |
+| Request a power role swap | write `source`/`sink` to `/sys/class/typec/portN/power_role` | `power_role_store()` → `pr_set` (`tcpm_pr_set()`) |
+| Force role on a non-Type-C DRD port | write to `/sys/class/usb_role/NAME/role` | `usb_role_switch_set_role()` → provider `set` (for DWC3: `dwc3_usb_role_switch_set()`) |
+| Bind / unbind the gadget | write UDC name or empty string to configfs `UDC` | `usb_gadget_register_driver()` / `usb_gadget_unregister_driver()` |
+| Allow / block a host-side device | write `1`/`0` to `/sys/bus/usb/devices/X/authorized` | `usb_authorize_device()` / `usb_deauthorize_device()` |
+| Power cycle a hub port | write `1` then `0` to `/sys/bus/usb/devices/1-0:1.0/usb1-port1/disable` | Hub driver port disable/enable |
+| Observe events | sd-device monitor on netlink uevents | `kobject_uevent()` from each class |
+
+```mermaid
+sequenceDiagram
+  participant APP as HMI application
+  participant UM as USB manager
+  participant TC as Type-C class (sysfs)
+  participant TCPM as TCPM and PD
+  participant RS as Role switch class
+  participant DWC as DWC3 drd
+  participant UDC as UDC and configfs
+  APP->>UM: D-Bus SetRole port0 device
+  UM->>TC: write device to data_role
+  TC->>TCPM: dr_set
+  TCPM->>TCPM: PD DR_Swap with the partner
+  TCPM->>RS: usb_role_switch_set_role DEVICE
+  RS->>DWC: set callback, queue drd work
+  DWC->>UDC: register UDC
+  UDC-->>UM: uevent udc add
+  UM->>UDC: write UDC name to configfs
+  UM-->>APP: signal RoleChanged port0 device
+```
+
+## Kernel prerequisites (Kconfig)
+
+A manager built on this design needs these options in the target kernel:
+
+```kconfig
+CONFIG_TYPEC=y
+CONFIG_TYPEC_TCPM=y              # or CONFIG_TYPEC_UCSI=y when firmware runs the PD policy
+CONFIG_USB_ROLE_SWITCH=y
+CONFIG_USB_GADGET=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_NCM=y
+CONFIG_USB_CONFIGFS_F_FS=y       # FunctionFS for vendor and projection interfaces
+CONFIG_USB_NET_CDC_NCM=m         # host-side NCM for phones in device role
+CONFIG_POWER_SUPPLY=y            # charger type and current limits
+CONFIG_USB_MON=m                 # field debugging
+```
+
+The daemon itself is an ordinary user-space program; build it with the libraries it uses (`libsystemd` for sd-event, sd-device and sd-bus):
+
+```makefile
+CFLAGS += $(shell pkg-config --cflags libsystemd) -Wall -O2
+LDLIBS += $(shell pkg-config --libs libsystemd)
+
+usb-manager: usb-manager.o
+```
+
+## Debugging procedure
+
+1. **Snapshot kernel state** — before reading manager logs, capture what the kernel believes:
+
+```bash
+for p in /sys/class/typec/port*; do echo "$p: $(cat $p/data_role) / $(cat $p/power_role)"; done
+cat /sys/class/usb_role/*/role
+ls /sys/class/udc/ && cat /sys/class/udc/*/state
+cat /sys/kernel/config/usb_gadget/*/UDC
+lsusb -t
+```
+
+2. **Compare with the manager's state** — `busctl get-property` on the manager's state properties. A mismatch means the manager missed or misordered an event.
+3. **Replay the event stream** — `udevadm monitor --kernel --property` alongside `journalctl -u usb-manager -f` during a plug cycle; check that each kernel event produced exactly one state transition.
+4. **Isolate the kernel** — stop the manager and perform the same actions by hand with the sysfs/configfs writes from the table above. If the manual sequence also fails, the problem is below the manager.
+5. **Go down the stack** — continue with [USB DRD](/docs/usb-development/usb-drd), [Type-C](/docs/usb-development/type-c) and [USB Debugging](/docs/usb-development/usb-debugging).
+
 ## Testing strategy
 
 - **Unit tests** of the state machine with recorded event sequences (including out-of-order events).
@@ -426,3 +504,14 @@ busctl monitor com.example.UsbManager1
 | Not handling start-up state (only listening to events) | Manager unaware of devices attached before it started |
 | Blocking the event loop on slow sysfs writes | Missed events, D-Bus timeouts |
 | Hard-coding sysfs names (UDC name, port numbers) | Breaks on another board/kernel; discover via sysfs and configuration |
+| Writing configfs from the D-Bus handler thread | Slow writes block every client |
+
+## Theory vs. implementation
+
+- The layered diagram is an **architecture model**. In real products some layers merge (for example a UCSI firmware that runs the PD policy and the role decision together), and some products put parts of the policy into Android's framework or a vendor daemon instead of one manager.
+- The D-Bus names (`com.example.UsbManager1`) and method names on this page are **examples**, not a standard API.
+
+<Callout type="verify">
+The kernel paths in the "Kernel interfaces used by the manager" table were written against Linux 6.12. Function names inside the Type-C and DWC3 drivers change between releases; confirm them in your kernel source when debugging at that level.
+</Callout>
+

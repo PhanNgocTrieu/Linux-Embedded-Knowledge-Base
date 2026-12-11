@@ -15,7 +15,11 @@ related:
   - usb-development/usb-gadget
   - usb-development/usb-manager-architecture
   - embedded-linux/networking
+  - usb-development/usb-class-driver
+  - usb-development/usb-architecture
+  - linux-device-driver/network-device-driver
 references:
+  - include/uapi/linux/usb/cdc.h in the kernel source tree — NTH16/NDP16 structures and signatures
   - USB-IF, Universal Serial Bus Communications Class Subclass Specification for Network Control Model Devices, Revision 1.0 (Errata 1)
   - drivers/net/usb/cdc_ncm.c and drivers/usb/gadget/function/f_ncm.c in the kernel source tree
   - Microsoft, "USB NCM class driver (UsbNcm.sys)" documentation — https://learn.microsoft.com/windows-hardware/drivers/network/usb-ncm-driver
@@ -24,6 +28,26 @@ references:
 ## Overview
 
 **NCM** (Network Control Model, 2010) carries Ethernet frames over USB like ECM, but **packs many frames into one USB transfer** called an NTB (NCM Transfer Block). Fewer, larger transfers mean far fewer interrupts and much higher throughput, especially at High Speed and SuperSpeed. NCM is supported by Linux, macOS, Windows 10 (2004+) and Windows 11 in-box, and is the modern default for "Ethernet over USB" gadgets — including phone-to-car-head-unit connections where the head unit (as gadget or host) exchanges IP traffic with a phone.
+
+## Architecture on both sides of the cable
+
+```mermaid
+flowchart LR
+  subgraph HOSTSIDE["Host (for example a PC or a head unit in host role)"]
+    HAPP["Applications, IP stack"] --> HNET["netdev enx..."]
+    HNET --> HNCM["cdc_ncm.c<br/>NTB packing and parsing"]
+    HNCM --> HUSBNET["usbnet.c<br/>URB queues, skb handling"]
+    HUSBNET --> HCORE["USB core, xHCI"]
+  end
+  subgraph DEVSIDE["Device (Linux gadget)"]
+    DCORE["UDC driver (dwc3)"] --> DFNCM["f_ncm.c<br/>NTB packing and parsing"]
+    DFNCM --> DUETH["u_ether.c<br/>netdev usb0, request pools"]
+    DUETH --> DAPP["IP stack, services"]
+  end
+  HCORE <-->|"bulk IN and OUT: NTBs<br/>interrupt IN: notifications<br/>EP0: NCM class requests"| DCORE
+```
+
+Each side has a **generic network glue** (`usbnet` on the host, `u_ether` on the gadget) and an **NCM-specific framing layer**. The IP stack never sees NTBs: it sends and receives ordinary Ethernet frames on `enx...` or `usb0`.
 
 ## NTB format
 
@@ -118,11 +142,164 @@ echo 'module cdc_ncm +p' | sudo tee /sys/kernel/debug/dynamic_debug/control   # 
 # Wireshark on the host's usbmon shows NTH16/NDP16 structures (NCM dissector)
 ```
 
-## Common problems
+## User space and kernel space interaction
 
-| Symptom | Cause |
-|---|---|
-| Throughput similar to ECM | Very small `tx_max`/`rx_max`, timer too short, CPU-bound gadget |
-| Windows "Code 10" | Missing compatible ID / wrong descriptors / old Windows |
-| Packets dropped with large MTU | MTU larger than negotiated max datagram size |
-| `cdc_ncm: bind() failure` | Malformed functional descriptors from device firmware |
+| Interface | Side | Purpose |
+|---|---|---|
+| configfs `functions/ncm.NAME/` | Gadget | `dev_addr`, `host_addr`, `qmult`, `ifname` (shows the netdev name after bind; recent kernels also accept a name pattern before bind), `max_segment_size` (where supported) |
+| `/sys/class/net/enx.../cdc_ncm/` | Host | `rx_max`, `tx_max`, `tx_timer_usecs`, `min_tx_pkt`, `ndp_to_end` tuning |
+| rtnetlink (`ip`, systemd-networkd, NetworkManager) | Both | Addresses, routes, link up/down |
+| Carrier state `/sys/class/net/*/carrier` | Both | 1 once the data interface alternate setting 1 is selected and the device reports connection |
+| uevents for `net` | Both | Netdev add/remove, used by udev to rename and by networkd to configure |
+
+A USB manager usually reads `functions/ncm.usb0/ifname` after binding to learn the gadget netdev name, then hands it to the network configuration service.
+
+## Interaction between kernel subsystems
+
+- **Networking core** — `usbnet` and `u_ether` register `net_device`s, receive `sk_buff`s from `ndo_start_xmit()` and deliver received frames with `netif_rx()`.
+- **USB core / gadget core** — host side submits bulk URBs; gadget side queues `usb_request`s on bulk endpoints.
+- **Timers** — the host TX path uses an hrtimer (`tx_timer_usecs`) to flush partially filled NTBs; the gadget uses an hrtimer for the same purpose.
+- **Softirq / NAPI context** — completions run in atomic context, so both sides only parse and queue there; no sleeping.
+
+## Practical example — parsing an NTB16 in user space
+
+The NTB structures are part of the kernel's user-space API (`include/uapi/linux/usb/cdc.h`), so a test tool can parse a captured NTB (for example the payload of one bulk transfer exported from Wireshark) without redefining them:
+
+```c title="ntb16dump.c — list datagrams in a captured NTB16"
+#include <linux/usb/cdc.h>
+#include <endian.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(int argc, char **argv)
+{
+	static unsigned char buf[65536];
+	FILE *f = argc > 1 ? fopen(argv[1], "rb") : NULL;
+	size_t n;
+
+	if (!f) {
+		fprintf(stderr, "usage: %s ntb.bin\n", argv[0]);
+		return 1;
+	}
+	n = fread(buf, 1, sizeof(buf), f);
+	fclose(f);
+
+	struct usb_cdc_ncm_nth16 *nth = (void *)buf;
+	if (n < sizeof(*nth) || le32toh(nth->dwSignature) != USB_CDC_NCM_NTH16_SIGN) {
+		fprintf(stderr, "not an NTH16 block\n");
+		return 1;
+	}
+	printf("NTH16 seq=%u block_len=%u first_ndp=%u\n",
+	       le16toh(nth->wSequence), le16toh(nth->wBlockLength),
+	       le16toh(nth->wNdpIndex));
+
+	unsigned int ndp_off = le16toh(nth->wNdpIndex);
+	while (ndp_off && ndp_off + sizeof(struct usb_cdc_ncm_ndp16) <= n) {
+		struct usb_cdc_ncm_ndp16 *ndp = (void *)(buf + ndp_off);
+		unsigned int entries = (le16toh(ndp->wLength) -
+					sizeof(*ndp)) / sizeof(ndp->dpe16[0]);
+
+		printf("NDP16 at %u sig=0x%08x entries=%u\n", ndp_off,
+		       le32toh(ndp->dwSignature), entries);
+		for (unsigned int i = 0; i < entries; i++) {
+			unsigned int off = le16toh(ndp->dpe16[i].wDatagramIndex);
+			unsigned int len = le16toh(ndp->dpe16[i].wDatagramLength);
+
+			if (!off || !len)
+				break;                  /* terminator entry */
+			if (off + len > n) {
+				printf("  datagram %u out of bounds\n", i);
+				break;
+			}
+			printf("  datagram %u: offset=%u len=%u ethertype=0x%02x%02x\n",
+			       i, off, len, buf[off + 12], buf[off + 13]);
+		}
+		ndp_off = le16toh(ndp->wNextNdpIndex);
+	}
+	return 0;
+}
+```
+
+```bash
+gcc -Wall -o ntb16dump ntb16dump.c && ./ntb16dump ntb.bin
+```
+
+The bounds checks mirror what `cdc_ncm_rx_verify_nth16()` and `cdc_ncm_rx_verify_ndp16()` do in the kernel: an NTB comes from the other side of a cable and must be treated as untrusted input.
+
+## Important kernel functions
+
+| Function | File | Purpose |
+|---|---|---|
+| `cdc_ncm_bind_common()` | `drivers/net/usb/cdc_ncm.c` | Parses functional descriptors, claims the data interface, negotiates NTB parameters |
+| `cdc_ncm_fill_tx_frame()` | `drivers/net/usb/cdc_ncm.c` | Packs queued skbs into an NTB (with NDP placement and alignment) |
+| `cdc_ncm_rx_fixup()` | `drivers/net/usb/cdc_ncm.c` | Splits a received NTB into skbs for the network stack |
+| `cdc_ncm_rx_verify_nth16()` / `cdc_ncm_rx_verify_ndp16()` | `drivers/net/usb/cdc_ncm.c` | Validate headers before parsing |
+| `usbnet_probe()` / `usbnet_start_xmit()` | `drivers/net/usb/usbnet.c` | Generic USB network glue used by `cdc_ncm` |
+| `ncm_bind()` / `ncm_set_alt()` / `ncm_setup()` | `drivers/usb/gadget/function/f_ncm.c` | Gadget function setup, alternate setting handling, class requests |
+| `ncm_wrap_ntb()` / `ncm_unwrap_ntb()` | `drivers/usb/gadget/function/f_ncm.c` | Gadget-side NTB packing and parsing |
+| `gether_connect()` / `gether_disconnect()` | `drivers/usb/gadget/function/u_ether.c` | Start or stop the data path when the host selects alt setting 1 |
+
+## Kconfig and Makefile
+
+```kconfig
+# Host side
+CONFIG_USB_NET_DRIVERS=y
+CONFIG_USB_USBNET=m
+CONFIG_USB_NET_CDC_NCM=m
+
+# Gadget side
+CONFIG_USB_GADGET=y
+CONFIG_USB_CONFIGFS=m
+CONFIG_USB_CONFIGFS_NCM=y        # selects USB_F_NCM and USB_U_ETHER
+```
+
+```makefile
+# drivers/net/usb/Makefile (excerpt)
+obj-$(CONFIG_USB_USBNET)	+= usbnet.o
+obj-$(CONFIG_USB_NET_CDC_NCM)	+= cdc_ncm.o
+
+# drivers/usb/gadget/function/Makefile (excerpt)
+usb_f_ncm-y			:= f_ncm.o
+obj-$(CONFIG_USB_F_NCM)		+= usb_f_ncm.o
+```
+
+## Linux commands for testing
+
+```bash
+# Gadget side
+cat /sys/kernel/config/usb_gadget/g1/functions/ncm.usb0/ifname   # e.g. usb0
+ip addr add 192.168.7.2/24 dev usb0 && ip link set usb0 up
+cat /sys/class/net/usb0/carrier
+
+# Host side
+lsusb -t                                     # Driver=cdc_ncm on the communication interface
+ip -br link | grep enx
+cat /sys/class/net/enx*/cdc_ncm/{rx_max,tx_max,tx_timer_usecs}
+ping -c 3 192.168.7.2
+iperf3 -c 192.168.7.2 -t 20 -P 4              # parallel streams show aggregation benefits
+```
+
+## Debugging procedure
+
+1. **Did both interfaces enumerate?** `lsusb -v` must show a CDC Communication interface (subclass 0x0d) and a CDC Data interface with alt settings 0 and 1.
+2. **Did the host driver bind?** `dmesg | grep cdc_ncm` shows either the new netdev or a `bind() failure` with the reason.
+3. **Is the link up?** Carrier must be 1 on both sides. If not, the host has not selected alt setting 1 or the device has not sent `NETWORK_CONNECTION`.
+4. **Is traffic framed correctly?** Capture with usbmon on the host. Wireshark's NCM dissector shows NTH16/NDP16; malformed blocks point at the side that built them.
+5. **Are frames dropped?** `ip -s link` counters and `ethtool -S` on the host; on the gadget enable dynamic debug for `f_ncm.c`.
+6. **Is it a throughput problem?** Compare `iperf3` with ECM on the same hardware; check CPU load on the gadget (`top`, `perf top`) because packing runs in softirq context.
+
+## Common errors and troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Throughput similar to ECM | Very small `tx_max`/`rx_max`, timer too short, CPU-bound gadget | Increase sizes, check CPU and IRQ affinity |
+| Windows "Code 10" | Missing compatible ID / wrong descriptors / old Windows | Add `WINNCM` OS descriptor, use Windows 10 2004+ |
+| Packets dropped with large MTU | MTU larger than negotiated max datagram size | Lower MTU or raise `max_segment_size` where supported |
+| `cdc_ncm: bind() failure` | Malformed functional descriptors from device firmware | Fix descriptors; compare with a Linux gadget |
+| Carrier stays 0 | Host never selected the data alt setting | Check host driver, interface association descriptor |
+| MAC address changes every boot | `dev_addr`/`host_addr` not set | Write fixed, locally administered addresses in configfs |
+
+## Theory vs. implementation
+
+- The NCM specification allows 32-bit NTBs, CRC mode and several NDPs per block. Linux supports 32-bit NTBs on the host side but uses 16-bit by default, and the gadget function implements a subset; check `f_ncm.c` of your kernel before relying on optional features.
+- Throughput numbers depend heavily on the UDC and CPU. Do not assume that NCM alone fixes a CPU-bound gadget.

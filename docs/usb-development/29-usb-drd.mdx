@@ -115,11 +115,147 @@ sequenceDiagram
 - **Timeouts and recovery**: if enumeration does not complete within N seconds, retry or fall back to a default role.
 - **Power**: VBUS must be off before entering device role (never drive VBUS against a host).
 
-## Common problems
+## User space and kernel space interaction
 
-| Symptom | Cause |
-|---|---|
-| Role changes but gadget never appears to host | Gadget not re-bound after UDC re-registration |
-| Kernel warnings during rapid plug/unplug | Races in switching — update kernel, debounce source |
-| Host mode works once, then xHCI dies | PHY/clock not re-initialized on re-entry (driver/glue bug) |
-| `/sys/class/usb_role` empty | `usb-role-switch` property missing, `CONFIG_USB_ROLE_SWITCH` off |
+| Path | Direction | Purpose |
+|---|---|---|
+| `/sys/class/usb_role/NAME/role` | read; write if allowed | Current role and (for DWC3) forcing a role |
+| uevent `change` on `usb_role` | kernel → user | Notifies the USB manager that the role changed |
+| uevent `add`/`remove` on `udc` | kernel → user | UDC appears in device role, disappears in host role |
+| uevent `add` on `usb` (root hubs) | kernel → user | xHCI root hubs appear in host role |
+| configfs `UDC` attribute | user → kernel | Bind the gadget once the UDC exists |
+| `/sys/kernel/debug/usb/NAME/mode` | user → kernel | DWC3 development-only role override |
+
+The USB manager should treat **the appearance of the UDC or root hubs** as the signal that a transition finished, not the role attribute alone: the role attribute changes before the work item has rebuilt the stack.
+
+## Interaction between kernel subsystems
+
+```mermaid
+flowchart LR
+  TC["Type-C class / TCPM"] -->|"usb_role_switch_set_role"| ROLE["Role switch class"]
+  ROLE --> DWC["dwc3 drd.c"]
+  DWC -->|"platform_device_add xhci-hcd"| PLAT["Platform bus"]
+  PLAT --> XHCI["xhci-plat, USB core"]
+  DWC -->|"usb_add_gadget_udc"| UDCC["UDC core, configfs gadget"]
+  DWC -->|"phy_set_mode, phy_power_on"| PHYF["Generic PHY"]
+  DWC -->|"pm_runtime_get_sync"| RPM["Runtime PM"]
+  DWC -->|"queue_work system_freezable_wq"| WQS["Workqueue"]
+```
+
+- The **host personality** is a separate platform device (`xhci-hcd.N.auto`) created by `dwc3_host_init()` and bound by `xhci-plat`. Removing it removes all host-side devices.
+- The **device personality** is a UDC registered with the gadget core; configfs can then bind to it.
+- Role changes run in a **workqueue** so that role sources may call `set_role` from their own threads without long blocking.
+
+## Practical example — role transition test script
+
+The script below drives the DWC3 role from user space and waits for the stack to really be ready before acting. It is a test tool; in a product the same logic lives in the USB manager.
+
+```bash title="drd-switch.sh — switch role and wait for the new personality"
+#!/bin/sh
+# Usage: drd-switch.sh host|device
+set -eu
+ROLE_SW=$(ls -d /sys/class/usb_role/* | head -n1)
+G=/sys/kernel/config/usb_gadget/headunit     # gadget prepared beforehand (see USB Gadget)
+want=$1
+
+wait_for() {  # wait_for <description> <test command...>
+  desc=$1; shift
+  for i in $(seq 1 50); do "$@" && return 0; sleep 0.1; done
+  echo "timeout waiting for $desc" >&2; return 1
+}
+
+if [ "$want" = device ]; then
+  echo device > "$ROLE_SW/role"
+  wait_for "UDC" sh -c 'ls /sys/class/udc | grep -q .'
+  UDC=$(ls /sys/class/udc | head -n1)
+  [ "$(cat $G/UDC)" = "$UDC" ] || echo "$UDC" > "$G/UDC"
+  wait_for "configured" sh -c "grep -q configured /sys/class/udc/$UDC/state"
+else
+  [ -z "$(cat $G/UDC 2>/dev/null)" ] || echo "" > "$G/UDC"   # unbind gadget first
+  echo host > "$ROLE_SW/role"
+  wait_for "root hub" sh -c 'ls /sys/bus/usb/devices | grep -q "^usb"'
+fi
+echo "role is now $(cat $ROLE_SW/role)"
+```
+
+## Important kernel functions (DWC3, v6.12)
+
+| Function | File | Purpose |
+|---|---|---|
+| `dwc3_drd_init()` | `drivers/usb/dwc3/drd.c` | Chooses role mechanism: role switch, extcon or OTG block |
+| `dwc3_usb_role_switch_set()` | `drivers/usb/dwc3/drd.c` | Role switch `set` callback; maps `USB_ROLE_*` to DWC3 modes |
+| `dwc3_set_mode()` | `drivers/usb/dwc3/core.c` | Records the desired mode and queues `drd_work` |
+| `__dwc3_set_mode()` | `drivers/usb/dwc3/core.c` | Work function: tears down the old role and initializes the new one |
+| `dwc3_host_init()` / `dwc3_host_exit()` | `drivers/usb/dwc3/host.c` | Create/remove the xHCI platform device |
+| `dwc3_gadget_init()` / `dwc3_gadget_exit()` | `drivers/usb/dwc3/gadget.c` | Register/unregister the UDC |
+| `phy_set_mode()` | `drivers/phy/phy-core.c` | Tell the PHY whether it serves host or device |
+
+## Kconfig and Makefile
+
+```kconfig
+CONFIG_USB_DWC3=y
+CONFIG_USB_DWC3_DUAL_ROLE=y     # build both host.c and gadget.c plus drd.c
+CONFIG_USB_XHCI_HCD=y
+CONFIG_USB_XHCI_PLATFORM=y
+CONFIG_USB_GADGET=y
+CONFIG_USB_ROLE_SWITCH=y
+CONFIG_USB_DWC3_OF_SIMPLE=y     # or the SoC glue, e.g. CONFIG_USB_DWC3_IMX8MP, CONFIG_USB_DWC3_QCOM
+```
+
+How the role options shape the DWC3 module (from `drivers/usb/dwc3/Makefile`, slightly abridged):
+
+```makefile
+dwc3-y := core.o
+
+ifneq ($(filter y,$(CONFIG_USB_DWC3_HOST) $(CONFIG_USB_DWC3_DUAL_ROLE)),)
+	dwc3-y += host.o
+endif
+
+ifneq ($(filter y,$(CONFIG_USB_DWC3_GADGET) $(CONFIG_USB_DWC3_DUAL_ROLE)),)
+	dwc3-y += gadget.o ep0.o
+endif
+
+ifneq ($(CONFIG_USB_DWC3_DUAL_ROLE),)
+	dwc3-y += drd.o
+endif
+```
+
+A kernel built with only `CONFIG_USB_DWC3_HOST` cannot switch roles no matter what the device tree says.
+
+## Linux commands for testing
+
+```bash
+cat /sys/class/usb_role/*/role
+ls /sys/class/udc/                            # present only in device role
+lsusb | grep 1d6b                             # root hubs present only in host role
+udevadm monitor --kernel --subsystem-match=usb_role --subsystem-match=udc --subsystem-match=usb
+
+# Stress: 100 transitions, checking the result each time
+for i in $(seq 1 100); do ./drd-switch.sh host && ./drd-switch.sh device || break; done
+dmesg | grep -iE 'dwc3|xhci|WARNING' | tail
+```
+
+## Debugging procedure
+
+1. **Which mechanism is active?** `ls /sys/class/usb_role/` (role switch) versus extcon (`/sys/class/extcon/`). `dmesg | grep dwc3` at boot shows probe errors.
+2. **Is the request arriving?** Enable dynamic debug for `drd.c` and `core.c`: `echo 'file drivers/usb/dwc3/* +p' > /sys/kernel/debug/dynamic_debug/control`.
+3. **What does the core register say?** `cat /sys/kernel/debug/usb/NAME/mode` and `.../regdump` (look at `GCTL` PRTCAPDIR bits).
+4. **Did the new personality come up?** Root hubs in `lsusb` for host; `/sys/class/udc` entry and `state` for device.
+5. **PHY problems?** Compare `regulator_summary` and PHY driver logs before and after a transition; many "works once" bugs are a PHY not re-initialized.
+6. **Trace the controller** with `events/dwc3/enable` in tracefs during the transition.
+
+## Common errors and troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Role changes but gadget never appears to host | Gadget not re-bound after UDC re-registration | Re-bind from the USB manager after the UDC `add` uevent |
+| Kernel warnings during rapid plug/unplug | Races in switching | Update kernel, debounce the role source |
+| Host mode works once, then xHCI dies | PHY/clock not re-initialized on re-entry | Glue/PHY driver fix; check `phy_exit`/`phy_init` pairing |
+| `/sys/class/usb_role` empty | `usb-role-switch` property missing, `CONFIG_USB_ROLE_SWITCH` off | Add property and option |
+| Role stuck at `none` | Role source never reported (Type-C not attached, GPIO wrong polarity) | Check `role-switch-default-mode`, source driver logs |
+| Device role, host sees nothing | VBUS detection missing on device side | Check VBUS sense wiring or the Type-C sink state |
+
+## Theory vs. implementation
+
+- USB OTG (the specification) defined HNP/SRP so two devices could swap roles over one cable. Linux DRD designs almost never use that; they switch based on connector state (ID pin, Type-C) or software. See [USB OTG](/docs/usb-development/usb-otg).
+- Whether the gadget automatically re-binds after the UDC returns depends on the controller and kernel version. Treat explicit re-binding in user space as the portable behavior.

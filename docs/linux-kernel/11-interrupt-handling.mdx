@@ -208,7 +208,96 @@ static int demo_probe(struct platform_device *pdev)
 | `local_irq_save(flags)` / `restore` | Disable all interrupts on **this CPU** (avoid in drivers; prefer spinlock variants) |
 | `irq_set_irq_wake(irq, 1)` / `enable_irq_wake()` | Allow this interrupt to wake the system from suspend |
 
-## Linux commands
+## Execution flow inside the kernel (Arm64, GICv3, v6.12)
+
+```mermaid
+sequenceDiagram
+  participant CPU as CPU exception entry
+  participant GIC as gic_handle_irq
+  participant DOM as irq domain lookup
+  participant FLOW as flow handler
+  participant ACT as driver handler
+  participant THR as irq thread
+  participant SIRQ as softirq on irq_exit
+  CPU->>GIC: IRQ exception, interrupts masked on this CPU
+  GIC->>GIC: read IAR to get hwirq
+  GIC->>DOM: generic_handle_domain_irq
+  DOM->>FLOW: handle_fasteoi_irq for the irq_desc
+  FLOW->>ACT: handle_irq_event, call each irqaction
+  ACT-->>FLOW: IRQ_HANDLED or IRQ_WAKE_THREAD
+  FLOW->>THR: wake the irq thread if requested
+  FLOW->>GIC: irq_eoi
+  CPU->>SIRQ: irq_exit runs pending softirqs or wakes ksoftirqd
+  THR->>THR: thread_fn runs later in process context
+```
+
+Notes:
+
+- With a threaded handler and a **level-triggered** line, the flow handler keeps the line masked until the thread finishes (`IRQF_ONESHOT`), otherwise the interrupt would fire again immediately.
+- Softirqs raised by the handler (network RX, timers, tasklets) run at `irq_exit()` time on the same CPU, or are deferred to `ksoftirqd` under load.
+
+## User space and kernel space interaction
+
+| Interface | Purpose |
+|---|---|
+| `/proc/interrupts` | Per-CPU counts, controller name, hwirq, trigger type and action names |
+| `/proc/irq/N/smp_affinity_list` | Which CPUs may receive IRQ N (written by `irqbalance` or by hand) |
+| `/sys/kernel/irq/N/` | Read-only details: `chip_name`, `hwirq`, `type`, `actions`, `wakeup` |
+| GPIO character device edge events | User space waits for GPIO interrupts without a kernel driver (`gpiomon`, libgpiod `gpiod_line_request_read_edge_events()`) |
+| UIO (`/dev/uioN`) | A `read()` blocks until the next interrupt; used for user-space drivers |
+| `chrt` on `irq/N-name` threads | Change priority of threaded handlers (important on PREEMPT_RT) |
+
+Applications never run in interrupt context. They observe interrupts indirectly: a blocked `read()`/`poll()` returns, a socket receives data, a GPIO edge event arrives.
+
+## Interaction with other kernel subsystems
+
+- **Scheduler** — threaded handlers are `SCHED_FIFO` kernel threads (`irq/NN-name`); waking a waiting task from a handler (`wake_up()`) puts it on a run queue.
+- **Softirq / workqueues** — bottom halves continue the work outside hard IRQ context — see [Softirq](/docs/linux-kernel/softirq), [Tasklet](/docs/linux-kernel/tasklet) and [Workqueue](/docs/linux-kernel/workqueue).
+- **Device tree and irq domains** — `interrupts` and `interrupt-parent` properties are translated at probe time through the domain hierarchy.
+- **GPIO and pinctrl** — GPIO controllers are chained interrupt controllers; the pin must be muxed as GPIO for the interrupt to fire.
+- **Power management** — wake-capable interrupts (`enable_irq_wake()`) stay armed during suspend; others are disabled by `suspend_device_irqs()`.
+
+## Important kernel functions
+
+| Function | Who calls it | Purpose |
+|---|---|---|
+| `request_irq()` / `devm_request_irq()` | Driver | Register a hard IRQ handler |
+| `request_threaded_irq()` / `devm_request_threaded_irq()` | Driver | Register a hard handler and/or a thread function |
+| `free_irq()` | Driver | Unregister; waits for running handlers |
+| `platform_get_irq()` / `of_irq_get()` | Driver | Translate the DT description into a Linux IRQ number |
+| `irq_create_mapping()` / `irq_domain_add_linear()` | Controller driver | Create a domain and map hwirqs |
+| `generic_handle_domain_irq()` | Controller driver (chained handlers) | Dispatch a hwirq to its `irq_desc` |
+| `handle_fasteoi_irq()` / `handle_level_irq()` / `handle_edge_irq()` | Core | Flow handlers implementing the controller protocol |
+| `irq_set_irq_type()` | Core / driver | Configure the trigger type |
+| `enable_irq_wake()` | Driver | Mark an interrupt as a wakeup source |
+
+## Kconfig and Makefile
+
+```kconfig
+CONFIG_ARM_GIC_V3=y              # interrupt controller driver (drivers/irqchip)
+CONFIG_IRQ_DOMAIN_HIERARCHY=y    # selected by controller drivers
+CONFIG_GENERIC_IRQ_DEBUGFS=y     # /sys/kernel/debug/irq/ (development)
+CONFIG_IRQ_FORCED_THREADING=y    # allows the threadirqs boot parameter
+CONFIG_IRQSOFF_TRACER=y          # measure longest IRQs-off sections (development)
+```
+
+```makefile
+# kernel/irq/Makefile (excerpt): the generic IRQ layer
+obj-y := irqdesc.o handle.o manage.o spurious.o resend.o chip.o dummychip.o devres.o
+obj-$(CONFIG_IRQ_DOMAIN) += irqdomain.o
+obj-$(CONFIG_GENERIC_IRQ_DEBUGFS) += debugfs.o
+
+# drivers/irqchip/Makefile (excerpt): controller drivers
+obj-$(CONFIG_ARM_GIC_V3) += irq-gic-v3.o irq-gic-v3-mbi.o irq-gic-common.o
+```
+
+<Callout type="verify">
+Makefile excerpts are abridged (the real `obj-y` line in `kernel/irq/Makefile` and the GICv3 line in `drivers/irqchip/Makefile` contain more objects). Check your tree when you need the exact list.
+</Callout>
+
+Boot parameters that change interrupt behavior: `threadirqs` (force threading of all handlers that allow it), `irqaffinity=0-1` (default affinity), `irqpoll` (debug only).
+
+## Linux commands for testing
 
 ```bash
 cat /proc/interrupts                 # count per CPU, controller, hwirq, trigger, name
@@ -220,7 +309,24 @@ ps -eo pid,cls,rtprio,comm | grep 'irq/'   # threaded handlers (SCHED_FIFO 50 by
 cat /sys/kernel/debug/irq/irqs/72    # detailed state (CONFIG_GENERIC_IRQ_DEBUGFS)
 ```
 
-## Debugging
+## Debugging procedure
+
+1. **Is the interrupt mapped?** `cat /proc/interrupts` must list your device name. If not, `request_irq()` failed or was never called — check `dmesg` for the probe error.
+2. **Does it fire?** Watch the counter while triggering the device. No increase means a hardware path problem: wrong DT `interrupts` cell, interrupt parent, pinmux or trigger type.
+3. **Does it fire too often?** A storm means the handler does not clear the source, or the polarity is inverted.
+4. **What happens in the handler?** Enable IRQ trace events and measure handler time:
+
+```bash
+cd /sys/kernel/tracing
+echo 1 > events/irq/irq_handler_entry/enable
+echo 1 > events/irq/irq_handler_exit/enable
+cat trace_pipe | grep -E 'irq=72 '
+```
+
+5. **Is latency the problem?** Use the `irqsoff` tracer or `cyclictest` to find long interrupt-disabled sections.
+6. **Detailed state** — `cat /sys/kernel/debug/irq/irqs/72` shows the domain, hwirq, trigger, masked state and wake setting.
+
+## Common errors and troubleshooting
 
 | Symptom | Likely cause |
 |---|---|
@@ -231,3 +337,9 @@ cat /sys/kernel/debug/irq/irqs/72    # detailed state (CONFIG_GENERIC_IRQ_DEBUGF
 | Latency spikes | Long hard IRQ handlers; use `trace-cmd record -e irq:irq_handler_entry -e irq:irq_handler_exit` to measure |
 
 Driver-oriented details (GPIO interrupts, wakeup, shared lines): [Interrupt Handling in drivers](/docs/linux-device-driver/interrupt-handling).
+
+## Theory vs. implementation
+
+- Textbooks describe "top half and bottom half" as two fixed stages. In modern Linux the split is a design choice per driver: a threaded IRQ is often the only "bottom half" needed, and on `PREEMPT_RT` almost all handlers become threads anyway.
+- The GIC flow above is Arm64-specific. x86 uses the APIC with different entry code, but the generic layer (`irq_desc`, flow handlers, `request_irq()`) is the same.
+

@@ -125,10 +125,153 @@ gdbus introspect --system -d org.freedesktop.systemd1 -o /org/freedesktop/system
 | Asynchronous handling in services | Never block the bus connection's event loop |
 | Introspection XML checked into the repo | Contracts reviewed like code |
 
-## Common problems
+## Execution flow: connecting to the bus
 
-| Symptom | Cause |
+```mermaid
+sequenceDiagram
+  participant C as Client process
+  participant K as Kernel AF_UNIX socket
+  participant B as Broker
+  C->>K: socket and connect to /run/dbus/system_bus_socket
+  K-->>B: accept, peer credentials available (SO_PEERCRED)
+  C->>B: NUL byte, then AUTH EXTERNAL with the client UID
+  B->>K: getsockopt SO_PEERCRED, compare UID
+  B-->>C: OK with server GUID
+  C->>B: NEGOTIATE_UNIX_FD, BEGIN
+  C->>B: METHOD_CALL org.freedesktop.DBus.Hello
+  B-->>C: unique name such as :1.57
+  Note over C,B: from here on, all messages are D-Bus binary frames on the same socket
+```
+
+The **authentication** step is a small text protocol (SASL) before any binary messages. `EXTERNAL` means "trust the kernel's view of my credentials", which is why D-Bus security ultimately rests on kernel-provided peer credentials.
+
+## User space and kernel space interaction
+
+D-Bus has **no kernel component** in mainline Linux: the broker is a normal user-space process. The kernel provides the transport and the identity information:
+
+| Kernel facility | Used for |
 |---|---|
-| `org.freedesktop.DBus.Error.AccessDenied` | Bus policy denies send/own |
-| `ServiceUnknown` | Service not running and no activation file |
-| `NoReply` / timeout | Service blocked or deadlocked (synchronous call to itself) |
+| `AF_UNIX` stream sockets | Transport between every client and the broker |
+| `SO_PEERCRED` (PID, UID, GID), `SO_PEERSEC` (LSM label), `SO_PEERPIDFD` (6.5+) | Authenticating peers and policy decisions |
+| `SCM_RIGHTS` ancillary messages | Passing file descriptors inside D-Bus messages (type `h`) |
+| `epoll` | Event loops in the broker and in bindings (sd-bus, GLib) |
+| cgroups (via systemd) | Activation starts services in their own cgroups; brokers can log the unit of a peer |
+
+<Callout type="note">
+In-kernel D-Bus implementations (kdbus, later bus1) were proposed in the 2010s and never merged. Statements that "D-Bus runs in the kernel" refer to those projects, not to any released Linux kernel.
+</Callout>
+
+## Interaction with other subsystems
+
+- **systemd** — owns the system bus socket (`dbus.socket`), starts the broker, and is itself a major D-Bus service (`org.freedesktop.systemd1`); bus activation delegates to systemd units.
+- **polkit** — services ask `org.freedesktop.PolicyKit1` whether a caller may perform an action.
+- **LSMs** — SELinux and AppArmor can mediate D-Bus messages in the broker using the peer's security label (user-space access checks).
+- **udev / device events** — product daemons typically convert kernel uevents into D-Bus signals for applications (for example a USB manager's `RoleChanged`).
+
+## Practical example — what the broker knows about you
+
+This sd-bus program connects to the system bus, prints its unique name, and asks the broker which UID and PID it sees for that name — the values come from the kernel's peer credentials.
+
+```c title="whoami-bus.c"
+#include <systemd/sd-bus.h>
+#include <stdio.h>
+#include <stdint.h>
+
+int main(void)
+{
+	sd_bus *bus = NULL;
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	sd_bus_message *reply = NULL;
+	const char *unique;
+	uint32_t uid = 0, pid = 0;
+	int r;
+
+	r = sd_bus_open_system(&bus);
+	if (r < 0) {
+		fprintf(stderr, "connect: %d\n", r);
+		return 1;
+	}
+	sd_bus_get_unique_name(bus, &unique);
+
+	r = sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+			       "org.freedesktop.DBus", "GetConnectionUnixUser",
+			       &err, &reply, "s", unique);
+	if (r >= 0)
+		sd_bus_message_read(reply, "u", &uid);
+	reply = sd_bus_message_unref(reply);
+
+	r = sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+			       "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+			       &err, &reply, "s", unique);
+	if (r >= 0)
+		sd_bus_message_read(reply, "u", &pid);
+
+	printf("unique=%s uid=%u pid=%u\n", unique, uid, pid);
+	if (sd_bus_error_is_set(&err))
+		fprintf(stderr, "error: %s\n", err.message);
+
+	sd_bus_message_unref(reply);
+	sd_bus_error_free(&err);
+	sd_bus_unref(bus);
+	return 0;
+}
+```
+
+```makefile
+CFLAGS += -Wall $(shell pkg-config --cflags libsystemd)
+LDLIBS += $(shell pkg-config --libs libsystemd)
+whoami-bus: whoami-bus.c
+```
+
+```bash
+make && ./whoami-bus          # unique=:1.123 uid=1000 pid=4242
+```
+
+## Important interfaces and functions
+
+| Name | Purpose |
+|---|---|
+| `org.freedesktop.DBus.Hello` | First call on a connection; returns the unique name (bindings call it for you) |
+| `RequestName` / `ReleaseName` | Own or release a well-known name |
+| `AddMatch` / `RemoveMatch` | Subscribe to signals |
+| `GetConnectionCredentials` | UID, PID, security label of a peer (the generic form of the calls above) |
+| `NameOwnerChanged` signal | Track services appearing and disappearing |
+| `sd_bus_open_system()` / `sd_bus_call_method()` / `sd_bus_add_object_vtable()` | sd-bus client and service API |
+| `g_dbus_connection_call()` | GLib (GDBus) equivalent |
+
+## Kernel and build configuration
+
+The kernel requirements are minimal — Unix sockets and the usual event APIs:
+
+```kconfig
+CONFIG_NET=y
+CONFIG_UNIX=y
+CONFIG_EPOLL=y
+CONFIG_SECURITY=y        # only if an LSM should mediate D-Bus (SELinux, AppArmor)
+```
+
+The broker is chosen at image build time, for example with Yocto `DISTRO_FEATURES`/`PACKAGECONFIG` or Buildroot `BR2_PACKAGE_DBUS_BROKER`; clients link against `libsystemd` (sd-bus), `libdbus-1` or GLib.
+
+## Debugging procedure
+
+1. **Is the service on the bus?** `busctl list | grep UsbManager`. Missing → not started, crashed, or failed to own the name (policy).
+2. **Can you call it by hand?** `busctl call com.example.UsbManager1 /com/example/UsbManager1 com.example.UsbManager1 GetState`. If this works but the application fails, the problem is in the client.
+3. **What is on the wire?** `busctl monitor com.example.UsbManager1`, or record with `busctl capture > bus.pcap` and open in Wireshark.
+4. **Policy denials** — the broker logs them to the journal: `journalctl -u dbus-broker -u dbus` (search for `denied`).
+5. **Timeouts** — a `NoReply` after 25 seconds (the default timeout in most bindings) means the service did not answer; check whether its event loop is blocked (`gdb -p PID`, `py-spy`, or `strace -p PID`).
+
+## Common errors and troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `org.freedesktop.DBus.Error.AccessDenied` | Bus policy denies send/own | Add a policy file in `/usr/share/dbus-1/system.d/` |
+| `ServiceUnknown` | Service not running and no activation file | Start it or install the activation file |
+| `NoReply` / timeout | Service blocked or deadlocked (synchronous call to itself) | Make handlers asynchronous |
+| `NameHasNoOwner` from `GetNameOwner` | Service restarted, client cached the unique name | Address well-known names, watch `NameOwnerChanged` |
+| `LimitsExceeded` | Too many connections, matches or pending replies from one client | Fix the leak in the client; brokers enforce per-user limits |
+| Signals not received | Match rule too narrow or registered on the wrong bus | Check with `busctl monitor` and the match string |
+
+## Theory vs. implementation
+
+- The specification defines one protocol; `dbus-daemon` and `dbus-broker` differ in details such as resource limits, policy edge cases and logging. Test a product on the broker it ships with.
+- D-Bus is often called "fast enough for everything". It is a control-plane IPC: each message passes through the broker (two socket hops plus marshalling), so streaming data belongs on direct sockets or shared memory, with D-Bus only used to set them up (for example by passing a file descriptor).

@@ -219,7 +219,32 @@ clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 ```
 
-For an in-tree driver, add a `tristate` Kconfig entry and `obj-$(CONFIG_HELLO) += hello.o` — see [Kconfig](/docs/linux-kernel/kconfig) and [Makefile](/docs/linux-kernel/kernel-makefile).
+For an in-tree driver, add a `tristate` Kconfig entry and an `obj-$(CONFIG_...)` line — see [Kconfig](/docs/linux-kernel/kconfig) and [Makefile](/docs/linux-kernel/kernel-makefile):
+
+```kconfig title="drivers/misc/Kconfig (addition)"
+config HELLO_DEMO
+	tristate "Hello demo module"
+	help
+	  Example module that prints a periodic message.
+	  Say M to build it as a module called hello.
+```
+
+```makefile title="drivers/misc/Makefile (addition)"
+obj-$(CONFIG_HELLO_DEMO)	+= hello.o
+```
+
+With `CONFIG_HELLO_DEMO=y` the same source is linked into the kernel image: `module_init()` then becomes an initcall run during boot, `module_exit()` is discarded, and parameters are set on the kernel command line as `hello.who=board`.
+
+Kernel-wide options that control module support:
+
+```kconfig
+CONFIG_MODULES=y              # loadable module support
+CONFIG_MODULE_UNLOAD=y        # allow rmmod
+CONFIG_MODVERSIONS=y          # per-symbol CRCs instead of a strict vermagic match
+CONFIG_MODULE_SIG=y           # sign modules at build time
+# CONFIG_MODULE_SIG_FORCE is not set   # set in production to reject unsigned modules
+CONFIG_MODULE_COMPRESS_ZSTD=y # install modules as .ko.zst (decompressed by kmod or the kernel)
+```
 
 ## Linux commands: build, load, test
 
@@ -261,8 +286,72 @@ Loading proprietary, unsigned or out-of-tree modules **taints** the kernel; the 
 | `rmmod: ERROR: Module hello is in use` | Refcount > 0 (open device file, dependent module) | Close users; `lsmod` shows users |
 | Oops on `rmmod` | Callback (timer, workqueue, IRQ) still running after free | Cancel/flush synchronously in exit before freeing |
 
+## User space and kernel space interaction
+
+| Mechanism | Direction | Detail |
+|---|---|---|
+| `finit_module()` / `init_module()` system calls | user → kernel | `insmod` and `modprobe` (kmod) pass a file descriptor (or image) and a parameter string |
+| `delete_module()` system call | user → kernel | `rmmod`; fails with `EWOULDBLOCK`/`EBUSY` while the refcount is non-zero |
+| `/sys/module/NAME/` | both | `parameters/`, `refcnt`, `holders/`, `sections/` (load addresses, root only), `taint`, `initstate` |
+| `/proc/modules` | kernel → user | What `lsmod` reads |
+| uevent `MODALIAS` | kernel → user | Device uevents carry the alias that udev passes to `modprobe` for autoloading |
+| `request_module()` | kernel → user | The kernel itself runs `/sbin/modprobe` (path in `/proc/sys/kernel/modprobe`) for on-demand loading, for example a filesystem or crypto algorithm |
+
+```mermaid
+sequenceDiagram
+  participant DEV as Driver core
+  participant UD as systemd-udevd
+  participant KMOD as kmod (modprobe)
+  participant LDR as Module loader
+  participant DRV as New driver module
+  DEV->>UD: uevent add with MODALIAS usb:v1D6Bp0104...
+  UD->>KMOD: builtin kmod load MODALIAS
+  KMOD->>KMOD: match alias in modules.alias, resolve modules.dep
+  KMOD->>LDR: finit_module for dependencies then the driver
+  LDR->>DRV: module_init registers the driver
+  DRV->>DEV: driver_register, bus matches the waiting device
+  DEV->>DRV: probe
+```
+
+## Interaction with other kernel subsystems
+
+- **Driver core** — most modules register a driver in `module_init()`; the bus then probes matching devices. `module_driver()`-style helpers (`module_platform_driver()`, `module_usb_driver()`) generate the init/exit pair.
+- **kallsyms and tracing** — module symbols are added to `/proc/kallsyms`, so ftrace, kprobes and perf can trace module functions after load.
+- **Memory management** — module code lives in a dedicated virtual area with execute permissions; `CONFIG_STRICT_MODULE_RWX` makes text read-only and data non-executable.
+- **Security** — LSMs and lockdown can refuse loading; signature verification uses the kernel keyrings.
+- **sysfs** — `module_param()` creates files under `/sys/module/NAME/parameters/` with the permission given in the macro.
+
+## Important kernel functions and macros
+
+| Name | Purpose |
+|---|---|
+| `module_init()` / `module_exit()` | Declare entry and exit points (initcalls when built in) |
+| `module_param()` / `module_param_named()` / `MODULE_PARM_DESC()` | Declare load-time and sysfs-visible parameters |
+| `MODULE_LICENSE()` | Required; decides access to GPL-only symbols and taint |
+| `MODULE_DEVICE_TABLE()` | Export the ID table as aliases for autoloading |
+| `EXPORT_SYMBOL()` / `EXPORT_SYMBOL_GPL()` | Make a symbol usable by other modules |
+| `THIS_MODULE` | Pointer to this module's `struct module`, used in `.owner` fields to pin the module while in use |
+| `try_module_get()` / `module_put()` | Take or drop a module reference explicitly |
+| `request_module()` | Ask user space to load a module by name or alias |
+| `__init` / `__exit` / `__initdata` | Section annotations; init code is freed after loading |
+
+## Debugging procedure
+
+1. **Before loading**: `modinfo hello.ko` — check `vermagic`, `depends`, `license` and parameters against the running kernel (`uname -r`).
+2. **On load failure**: read `dmesg` immediately — the loader prints the precise reason (version magic, unknown symbol, signature).
+3. **On init failure**: the error code of `module_init` is returned to `insmod` (`insmod: ERROR: could not insert module: No such device` means `-ENODEV`). Add `pr_err()` at each error exit or use dynamic debug.
+4. **After load**: `cat /sys/module/hello/initstate` (`live`), `cat /sys/module/hello/refcnt`, `ls /sys/module/hello/holders/`.
+5. **Crashes in a module**: get the load address from `/sys/module/hello/sections/.text` (root) and decode the oops with `scripts/decode_stacktrace.sh vmlinux /path/to/modules < oops.txt` — see [Kernel Panic Debugging](/docs/linux-debugging/kernel-panic-debugging).
+6. **Tracing**: `echo 'module hello +p' > /sys/kernel/debug/dynamic_debug/control` enables `pr_debug()` in that module only.
+
 ## Practical exercise
 
 1. Build `hello.ko`, load it with `period_ms=200`, and observe the ticks.
 2. Change `period_ms` at runtime through sysfs.
 3. Replace `timer_delete_sync()` with nothing, load and quickly unload — on a debug kernel (`CONFIG_DEBUG_OBJECTS_TIMERS`) you will get a warning about an active timer being freed. Restore the call and explain why it is required.
+
+## Theory vs. implementation
+
+- "Loading a module" is often described as linking code into the kernel. In practice the loader does a full ELF relocation at runtime, checks symbol CRCs (with `CONFIG_MODVERSIONS`) and runs security checks — which is why a module built against a slightly different kernel tree fails even when the source is identical.
+- The `.ko` file is not a standalone program: it is only valid for the exact kernel build (configuration, compiler and version) it was compiled against.
+

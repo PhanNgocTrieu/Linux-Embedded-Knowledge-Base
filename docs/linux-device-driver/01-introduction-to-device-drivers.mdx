@@ -173,7 +173,83 @@ MODULE_DESCRIPTION("Driver skeleton");
 
 Full walkthrough: [Platform Driver](/docs/linux-device-driver/platform-driver).
 
-## Linux commands
+## User space and kernel space interaction with the driver model
+
+Besides the data paths shown above, user space controls the **binding** itself:
+
+| Interface | Effect |
+|---|---|
+| `/sys/bus/BUS/drivers/DRV/bind`, `unbind` | Bind or unbind a specific device to/from a driver |
+| `/sys/bus/BUS/devices/DEV/driver_override` | Force which driver may bind to a device (for example `vfio-pci`) |
+| `/sys/bus/BUS/drivers_probe` | Trigger matching for a device again |
+| `/sys/bus/BUS/drivers_autoprobe` | Disable automatic binding (bind manually later) |
+| uevents with `MODALIAS` | udev loads the module that can drive a new device |
+| `/sys/devices/.../uevent` | Write `add` to replay a uevent (used by `udevadm trigger`) |
+| `/sys/kernel/debug/devices_deferred` | Devices whose probe returned `-EPROBE_DEFER`, with the reason from `dev_err_probe()` |
+
+## Interaction with other kernel subsystems during probe
+
+`really_probe()` in `drivers/base/dd.c` does more than call your `probe()`:
+
+```mermaid
+flowchart TB
+  A["driver core: really_probe"] --> B["fw_devlink: are all suppliers bound?<br/>otherwise defer"]
+  B --> C["pinctrl_bind_pins:<br/>apply the default pin state"]
+  C --> D["bus dma_configure:<br/>DMA masks, IOMMU setup from DT"]
+  D --> E["pm_domain attach:<br/>power domain from DT"]
+  E --> F["bus probe wrapper, then driver probe"]
+  F --> G["driver registers with its framework<br/>(net, input, usb_role, gpio)"]
+  G --> H["sysfs links and uevent BIND"]
+```
+
+| Subsystem | What happens for your driver |
+|---|---|
+| **fw_devlink** (device links from firmware) | Suppliers named in DT (clocks, regulators, PHYs, GPIO controllers) are probed first; your probe may be deferred until they are |
+| **pinctrl** | The `default` pin state from DT is applied before probe; `sleep`/`idle` states are used by PM |
+| **DMA mapping / IOMMU** | DMA mask and IOMMU domain are configured from DT before probe |
+| **Power domains / runtime PM** | The device is attached to its PM domain; runtime PM state starts as suspended until the driver enables it |
+| **Framework (class) subsystems** | Your registration call creates the user-visible object; unregistering removes it before devm cleanup |
+
+## Important kernel functions
+
+| Function | File | Purpose |
+|---|---|---|
+| `device_add()` / `device_register()` | `drivers/base/core.c` | Add a device to the hierarchy, sysfs and its bus; triggers matching |
+| `driver_register()` / `bus_add_driver()` | `drivers/base/driver.c`, `bus.c` | Add a driver; triggers matching against existing devices |
+| `driver_match_device()` | `drivers/base/base.h` | Calls the bus `match()` |
+| `really_probe()` | `drivers/base/dd.c` | Sets up pins, DMA, PM domain, calls probe, handles defer and errors |
+| `driver_deferred_probe_add()` | `drivers/base/dd.c` | Puts a device on the deferred list after `-EPROBE_DEFER` |
+| `device_release_driver()` | `drivers/base/dd.c` | Unbind: calls `remove()`, then releases devres |
+| `dev_err_probe()` | `drivers/base/core.c` | Log an error, or record the defer reason silently for `-EPROBE_DEFER` |
+| `devm_add_action_or_reset()` | `drivers/base/devres.c` | Register a custom cleanup tied to the binding |
+| `platform_driver_register()` / `module_platform_driver()` | `drivers/base/platform.c` | Bus-specific registration helpers |
+
+## Kconfig and Makefile
+
+A new driver is integrated in three places — Kconfig, Makefile and (for DT platforms) a binding document:
+
+```kconfig title="drivers/misc/Kconfig (addition)"
+config SKELETON_DEMO
+	tristate "Skeleton demo platform driver"
+	depends on OF || COMPILE_TEST
+	help
+	  Example platform driver matching "demo,skeleton".
+	  To compile as a module, choose M: the module will be called skeleton.
+```
+
+```makefile title="drivers/misc/Makefile (addition)"
+obj-$(CONFIG_SKELETON_DEMO)	+= skeleton.o
+```
+
+`depends on OF || COMPILE_TEST` lets build bots compile the driver on any architecture while keeping it hidden on platforms without device tree. Core driver-model debugging options:
+
+```kconfig
+CONFIG_DEBUG_DRIVER=y            # verbose driver core messages
+CONFIG_DEBUG_DEVRES=y            # log devres allocations and releases (very verbose)
+CONFIG_DEBUG_FS=y                # devices_deferred and many driver debug files
+```
+
+## Linux commands for testing
 
 ```bash
 ls /sys/bus/                                    # buses
@@ -183,13 +259,31 @@ cat /sys/kernel/debug/devices_deferred          # devices waiting with -EPROBE_D
 echo 38100000.usb > /sys/bus/platform/drivers/dwc3/unbind   # manual unbind
 echo 38100000.usb > /sys/bus/platform/drivers/dwc3/bind     # manual bind
 udevadm info -a /sys/class/net/usb0 | head -30  # walk the device hierarchy
+cat /sys/bus/platform/devices/38100000.usb/modalias          # of:N...C... used for autoloading
+ls /sys/class/devlink/                          # supplier/consumer links created from DT
 ```
 
-## Common problems
+## Debugging procedure
 
-| Symptom | Cause |
-|---|---|
-| Driver loaded but `probe()` never called | No matching device: wrong `compatible`, DT node `status = "disabled"`, or device on another bus |
-| Device in `devices_deferred` forever | A supplier (clock, regulator, PHY, GPIO controller) never probed — check its driver/config |
-| Module not autoloaded | Missing `MODULE_DEVICE_TABLE`, or `depmod` not run |
-| Oops on unbind | Resource freed while IRQ/work still active; lifetime ordering in `remove()` |
+1. **Does the device exist?** `ls /sys/bus/platform/devices/` (or the right bus). If missing, the DT node is disabled, misplaced, or the parent bus driver did not populate it.
+2. **Does the driver exist?** `ls /sys/bus/platform/drivers/`. If missing, the module is not loaded or not built — check `modinfo` and `MODULE_DEVICE_TABLE`.
+3. **Did they match?** Compare the device `modalias`/`compatible` with the driver's match table.
+4. **Did probe run?** Boot with `initcall_debug` or enable `echo 'file drivers/base/dd.c +p' > /sys/kernel/debug/dynamic_debug/control` to see every probe call and its return value.
+5. **Is it deferred?** `devices_deferred` shows the reason recorded by `dev_err_probe()`. Then debug the supplier.
+6. **Does unbind work?** `unbind` followed by `bind` exercises `remove()` and error paths; run it in a loop with KASAN enabled.
+
+## Common errors and troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Driver loaded but `probe()` never called | No matching device: wrong `compatible`, DT node `status = "disabled"`, or device on another bus | Fix DT or match table |
+| Device in `devices_deferred` forever | A supplier (clock, regulator, PHY, GPIO controller) never probed | Enable the supplier's driver; check `fw_devlink` links |
+| Module not autoloaded | Missing `MODULE_DEVICE_TABLE`, or `depmod` not run | Add the table, run `depmod -a` |
+| Oops on unbind | Resource freed while IRQ/work still active | Order teardown: stop sources, cancel work, then free |
+| Probe fails with `-EBUSY` on `ioremap` | Another driver already claimed the region | Check overlapping `reg` ranges in DT |
+| Works built-in, fails as module (or vice versa) | Initialization order assumptions | Use `-EPROBE_DEFER` and device links instead of initcall ordering |
+
+## Theory vs. implementation
+
+- The classic char/block/network split from LDD3 still describes **user interfaces**, but almost no modern driver implements raw `file_operations`; most register with a framework that provides them.
+- The binding sequence diagram is the conceptual flow. The real `really_probe()` also handles asynchronous probing (`PROBE_PREFER_ASYNCHRONOUS`), driver core sync state and device links, which change the timing of probes on large systems.

@@ -15,6 +15,8 @@ related:
   - usb-development/usb-transfer-types
   - usb-development/usb-class-driver
   - usb-development/usb-enumeration
+  - usb-development/usb-architecture
+  - usb-development/usb-debugging
 references:
   - Linux kernel documentation, "The Linux-USB Host Side API" — https://docs.kernel.org/driver-api/usb/usb.html
   - Linux kernel documentation, "Writing USB Device Drivers" — https://docs.kernel.org/driver-api/usb/writing_usb_driver.html
@@ -304,19 +306,176 @@ sequenceDiagram
   Note over CORE,DRV: usb_reset_device(): pre_reset() → port reset → re-enumerate in place → post_reset()
 ```
 
-## Debugging the core
+## User space and kernel space interaction
+
+The USB core exposes three different user-space paths. Choosing the right one matters for both design and debugging.
+
+```mermaid
+flowchart LR
+  subgraph US["User space"]
+    LIBUSB["libusb application"]
+    TOOLS["lsusb, usb-devices, udev"]
+    APPC["Application using /dev/demo0"]
+  end
+  subgraph KS["Kernel space"]
+    DEVIO["devio.c (usbfs)<br/>/dev/bus/usb/BBB/DDD"]
+    SYSFS["sysfs.c<br/>/sys/bus/usb/devices"]
+    CDEV["file.c<br/>usb_register_dev char devices"]
+    CORE2["USB core: URBs, hub, hcd"]
+  end
+  LIBUSB -->|"ioctl USBDEVFS_SUBMITURB, CLAIMINTERFACE"| DEVIO
+  TOOLS -->|read attributes, uevents| SYSFS
+  APPC -->|read, write| CDEV
+  DEVIO --> CORE2
+  CDEV --> CORE2
+  SYSFS --> CORE2
+```
+
+| Path | Implemented in | Typical use | Notes |
+|---|---|---|---|
+| **usbfs** `/dev/bus/usb/BBB/DDD` | `drivers/usb/core/devio.c` | libusb, firmware updaters, test tools | User space claims an interface (`USBDEVFS_CLAIMINTERFACE`); a kernel driver bound to that interface must be detached first |
+| **sysfs** `/sys/bus/usb/devices/...` | `drivers/usb/core/sysfs.c`, `driver.c` | Descriptors, `authorized`, `power/*`, `bind`/`unbind`, `new_id` | Text attributes, one value per file |
+| **char device** from `usb_register_dev()` | `drivers/usb/core/file.c` | Vendor drivers like the skeleton above | Major 180 with dynamic minors; `/dev` node created by udev from the `usb_class_driver.name` |
+| **uevents** | driver core | Hotplug notifications | `ACTION`, `PRODUCT`, `TYPE`, `INTERFACE`, `MODALIAS` keys drive module autoloading |
+
+The `MODALIAS` of an interface (for example `usb:v1D6Bp0104d0100dc00dsc00dp00icFFisc00ip00in00`) is how `modprobe` finds `demo_usb.ko`: `MODULE_DEVICE_TABLE(usb, ...)` turns the ID table into aliases in `modules.alias`.
+
+## Interaction with other kernel subsystems
+
+| Subsystem | How the USB core uses it |
+|---|---|
+| Driver core | Defines `usb_bus_type`; `usb_device` and `usb_interface` are both `struct device` objects on it, told apart by `struct device_type` |
+| DMA mapping | `usb_hcd_map_urb_for_dma()` maps `transfer_buffer` and scatter-gather lists for the HCD unless the HCD uses PIO or local memory |
+| Runtime PM | Each interface and device has runtime PM state; `usb_autopm_get_interface()` resumes the chain up to the root hub |
+| Workqueues | `hub_event()` runs on the freezable `hub_wq` workqueue; URB givebacks for most HCDs run from a BH (tasklet-like) context |
+| Notifier chains | `usb_register_notify()` informs in-kernel users about device and bus add/remove |
+| Class subsystems | Interface drivers register netdevs, block devices, TTYs or input devices, so the USB lifetime rules propagate into those subsystems |
+
+## Important kernel functions
+
+| Function | Context | What it does |
+|---|---|---|
+| `usb_register_driver()` (via `usb_register()` / `module_usb_driver()`) | Process | Adds an interface driver to `usb_bus_type`, triggering matching against existing interfaces |
+| `usb_alloc_urb(iso_packets, gfp)` | Any (gfp-dependent) | Allocates a refcounted `struct urb` |
+| `usb_fill_bulk_urb()` / `usb_fill_int_urb()` / `usb_fill_control_urb()` | Any | Initialize pipe, buffer, length and completion |
+| `usb_submit_urb(urb, gfp)` | Any; `GFP_ATOMIC` in atomic context | Validates the URB and passes it to `usb_hcd_submit_urb()` |
+| `usb_kill_urb()` | Process, may sleep | Cancels and waits until completion has run |
+| `usb_unlink_urb()` | Any | Asynchronous cancel; completion later with `-ECONNRESET` |
+| `usb_anchor_urb()` / `usb_kill_anchored_urbs()` | Any / process | Track a group of in-flight URBs for teardown |
+| `usb_bulk_msg()` / `usb_control_msg()` | Process, sleeps | Synchronous wrappers around a single URB with a timeout |
+| `usb_find_common_endpoints()` | Process | Locates bulk/interrupt endpoints in an altsetting |
+| `usb_set_interface()` | Process, sleeps | Selects an alternate setting (SET_INTERFACE) |
+| `usb_reset_device()` | Process, device lock held | Resets the port and re-enumerates the same `usb_device` |
+| `usb_autopm_get_interface()` / `usb_autopm_put_interface()` | Process | Runtime PM reference on the interface |
+| `usb_register_dev()` / `usb_deregister_dev()` | Process | Create/remove a USB-major char device for an interface |
+
+## Kconfig and Makefile
+
+Core options from `drivers/usb/core/Kconfig` that change behavior you will observe:
+
+```kconfig
+CONFIG_USB=y                          # the USB core (usbcore)
+CONFIG_USB_PCI=y                      # PCI-attached host controllers
+CONFIG_USB_ANNOUNCE_NEW_DEVICES=y     # log VID/PID/strings on every new device
+CONFIG_USB_DEFAULT_PERSIST=y          # keep devices across suspend if possible
+CONFIG_USB_DYNAMIC_MINORS=y           # dynamic minors for usb_register_dev()
+CONFIG_USB_AUTOSUSPEND_DELAY=2        # default autosuspend delay in seconds
+CONFIG_USB_MON=m                      # usbmon traffic capture
+CONFIG_USB_CONFIGFS_F_LB_SS=y         # gadget side: loopback function for testing this driver
+```
+
+The core is built as one composite object (abridged from `drivers/usb/core/Makefile`):
+
+```makefile
+usbcore-y := usb.o hub.o hcd.o urb.o message.o driver.o
+usbcore-y += config.o file.o buffer.o sysfs.o endpoint.o
+usbcore-y += devio.o notify.o generic.o quirks.o devices.o
+usbcore-y += phy.o port.o
+
+obj-$(CONFIG_USB)	+= usbcore.o
+```
+
+<Callout type="verify">
+The object list above is abridged and can change between releases (some objects are added only under options such as `CONFIG_OF` or `CONFIG_USB_LEDS_TRIGGER_USBPORT`). Read `drivers/usb/core/Makefile` in your tree for the exact list.
+</Callout>
+
+Out-of-tree build of the skeleton:
+
+```makefile
+obj-m += demo_usb.o
+KDIR ?= /lib/modules/$(shell uname -r)/build
+all:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+clean:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
+```
+
+## Linux commands for testing
+
+A second Linux board (or the same board's UDC with a cable to the host) can act as the test device. The configfs **Loopback** function exposes a vendor-specific interface with one bulk IN and one bulk OUT endpoint that echo data back — exactly what the skeleton expects.
+
+```bash
+# On the device board (gadget side)
+modprobe libcomposite
+cd /sys/kernel/config/usb_gadget && mkdir g1 && cd g1
+echo 0x1d6b > idVendor && echo 0x0104 > idProduct
+mkdir -p strings/0x409 configs/c.1 functions/Loopback.0
+echo "demo" > strings/0x409/product
+ln -s functions/Loopback.0 configs/c.1/
+ls /sys/class/udc > UDC
+
+# On the host
+sudo insmod demo_usb.ko
+lsusb -t                                     # Driver=demo_usb on the vendor interface
+ls -l /dev/demo0
+echo hello | sudo tee /dev/demo0 >/dev/null
+sudo head -c 5 /dev/demo0; echo              # prints: hello
+cat /sys/bus/usb/devices/*/power/runtime_status
+sudo rmmod demo_usb
+```
+
+If the device uses other IDs, bind without rebuilding by adding a dynamic ID:
+
+```bash
+echo "1d6b 0104 ff" | sudo tee /sys/bus/usb/drivers/demo_usb/new_id
+```
+
+## Debugging procedure
+
+1. **Did the interface match?** `lsusb -t` shows `Driver=` per interface. If empty, compare `cat /sys/bus/usb/devices/1-1:1.0/modalias` with `modinfo -F alias demo_usb.ko`.
+2. **Did probe fail?** `dmesg` after `echo 1-1:1.0 > /sys/bus/usb/drivers/demo_usb/bind` prints the error code returned by probe.
+3. **Are URBs flowing?** Enable usbmon and look at submissions and completions:
+
+```bash
+sudo modprobe usbmon
+sudo cat /sys/kernel/debug/usb/usbmon/1u     # bus 1; S = submit, C = complete
+```
+
+4. **What does the core think?** Turn on core debug messages and watch enumeration and errors:
 
 ```bash
 echo 'module usbcore +p' | sudo tee /sys/kernel/debug/dynamic_debug/control
-cat /sys/kernel/debug/usb/devices
+cat /sys/kernel/debug/usb/devices            # descriptor summary of every device
 ls /sys/bus/usb/drivers/
 ```
 
-## Common problems
+5. **Context bugs** — build with `CONFIG_DEBUG_ATOMIC_SLEEP=y`, `CONFIG_PROVE_LOCKING=y` and `CONFIG_DMA_API_DEBUG=y` to catch sleeping in completion handlers, lock inversions and stack buffers passed to DMA.
+6. **Unplug races** — unplug during a running `cat /dev/demo0` loop with `CONFIG_KASAN=y`; any use-after-free is reported with both allocation and free stacks.
 
-| Symptom | Cause |
-|---|---|
-| `BUG: sleeping function called from invalid context` in completion | Sleeping call (`usb_control_msg`, mutex) in URB completion |
-| Oops after unplug | Accessing freed data — missing refcount/disconnected check |
-| `DMA-API: device driver maps memory from stack` | Buffer on stack passed to a USB transfer |
-| Driver never probes | `id_table` mismatch (interface class vs device class), another driver bound first |
+## Common errors and troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `BUG: sleeping function called from invalid context` in completion | Sleeping call (`usb_control_msg`, mutex) in URB completion | Defer to a work item; resubmit with `GFP_ATOMIC` |
+| Oops after unplug | Accessing freed data — missing refcount or disconnected check | `kref` + `disconnected` flag under the I/O mutex, as in the skeleton |
+| `DMA-API: device driver maps memory from stack` | Buffer on stack passed to a USB transfer | Allocate with `kmalloc()` or `usb_alloc_coherent()` |
+| Driver never probes | `id_table` mismatch (interface class vs device class), another driver bound first | Check `modalias`, use `USB_DEVICE_AND_INTERFACE_INFO`, unbind the other driver |
+| `usb_submit_urb` returns `-EINVAL` | Wrong pipe type or direction for the endpoint, or zero-length buffer without flag | Build the pipe from the endpoint descriptor |
+| `usb_submit_urb` returns `-EBUSY` | URB already submitted | Track state; use one URB per in-flight transfer |
+| Completion with `-EPIPE` | Endpoint stalled | `usb_clear_halt()` from process context, then resubmit |
+| Completion with `-EPROTO` / `-EILSEQ` repeatedly | Signal integrity or device crash | Check cable and power; stop resubmitting on persistent errors to avoid log storms |
+
+## Theory vs. implementation
+
+- The URB state diagram is a **model** of the API contract. Internally each HCD tracks its own queue state (for example TRB rings in xHCI), and the exact completion context differs: most HCDs give back URBs from a BH context, a few still do it from the hard IRQ handler.
+- The skeleton is a teaching driver written against 6.12 APIs; `drivers/usb/usb-skeleton.c` in the kernel tree is the maintained reference and additionally shows asynchronous reads with URB anchors.

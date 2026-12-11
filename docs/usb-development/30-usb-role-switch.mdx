@@ -156,11 +156,105 @@ sequenceDiagram
   M-->>M: publish new state on D-Bus (e.g. RoleChanged signal)
 ```
 
-## Common problems
+## Execution flow inside the class
 
-| Symptom | Cause |
+```mermaid
+sequenceDiagram
+  participant SRC as Consumer (usb-conn-gpio)
+  participant CLS as roles class.c
+  participant PRV as Provider set callback
+  participant WQ as Provider work item
+  participant UD as udev and USB manager
+  SRC->>CLS: usb_role_switch_set_role(sw, USB_ROLE_DEVICE)
+  CLS->>CLS: lock the switch mutex
+  CLS->>PRV: provider set callback with role
+  PRV->>WQ: queue_work
+  PRV-->>CLS: return 0
+  CLS->>CLS: store new role, send uevent CHANGE
+  CLS-->>SRC: return 0
+  CLS-->>UD: uevent change on usb_role
+  WQ->>WQ: tear down host, start device (may take 100s of ms)
+```
+
+`usb_role_switch_set_role()` returns as soon as the provider accepted the request. Completion of the actual switch is observable only through the provider's own objects (UDC, root hubs).
+
+## User space and kernel space interaction
+
+| Item | Detail |
 |---|---|
-| Connector driver defers forever | Provider never registered (missing `usb-role-switch` property or driver) |
-| Writing `role` returns `EOPNOTSUPP` | `allow_userspace_control` false — role owned by kernel source |
-| Role set but nothing happens | Provider's `set` only queues work that fails — check dmesg of controller driver |
-| Two sources fight over the role | Both GPIO connector and Type-C configured — keep one source |
+| `/sys/class/usb_role/NAME/role` | Reads `none`, `host` or `device`. Writable only if the provider set `allow_userspace_control`; otherwise returns `-EOPNOTSUPP` |
+| uevent | `change` on the switch device each time the role is set |
+| Ownership | When a Type-C port controls the switch, user space should request **data role swaps** via `/sys/class/typec/portN/data_role` instead of writing `role` |
+
+## Interaction between kernel subsystems
+
+- **Firmware nodes / device tree graph** — consumers find providers through `fwnode` links. Because the provider may probe later, `fwnode_usb_role_switch_get()` returns `-EPROBE_DEFER` until it exists; the driver core retries the consumer probe.
+- **Type-C** — TCPM and UCSI drivers are consumers; they call `usb_role_switch_set_role()` after CC detection or a PD data role swap.
+- **Mux framework** — on systems with a separate data mux, the mux driver is the provider and the controller may not know about roles at all.
+- **Workqueues and runtime PM** — providers do the switch asynchronously and must hold runtime PM references while touching hardware.
+
+## Important kernel functions
+
+| Function | Side | Notes |
+|---|---|---|
+| `usb_role_switch_register()` / `usb_role_switch_unregister()` | Provider | Creates the class device under `/sys/class/usb_role/` |
+| `usb_role_switch_get_drvdata()` | Provider | Gets the private pointer from the descriptor |
+| `usb_role_switch_get()` / `fwnode_usb_role_switch_get()` | Consumer | Look up by device or fwnode; may return `NULL`, an `ERR_PTR` or a switch |
+| `usb_role_switch_find_by_fwnode()` | Consumer | Look up a switch registered for a specific fwnode |
+| `usb_role_switch_set_role()` | Consumer | Request a new role; serialized by the switch mutex |
+| `usb_role_switch_get_role()` | Both | Current role as known by the class |
+| `usb_role_switch_put()` | Consumer | Drop the reference taken by the get functions |
+| `usb_role_string()` | Both | Convert `enum usb_role` to `"none"`, `"host"`, `"device"` |
+
+## Kconfig and Makefile
+
+```kconfig
+CONFIG_USB_ROLE_SWITCH=y          # the class (drivers/usb/roles/class.c)
+CONFIG_USB_CONN_GPIO=y            # consumer: GPIO based ID/VBUS connector
+CONFIG_TYPEC=y                    # consumers in the Type-C class drivers
+CONFIG_TYPEC_TCPM=y
+CONFIG_USB_ROLES_INTEL_XHCI=m     # example provider: Intel xHCI internal mux
+```
+
+```makefile
+# drivers/usb/roles/Makefile (6.12)
+obj-$(CONFIG_USB_ROLE_SWITCH)		+= roles.o
+roles-y					:= class.o
+obj-$(CONFIG_USB_ROLES_INTEL_XHCI)	+= intel-xhci-usb-role-switch.o
+```
+
+A provider driver that calls the API must depend on the class in its own Kconfig, for example `depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH` (the pattern used by several drivers to allow building without the class), or `select USB_ROLE_SWITCH`.
+
+## Linux commands for testing
+
+```bash
+ls -l /sys/class/usb_role/
+cat /sys/class/usb_role/*/role
+echo host   | sudo tee /sys/class/usb_role/*/role     # only if user control is allowed
+echo device | sudo tee /sys/class/usb_role/*/role
+udevadm monitor --kernel --property --subsystem-match=usb_role
+cat /sys/kernel/debug/devices_deferred               # consumers waiting for the provider
+```
+
+## Debugging procedure
+
+1. **Provider registered?** `/sys/class/usb_role/` must contain an entry. If not, the controller driver did not see the `usb-role-switch` property or the class is disabled.
+2. **Consumer bound?** `cat /sys/kernel/debug/devices_deferred` — a connector or Type-C driver stuck here usually cannot find the provider through the graph.
+3. **Graph correct?** `dtc -I fs /sys/firmware/devicetree/base | less` and check that both endpoints reference each other.
+4. **Requests arriving?** Watch uevents while toggling the cable; each `set_role` produces a `change` event.
+5. **Provider acting?** Enable the provider's dynamic debug and trace events (`dwc3`, `cdns3`).
+
+## Common errors and troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Connector driver defers forever | Provider never registered | Add `usb-role-switch` property, enable the provider driver |
+| Writing `role` returns `EOPNOTSUPP` | `allow_userspace_control` false — role owned by kernel source | Use the Type-C data role interface or the source's mechanism |
+| Role set but nothing happens | Provider's `set` only queues work that fails | Check dmesg of the controller driver |
+| Two sources fight over the role | Both GPIO connector and Type-C configured | Keep one source |
+| Oops on module unload of the consumer | Missing `usb_role_switch_put()` | Put the reference in remove or use a devm wrapper where available |
+
+## Theory vs. implementation
+
+- The class only **transports** a decision. Debounce, priorities and safe ordering (for example "never become device while driving VBUS") are the responsibility of the role source and the USB manager.
+- The `NONE` role is optional for providers; some controllers treat it as "device with pull-up off", others power the controller down. Check your provider's `set` callback.

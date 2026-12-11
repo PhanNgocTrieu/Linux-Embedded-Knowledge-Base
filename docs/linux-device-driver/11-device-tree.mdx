@@ -249,7 +249,88 @@ dtc -@ -I dts -O dtb -o add-sensor.dtbo add-sensor.dtso
 ```
 The base DTB must be compiled with symbols (`dtc -@`, or `DTC_FLAGS=-@`) so labels can be resolved.
 
-## Linux commands
+## Execution flow: from DTB in memory to probe (Arm64)
+
+```mermaid
+sequenceDiagram
+  participant BL as Bootloader (U-Boot)
+  participant HEAD as arch boot code
+  participant FDT as early FDT scan
+  participant OF as OF core
+  participant PLAT as Platform bus
+  participant DRV as Driver
+  BL->>HEAD: jump to kernel with DTB physical address in x0
+  HEAD->>FDT: setup_machine_fdt: validate, read memory, chosen, reserved-memory
+  FDT->>OF: unflatten_device_tree builds struct device_node tree
+  OF->>OF: interrupt controllers and clocks initialized early (IRQCHIP_DECLARE, CLK_OF_DECLARE)
+  OF->>PLAT: of_platform_default_populate creates platform devices for bus children
+  PLAT->>DRV: match compatible, call probe
+  DRV->>OF: read properties via device_property and of APIs
+```
+
+Two phases matter for debugging: **early** consumers (memory, `chosen/bootargs`, interrupt controller, timers) read the flattened tree before the device model exists; everything else is created as devices and matched later.
+
+## User space and kernel space interaction
+
+| Interface | Purpose |
+|---|---|
+| `/sys/firmware/devicetree/base/` (also `/proc/device-tree`) | Live tree as the kernel sees it; one file per property |
+| `/sys/firmware/fdt` | The raw DTB the bootloader passed (root only) |
+| `/sys/bus/*/devices/*/of_node` | Link from a device to its DT node |
+| `modalias` (`of:N...T...C...`) | Lets udev autoload a driver for a DT-described device |
+| `dtc`, `fdtdump`, `fdtget` | User-space tools to compile, decompile and query DTBs |
+
+Applying overlays at runtime from user space is not supported in mainline Linux (the in-kernel overlay API exists, but there is no upstream user-space interface for it); apply overlays in the bootloader.
+
+## Interaction with other kernel subsystems
+
+- **Platform, I2C, SPI, MDIO buses** — their core code walks DT children and creates devices (`of_platform_populate()`, `of_i2c_register_devices()` via `i2c_register_adapter()`, `of_register_spi_devices()`).
+- **IRQ subsystem** — `interrupts`/`interrupt-parent` are resolved through irq domains when the driver calls `platform_get_irq()`.
+- **Clock, reset, regulator, GPIO, PHY, pinctrl** — every phandle specifier (`clocks = <&ccm 42>`) is resolved by the provider's `xlate` function.
+- **fw_devlink** — the driver core parses phandle properties to create supplier/consumer device links before any probe.
+- **Memory management** — `memory` and `reserved-memory` nodes define RAM and CMA/carve-out regions early in boot.
+
+## Important kernel functions
+
+| Function | Purpose |
+|---|---|
+| `unflatten_device_tree()` | Convert the flattened blob into `struct device_node` objects |
+| `of_platform_populate()` / `of_platform_default_populate()` | Create platform devices for bus children |
+| `of_match_device()` / `device_get_match_data()` | Find the matching table entry and its `.data` |
+| `device_property_read_u32()` / `_string()` / `_bool()` | Firmware-agnostic property access (preferred in drivers) |
+| `of_property_read_u32()` and friends | DT-specific property access |
+| `of_parse_phandle_with_args()` | Resolve a phandle plus specifier cells |
+| `of_get_child_by_name()` / `for_each_child_of_node()` | Walk the tree; remember `of_node_put()` |
+| `fwnode_graph_get_next_endpoint()` | Walk `port`/`endpoint` graph links (USB connectors, cameras, displays) |
+| `irq_of_parse_and_map()` | Map an interrupt specifier to a Linux IRQ number |
+
+## Kconfig and Makefile
+
+```kconfig
+CONFIG_OF=y                     # selected by DT architectures (Arm64, Arm, RISC-V)
+CONFIG_OF_OVERLAY=y             # in-kernel overlay support (used by some drivers and tests)
+CONFIG_OF_UNITTEST=n            # self-test of the OF core (development only)
+CONFIG_DTC=y                    # build scripts/dtc for make dtbs
+```
+
+Board DTBs are listed per vendor directory (example from `arch/arm64/boot/dts/freescale/Makefile`):
+
+```makefile
+dtb-$(CONFIG_ARCH_MXC) += imx8mp-evk.dtb
+dtb-$(CONFIG_ARCH_MXC) += imx8mp-evk-headunit.dtb     # your board added here
+```
+
+```bash
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- dtbs
+make ARCH=arm64 CHECK_DTBS=y freescale/imx8mp-evk-headunit.dtb      # schema check of one DTB (6.x)
+make dt_binding_check DT_SCHEMA_FILES=usb/snps,dwc3.yaml              # validate a binding document
+```
+
+<Callout type="version">
+`CHECK_DTBS=y` with a single DTB target is supported in recent kernels; older trees use `make dtbs_check` for all DTBs. Both require the `dtschema` Python package.
+</Callout>
+
+## Linux commands for testing
 
 ```bash
 ls /sys/firmware/devicetree/base/                     # live tree as seen by the kernel
@@ -261,7 +342,16 @@ grep -r . /sys/bus/platform/devices/*/of_node/compatible 2>/dev/null | head
 cat /sys/kernel/debug/devices_deferred                 # nodes whose drivers wait for providers
 ```
 
-## Common problems
+## Debugging procedure
+
+1. **Is the board's DTB the one you edited?** `cat /sys/firmware/devicetree/base/model` and compare `sha256sum /sys/firmware/fdt` with your build output.
+2. **Is the node present and enabled?** `ls /sys/firmware/devicetree/base/soc@0/...` and `cat .../status` (absent means okay).
+3. **Did the kernel create a device?** `ls /sys/bus/platform/devices/` for the unit address name; I2C/SPI devices appear under their bus.
+4. **Did a driver match?** Compare `of_node/compatible` with the driver match table; see [Platform Driver](/docs/linux-device-driver/platform-driver).
+5. **Are phandles resolved?** `devices_deferred` and `/sys/class/devlink/` show which supplier is missing.
+6. **Validate before booting** with `CHECK_DTBS=y`; schema errors often explain runtime failures (wrong cell counts, misspelled properties).
+
+## Common errors and troubleshooting
 
 | Symptom | Cause |
 |---|---|
@@ -270,3 +360,10 @@ cat /sys/kernel/debug/devices_deferred                 # nodes whose drivers wai
 | Interrupt never fires | Wrong `interrupt-parent`, wrong trigger cell, pinctrl not applied |
 | `-EPROBE_DEFER` forever | Referenced provider (clock, regulator, PHY) disabled or its driver missing |
 | Changes have no effect | Bootloader loads a different DTB (check `/sys/firmware/devicetree/base/model`) |
+| Property ignored by driver | Property name differs from binding (for example `dr-mode` instead of `dr_mode`) — check the YAML binding |
+
+## Theory vs. implementation
+
+- The device tree describes **hardware**, not configuration. In practice many trees contain policy-like properties (`dr_mode`, default roles); bindings accept them, but products should keep runtime decisions in user space where possible.
+- A binding document defines what a driver **may** read; the driver code defines what it **does** read. When they disagree, the driver behavior wins at runtime — read both.
+

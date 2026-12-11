@@ -1,32 +1,45 @@
 ---
 title: USB Architecture
-description: The USB system architecture — host, hubs, devices, functions, the logical device model of configurations, interfaces and endpoints, pipes, the layered communication model, and how Linux maps each element to kernel objects and sysfs.
+description: The USB system architecture end to end — physical topology, the logical device model, communication layers, and the full Linux stack from application through USB manager, USB core, class drivers, host/device controllers and PHY down to hardware, with Kconfig, code, test commands and a debugging method.
 difficulty: Beginner
 kernelVersion: "6.12 LTS"
 lastUpdated: 2026-12-11
 objectives:
-  - Describe the physical tiered-star topology and the role of hubs.
-  - Explain the logical device model — device, configuration, interface, endpoint, pipe.
-  - Understand the three communication layers between host software and device functions.
-  - Map USB concepts to Linux structures and sysfs paths.
+  - Describe the physical tiered-star topology and the logical model of device, configuration, interface, endpoint and pipe.
+  - Explain the full Linux USB stack from application to hardware and what each layer owns.
+  - Trace a hotplug event and a data transfer across user space, kernel subsystems and hardware.
+  - Map USB concepts to Linux structures, source directories, Kconfig symbols and sysfs paths.
+  - Use a layered debugging procedure to locate a USB fault.
 related:
   - usb-development/usb-introduction
   - usb-development/usb-protocol
-  - usb-development/usb-configuration
-  - usb-development/usb-interface
-  - usb-development/usb-endpoint
   - usb-development/usb-core
+  - usb-development/usb-host-controller
+  - usb-development/usb-gadget
+  - usb-development/usb-phy
+  - usb-development/usb-manager-architecture
+  - usb-development/usb-debugging
 references:
-  - Universal Serial Bus Specification Revision 2.0 — Ch. 4 "Architectural Overview", Ch. 5 "USB Data Flow Model"
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 4 "Architectural Overview", Ch. 5 "USB Data Flow Model", Ch. 10 "USB Host — Hardware and Software"
   - Jan Axelson, USB Complete, 5th ed. — Ch. 1–2
   - Linux kernel documentation, "USB core API — usb_device, usb_interface" — https://docs.kernel.org/driver-api/usb/usb.html
+  - Linux kernel documentation, "USB Gadget API for Linux" — https://docs.kernel.org/driver-api/usb/gadget.html
+  - Linux kernel source, drivers/usb/ (core/, host/, gadget/, roles/, typec/, dwc3/) and drivers/phy/ — v6.12
+  - Linux kernel source, include/linux/usb.h — usb_register_notify() and USB_DEVICE_ADD / USB_DEVICE_REMOVE
 ---
 
 ## Overview
 
-USB's architecture has a **physical** view (cables, hubs, ports — a tree) and a **logical** view (the host talks directly to endpoints inside functions over pipes). Linux mirrors both: the device tree of `struct usb_device` objects follows the physical topology, while drivers bind to `struct usb_interface` objects — the logical functions.
+USB has two views that you must keep apart:
 
-## Physical topology
+- **Physical view**: cables, hubs and ports form a tree rooted at a host controller.
+- **Logical view**: host software talks directly to **endpoints** inside **functions** over **pipes**; hubs are invisible to it.
+
+Linux mirrors both views. The tree of `struct usb_device` objects follows the physical topology. Drivers bind to `struct usb_interface` objects, which represent the logical functions. On a board that can also act as a device, a second, separate stack (the **gadget** stack) implements the device side.
+
+This page goes from the beginner model (what is plugged into what) to the advanced model (which kernel subsystem owns which decision, and how a USB manager in user space ties it all together).
+
+## Level 1 — physical topology
 
 ```mermaid
 flowchart TB
@@ -39,15 +52,16 @@ flowchart TB
   H2 --> D1["webcam"]
 ```
 
-- Each host controller exposes a **root hub**.
-- Hubs fan out ports; up to **5 hub tiers** below the root and **127 device addresses** per bus.
-- All traffic flows between the host and a device; hubs forward it (USB 2.0 broadcasts downstream; USB 3.x routes packets to the target port).
+- Each host controller exposes a **root hub** that Linux treats as a normal hub device.
+- Hubs fan out ports. The specification allows up to **5 hub tiers** below the root hub and **127 device addresses** per bus.
+- Traffic only flows between the host and a device. Hubs forward it: USB 2.0 hubs repeat downstream traffic to all enabled ports, while USB 3.x hubs route each packet to the target port.
+- A USB 3.x port is really **two** ports — a SuperSpeed one and a USB 2.0 one. Linux shows them as two root hubs (`usb1` for USB 2.0, `usb2` for SuperSpeed on a typical xHCI).
 
-## Logical device model
+## Level 2 — logical device model
 
 ```mermaid
 flowchart TB
-  DEV["Device<br/>(address 5, device descriptor:<br/>VID/PID, class, # configurations)"] --> CFG1["Configuration 1<br/>(power, # interfaces)"]
+  DEV["Device<br/>(address 5, device descriptor:<br/>VID/PID, class, number of configurations)"] --> CFG1["Configuration 1<br/>(power, number of interfaces)"]
   DEV -.-> CFG2["Configuration 2 (optional)"]
   CFG1 --> IF0["Interface 0, alt 0<br/>(class CDC Communication)"]
   CFG1 --> IF1A["Interface 1, alt 0<br/>(CDC Data, no endpoints)"]
@@ -62,14 +76,16 @@ flowchart TB
 |---|---|
 | **Device** | A physical attached thing with one address |
 | **Configuration** | A complete operating mode (power, set of interfaces). Exactly one is active. |
-| **Interface** | One **function** of the device (e.g. the network part); drivers bind here. Can have **alternate settings** |
-| **Endpoint** | A buffer/address inside the device, unidirectional (except control), with a transfer type |
+| **Interface** | One **function** of the device (for example the network part). Drivers bind here. An interface can have **alternate settings**. |
+| **Endpoint** | A buffer/address inside the device. It is unidirectional (except control) and has one transfer type. |
 | **Pipe** | The logical connection between host software and an endpoint |
-| **Function** | A capability (keyboard, NIC, storage); may be one interface or a group of interfaces (IAD) |
+| **Function** | A capability (keyboard, NIC, storage). It can be one interface or a group of interfaces tied together by an Interface Association Descriptor (IAD). |
 
-A **composite device** has multiple interfaces/functions in one configuration — e.g. a phone exposing MTP + ADB, or a head-unit gadget exposing NCM + a vendor interface.
+A **composite device** has several interfaces (functions) in one configuration — for example a phone exposing MTP + ADB, or a head-unit gadget exposing NCM + a vendor interface.
 
-## Communication layers
+## Level 3 — communication layers
+
+The specification splits host–device communication into three layers. Each layer on the host talks to its peer on the device.
 
 ```mermaid
 flowchart LR
@@ -80,18 +96,224 @@ flowchart LR
   subgraph Device
     FN["Function<br/>(interfaces/endpoints)"]
     LD["USB logical device<br/>(EP0, address, config)"]
-    BI["USB bus interface<br/>(SIE / device controller)"]
+    BI["USB bus interface<br/>(device controller)"]
   end
   CS <-. "function layer: interface-specific data" .-> FN
   USD <-. "device layer: standard requests" .-> LD
   HCI <== "bus layer: packets" ==> BI
 ```
 
-## Data flow: transfers, transactions, packets
+A class driver asks for a **transfer** (for example "read 64 KiB from bulk IN"). The host controller splits it into **transactions** scheduled in (micro)frames, each made of **packets** (token, data, handshake). Details are in [USB Protocol](/docs/usb-development/usb-protocol) and [Transfer Types](/docs/usb-development/usb-transfer-types).
 
-A class driver requests a **transfer** (e.g. "read 64 KiB from bulk IN"). The host controller splits it into **transactions** scheduled in (micro)frames, each made of **packets** (token, data, handshake). The details are in [USB Protocol](/docs/usb-development/usb-protocol) and [Transfer Types](/docs/usb-development/usb-transfer-types).
+## Level 4 — the full Linux USB stack
 
-## Linux mapping
+On an embedded product the stack looks like this, from the application down to the wire:
+
+```mermaid
+flowchart TB
+  APP["Application<br/>(media player, network service, settings UI)"]
+  MGR["USB Manager daemon<br/>(policy, role decisions, gadget composition)"]
+  subgraph KERNEL["Kernel space"]
+    direction TB
+    IFACES["User-facing kernel interfaces<br/>sysfs, configfs, usbfs, netdev, block, tty, input"]
+    CLASS["USB class / function drivers<br/>host: usb-storage, cdc_ncm, usbhid<br/>device: f_ncm, f_acm, f_fs"]
+    CORE["USB subsystem core<br/>host: drivers/usb/core<br/>device: UDC core + composite"]
+    ROLE["Role switch and Type-C<br/>drivers/usb/roles, drivers/usb/typec"]
+    HCD["Controller drivers<br/>xHCI, EHCI, DWC3, ChipIdea"]
+    PHYD["PHY drivers<br/>drivers/phy"]
+  end
+  HW["Hardware<br/>controller IP, PHY, connector, VBUS switch"]
+  APP -->|D-Bus| MGR
+  MGR -->|sysfs, configfs, netlink uevents| IFACES
+  APP -->|read, write, ioctl, sockets| IFACES
+  IFACES --> CLASS
+  CLASS --> CORE
+  ROLE --> HCD
+  CORE --> HCD
+  HCD --> PHYD
+  PHYD --> HW
+  HCD --> HW
+```
+
+| Layer | Owns | Linux location |
+|---|---|---|
+| Application | Product features (Android Auto, CarPlay, file browsing, diagnostics) | User space |
+| USB manager | Policy: which role, which gadget functions, what to do on errors | User space daemon (see [USB Manager Architecture](/docs/usb-development/usb-manager-architecture)) |
+| Linux USB subsystem | Enumeration, hub handling, URB routing, driver binding (host); UDC binding and composite descriptors (device) | `drivers/usb/core/`, `drivers/usb/gadget/udc/core.c`, `drivers/usb/gadget/composite.c` |
+| Class driver | Translating a USB class into a kernel subsystem object (netdev, block device, tty, input) | `drivers/net/usb/`, `drivers/usb/storage/`, `drivers/hid/usbhid/`, `drivers/usb/gadget/function/` |
+| Host controller | Scheduling transfers on the bus | `drivers/usb/host/` (xHCI, EHCI, OHCI) |
+| Device controller (UDC) | Serving endpoints when the board is a peripheral | `drivers/usb/dwc3/`, `drivers/usb/chipidea/`, `drivers/usb/gadget/udc/` |
+| PHY | Analog signaling, calibration, power of the transceiver | `drivers/phy/`, legacy `drivers/usb/phy/` |
+| Hardware | Controller IP block, PHY, connector, VBUS supply, Type-C port controller | SoC and board |
+
+The kernel never decides **product policy** (for example "when a phone is connected, become a device and expose NCM"). It provides mechanisms; the USB manager decides.
+
+## Execution flow — hotplug of a device in host mode
+
+```mermaid
+sequenceDiagram
+  participant HW as Hardware and PHY
+  participant HCD as xHCI driver
+  participant HUB as hub driver (khubd work)
+  participant CORE as USB core
+  participant CLS as class driver
+  participant UDEV as udev
+  participant MGR as USB manager
+  HW->>HCD: port status change interrupt
+  HCD->>HUB: usb_hcd_poll_rh_status, root hub URB completes
+  HUB->>HUB: hub_event debounces and resets the port
+  HUB->>CORE: usb_alloc_dev then usb_new_device
+  CORE->>CORE: read descriptors, set address, choose configuration
+  CORE->>CLS: match interface, call probe
+  CLS->>CLS: register netdev, block device or tty
+  CORE-->>UDEV: uevent add for usb_device and usb_interface
+  UDEV-->>MGR: device add event via sd-device or libudev
+  MGR->>MGR: apply policy, notify applications over D-Bus
+```
+
+Points to notice:
+
+- All the hard work (debounce, reset, addressing) happens in the **hub driver**, which runs from a workqueue (`hub_event()` in `drivers/usb/core/hub.c`), not in interrupt context.
+- The class driver's `probe()` registers an object in **another subsystem** (networking, block, TTY, input). That object is what applications use.
+- User space learns about the device only through **uevents**. udev processes them first; the USB manager reacts afterwards.
+
+## Execution flow — one bulk transfer
+
+```mermaid
+sequenceDiagram
+  participant APP as Application
+  participant SUB as Kernel subsystem (net, block)
+  participant CLS as Class driver
+  participant CORE as USB core
+  participant HCD as xHCI driver
+  participant DEV as USB device
+  APP->>SUB: write() or send()
+  SUB->>CLS: ndo_start_xmit or request queue
+  CLS->>CORE: usb_submit_urb(urb, GFP_ATOMIC)
+  CORE->>HCD: usb_hcd_submit_urb, hcd urb_enqueue
+  HCD->>DEV: TRBs on the transfer ring, packets on the bus
+  DEV-->>HCD: ACK and data
+  HCD-->>CORE: transfer event, usb_hcd_giveback_urb
+  CORE-->>CLS: urb complete callback
+  CLS-->>SUB: completion, free skb or end request
+```
+
+## User space and kernel space interaction
+
+| User-space mechanism | Kernel side | Used for |
+|---|---|---|
+| sysfs `/sys/bus/usb/devices/` | `drivers/usb/core/sysfs.c` | Reading descriptors, `authorized`, `power/control`, binding |
+| uevents (netlink) | `kobject_uevent()` from the driver core | Hotplug notifications to udev and the USB manager |
+| usbfs `/dev/bus/usb/BBB/DDD` | `drivers/usb/core/devio.c` | libusb, `lsusb -v`, user-space drivers |
+| configfs `/sys/kernel/config/usb_gadget/` | `drivers/usb/gadget/configfs.c` | Building gadgets |
+| FunctionFS mount | `drivers/usb/gadget/function/f_fs.c` | Gadget functions implemented in user space (ADB, MTP) |
+| `/sys/class/usb_role/` | `drivers/usb/roles/class.c` | Reading or forcing host/device role |
+| `/sys/class/typec/` | `drivers/usb/typec/class.c` | Port roles, partner, PD state |
+| Class interfaces (netdev, `/dev/sdX`, `/dev/ttyACM0`, `/dev/input/eventN`) | the class driver's subsystem | Normal application data path |
+| debugfs `/sys/kernel/debug/usb/` | core, xHCI, DWC3 | Low-level debugging only |
+
+A clean product design keeps applications on the class interfaces and D-Bus, and keeps sysfs/configfs writes inside the USB manager.
+
+## Interaction between kernel subsystems
+
+- **Driver core** — USB defines two bus types, `usb_bus_type` for devices and interfaces, and uses the generic match/probe/remove machinery.
+- **DMA mapping** — the core maps URB buffers with the DMA API (`usb_hcd_map_urb_for_dma()`), so class drivers must pass DMA-able memory (not stack, not `vmalloc`).
+- **Power management** — USB devices take part in runtime PM. An idle interface lets its device autosuspend, which lets the hub and finally the controller suspend.
+- **Networking / block / TTY / input / sound** — class drivers are adapters into these subsystems.
+- **PHY, regulator, GPIO, extcon, Type-C** — controller glue drivers use these to power the PHY, switch VBUS and learn about cable events.
+- **Workqueues** — the hub driver and many controller drivers do slow work in process context.
+
+## Practical example — watching USB events from a module
+
+`usb_register_notify()` (in `include/linux/usb.h`) lets in-kernel code observe device and bus add/remove events. The module below logs every device that the USB core adds or removes. It is useful for learning the event order; production code should use a normal driver instead.
+
+```c
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/notifier.h>
+#include <linux/usb.h>
+
+static int usbwatch_notify(struct notifier_block *nb,
+			   unsigned long action, void *data)
+{
+	struct usb_device *udev;
+
+	switch (action) {
+	case USB_DEVICE_ADD:
+		udev = data;
+		dev_info(&udev->dev, "added %04x:%04x speed=%s level=%d\n",
+			 le16_to_cpu(udev->descriptor.idVendor),
+			 le16_to_cpu(udev->descriptor.idProduct),
+			 usb_speed_string(udev->speed), udev->level);
+		break;
+	case USB_DEVICE_REMOVE:
+		udev = data;
+		dev_info(&udev->dev, "removed\n");
+		break;
+	case USB_BUS_ADD:
+	case USB_BUS_REMOVE:
+		/* data is a struct usb_bus * */
+		break;
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block usbwatch_nb = {
+	.notifier_call = usbwatch_notify,
+};
+
+static int __init usbwatch_init(void)
+{
+	usb_register_notify(&usbwatch_nb);
+	return 0;
+}
+
+static void __exit usbwatch_exit(void)
+{
+	usb_unregister_notify(&usbwatch_nb);
+}
+
+module_init(usbwatch_init);
+module_exit(usbwatch_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Log USB device add/remove events");
+```
+
+Out-of-tree Makefile:
+
+```makefile
+obj-m += usbwatch.o
+
+KDIR ?= /lib/modules/$(shell uname -r)/build
+
+all:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+
+clean:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
+```
+
+A user-space counterpart that walks the same tree through sysfs (no libraries needed, works on BusyBox targets):
+
+```bash
+#!/bin/sh
+# Print every USB device with its bus path, IDs, speed and bound interface drivers.
+for d in /sys/bus/usb/devices/*; do
+  [ -f "$d/idVendor" ] || continue          # skip interfaces
+  name=$(basename "$d")
+  printf '%-10s %s:%s %6s Mbps  %s\n' "$name" \
+    "$(cat "$d/idVendor")" "$(cat "$d/idProduct")" \
+    "$(cat "$d/speed")" "$(cat "$d/product" 2>/dev/null)"
+  for i in "$d"/"$name":*; do
+    [ -d "$i" ] || continue
+    drv=$(readlink "$i/driver" 2>/dev/null)
+    printf '    %-14s class=%s driver=%s\n' "$(basename "$i")" \
+      "$(cat "$i/bInterfaceClass")" "${drv##*/}"
+  done
+done
+```
+
+## Linux mapping and important kernel functions
 
 | USB concept | Linux structure | sysfs name |
 |---|---|---|
@@ -102,23 +324,122 @@ A class driver requests a **transfer** (e.g. "read 64 KiB from bulk IN"). The ho
 | Endpoint | `struct usb_host_endpoint` | `ep_81` directories |
 | Pipe | `unsigned int pipe` built by `usb_rcvbulkpipe()` etc. | — |
 | Transfer request | `struct urb` | — |
+| Device controller | `struct usb_gadget`, `struct usb_udc` | `/sys/class/udc/NAME` |
+| Role switch | `struct usb_role_switch` | `/sys/class/usb_role/NAME/role` |
 
-```bash
-ls /sys/bus/usb/devices/
-# 1-0:1.0  1-1  1-1:1.0  1-1.2  1-1.2:1.0  usb1  usb2
-cat /sys/bus/usb/devices/1-1.2/{idVendor,idProduct,speed,bNumInterfaces}
-cat /sys/bus/usb/devices/1-1.2:1.0/{bInterfaceClass,bNumEndpoints}
-readlink /sys/bus/usb/devices/1-1.2:1.0/driver
+| Function | Where | Role in the architecture |
+|---|---|---|
+| `usb_add_hcd()` | `drivers/usb/core/hcd.c` | Registers a host controller and its root hub(s) |
+| `hub_event()` | `drivers/usb/core/hub.c` | Handles port changes: connect, reset, enumerate, disconnect |
+| `usb_new_device()` | `drivers/usb/core/hub.c` | Reads descriptors, registers the `usb_device`, triggers configuration |
+| `usb_set_configuration()` | `drivers/usb/core/message.c` | Selects a configuration and creates the `usb_interface` objects |
+| `usb_register()` / `usb_register_driver()` | `drivers/usb/core/driver.c` | Registers an interface driver |
+| `usb_submit_urb()` | `drivers/usb/core/urb.c` | Queues a transfer to the HCD |
+| `usb_hcd_giveback_urb()` | `drivers/usb/core/hcd.c` | Returns a finished URB to its driver |
+| `usb_add_gadget_udc()` | `drivers/usb/gadget/udc/core.c` | Registers a device controller |
+| `usb_ep_queue()` | `include/linux/usb/gadget.h` | Queues a request on a gadget endpoint |
+| `usb_role_switch_set_role()` | `drivers/usb/roles/class.c` | Asks the DRD controller to change role |
+| `phy_init()`, `phy_power_on()` | `drivers/phy/phy-core.c` | Brings up the PHY from the controller driver |
+
+## Kconfig and Makefile
+
+The top-level selection lives in `drivers/usb/Kconfig`. A typical embedded DRD configuration fragment:
+
+```kconfig
+CONFIG_USB_SUPPORT=y
+CONFIG_USB_COMMON=y
+CONFIG_USB=y                     # host-side USB core
+CONFIG_USB_ANNOUNCE_NEW_DEVICES=y
+CONFIG_USB_XHCI_HCD=y
+CONFIG_USB_XHCI_PLATFORM=y       # xHCI as a platform device (DWC3, CDNS3)
+CONFIG_USB_GADGET=y              # device-side core
+CONFIG_USB_CONFIGFS=m            # configfs gadget composition
+CONFIG_USB_CONFIGFS_NCM=y
+CONFIG_USB_CONFIGFS_F_FS=y
+CONFIG_USB_ROLE_SWITCH=y
+CONFIG_TYPEC=y
+CONFIG_GENERIC_PHY=y
+CONFIG_USB_DWC3=y
+CONFIG_USB_DWC3_DUAL_ROLE=y
+CONFIG_USB_MON=m                 # usbmon for traffic capture
 ```
 
-## Device side mapping (gadget)
+How the directories are hooked into the build (abridged from `drivers/usb/Makefile` in 6.12):
 
-On a Linux gadget the same model is built from configfs: a gadget = device, `configs/c.1` = configuration, each `functions/<type>.<name>` contributes interfaces and endpoints — see [USB Gadget](/docs/usb-development/usb-gadget).
+```makefile
+obj-$(CONFIG_USB_COMMON)	+= common/
+obj-$(CONFIG_USB)		+= core/
+obj-$(CONFIG_USB_DWC3)		+= dwc3/
+obj-$(CONFIG_USB_XHCI_HCD)	+= host/
+obj-$(CONFIG_USB_GADGET)	+= gadget/
+obj-$(CONFIG_USB_ROLE_SWITCH)	+= roles/
+obj-$(CONFIG_TYPEC)		+= typec/
+```
+
+<Callout type="verify">
+The Makefile excerpt above is abridged and reordered for reading. The real file has more entries and some directories are added under several symbols. Check `drivers/usb/Makefile` in your exact tree before relying on a line.
+</Callout>
+
+## Linux commands for testing
+
+```bash
+lsusb -t                                  # topology: bus, port, driver per interface, speed
+lsusb -v -d 0bda:8153 | less              # descriptors of one device
+ls /sys/bus/usb/devices/                  # 1-0:1.0 1-1 1-1:1.0 usb1 usb2 ...
+cat /sys/bus/usb/devices/1-1/{idVendor,idProduct,speed,bNumInterfaces}
+readlink /sys/bus/usb/devices/1-1:1.0/driver
+udevadm monitor --kernel --udev --subsystem-match=usb   # watch hotplug events
+ls /sys/class/udc/                        # device controllers (gadget side)
+cat /sys/class/usb_role/*/role            # current DRD role, if a role switch exists
+ls /sys/class/typec/                      # Type-C ports and partners
+dmesg -w | grep -i usb                    # kernel messages during plug/unplug
+```
+
+## Debugging procedure
+
+Work from the bottom of the stack upwards and stop at the first layer that is wrong:
+
+```mermaid
+flowchart TB
+  A["1. Hardware and PHY<br/>VBUS present? PHY powered? clocks?"] --> B["2. Controller<br/>driver probed? root hubs or UDC registered?"]
+  B --> C["3. Bus and enumeration<br/>dmesg shows new device? descriptors readable?"]
+  C --> D["4. Class driver<br/>interface bound? netdev or block device created?"]
+  D --> E["5. User space<br/>udev rule ran? manager saw the event?"]
+  E --> F["6. Application<br/>uses the right interface and handles errors?"]
+```
+
+1. **Hardware/PHY** — measure VBUS, check `dmesg` for PHY or regulator errors, check `/sys/kernel/debug/clk/clk_summary` if clocks are involved.
+2. **Controller** — `ls /sys/bus/platform/drivers/` for the glue driver, `lsusb` must list root hubs (`1d6b:0002`, `1d6b:0003`) in host mode; `/sys/class/udc/` must list the UDC in device mode.
+3. **Enumeration** — `dmesg` messages like `device descriptor read/64, error -71` point to signal integrity or power (see [USB Debugging](/docs/usb-development/usb-debugging)).
+4. **Class driver** — `lsusb -t` shows `Driver=` per interface. An interface with no driver means no match: check `modinfo` aliases and the device IDs.
+5. **User space** — `udevadm monitor`, `udevadm test`, `journalctl -u your-usb-manager`.
+6. **Traffic** — `modprobe usbmon` and capture with Wireshark or `cat /sys/kernel/debug/usb/usbmon/1u` to see actual URBs.
+
+## Common errors and troubleshooting
+
+| Symptom | Likely layer | What to check |
+|---|---|---|
+| No root hubs in `lsusb` | Controller | Controller node `status = "okay"`, glue driver built, PHY probe deferred (`/sys/kernel/debug/devices_deferred`) |
+| `device not accepting address, error -71` | Bus / PHY | Cable, VBUS droop, PHY tuning, missing USB 2.0 pair on a USB 3 cable |
+| Device enumerates, no driver bound | Class driver | `lsusb -t` shows no `Driver=`; module missing or IDs not in its table |
+| Netdev or `/dev/sdX` appears, application does not see it | User space | udev rules, USB manager filters, permissions |
+| Works in host mode, gadget never enumerates | Role / UDC | Current role in `/sys/class/usb_role/`, gadget `UDC` attribute set, cable/role detection |
+| Random disconnects under load | Power / signal | `dmesg` for `over-current`, `reset high-speed`; measure VBUS and check autosuspend settings |
 
 ## Common misconceptions
 
 | Misconception | Reality |
 |---|---|
-| "A driver binds to a USB device" | Most drivers bind to **interfaces**; a device can be handled by several drivers at once |
-| "Devices can push data to the host" | The host polls; "interrupt" endpoints are polled at a guaranteed interval |
-| "EP 1 IN and EP 1 OUT are one endpoint" | They are two endpoints (0x81 and 0x01) sharing a number |
+| "A driver binds to a USB device" | Most drivers bind to **interfaces**. A device can be handled by several drivers at once. |
+| "Devices can push data to the host" | The host polls. "Interrupt" endpoints are polled at a guaranteed interval. |
+| "EP 1 IN and EP 1 OUT are one endpoint" | They are two endpoints (0x81 and 0x01) that share a number. |
+| "The kernel decides when to switch to device mode" | The kernel reacts to role sources (ID pin, Type-C, sysfs). Product policy belongs in a user-space manager. |
+
+## Theory vs. implementation
+
+- The **three-layer model** and the 127-address / 5-tier limits come from the USB 2.0 specification. Real systems run out of power budget or bandwidth long before those limits.
+- The **Linux layer table** describes the 6.12 source layout. Vendor kernels often add extra glue drivers or keep out-of-tree PHY drivers, so file names on your board may differ.
+
+<Callout type="verify">
+The notifier example compiles against the 6.12 headers as written, but USB notifiers are not a common pattern for new drivers. Verify behavior on your target kernel before using it for anything beyond learning.
+</Callout>
