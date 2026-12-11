@@ -1,0 +1,8 @@
+# MDX content is formatted by hand (Prettier would rewrap prose and tables)
+docs/
+srs/
+dist/
+node_modules/
+public/pagefind/
+src/generated/
+package-lock.json

@@ -13,28 +13,28 @@ import { AboutPage } from '@/pages/About/AboutPage';
 import { NotFound } from '@/pages/NotFound';
 
 export function App() {
-  return (
-    <ThemeProvider>
-      <ProgressProvider>
-        <BrowserRouter basename={import.meta.env.BASE_URL.replace(/\/$/, '')}>
-          <Routes>
-            <Route element={<SiteLayout />}>
-              <Route index element={<HomePage />} />
-              <Route path="progress" element={<ProgressPage />} />
-              <Route path="bookmarks" element={<BookmarksPage />} />
-              <Route path="about" element={<AboutPage />} />
-            </Route>
-            <Route path="docs" element={<DocsLayout />}>
-              <Route index element={<DocsIndex />} />
-              <Route path=":module" element={<ModulePage />} />
-              <Route path=":module/:topic" element={<TopicPage />} />
-            </Route>
-            <Route element={<SiteLayout />}>
-              <Route path="*" element={<NotFound />} />
-            </Route>
-          </Routes>
-        </BrowserRouter>
-      </ProgressProvider>
-    </ThemeProvider>
-  );
+    return (
+        <ThemeProvider>
+            <ProgressProvider>
+                <BrowserRouter basename={import.meta.env.BASE_URL.replace(/\/$/, '')}>
+                    <Routes>
+                        <Route element={<SiteLayout />}>
+                            <Route index element={<HomePage />} />
+                            <Route path="progress" element={<ProgressPage />} />
+                            <Route path="bookmarks" element={<BookmarksPage />} />
+                            <Route path="about" element={<AboutPage />} />
+                        </Route>
+                        <Route path="docs" element={<DocsLayout />}>
+                            <Route index element={<DocsIndex />} />
+                            <Route path=":module" element={<ModulePage />} />
+                            <Route path=":module/:topic" element={<TopicPage />} />
+                        </Route>
+                        <Route element={<SiteLayout />}>
+                            <Route path="*" element={<NotFound />} />
+                        </Route>
+                    </Routes>
+                </BrowserRouter>
+            </ProgressProvider>
+        </ThemeProvider>
+    );
 }

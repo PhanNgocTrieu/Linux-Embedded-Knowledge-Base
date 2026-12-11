@@ -7,16 +7,16 @@ A structured documentation site that takes an engineer from Linux fundamentals t
 - Full-text search (Pagefind), dark/light theme, learning progress, bookmarks, table of contents, copy buttons on code blocks
 - Static site: no backend, and all user data stays in the browser's `localStorage`
 
-| # | Module | Topics |
-|---|---|---|
-| 01 | Linux Fundamentals | 16 |
-| 02 | Linux System Programming | 14 |
-| 03 | Linux Kernel | 20 |
-| 04 | Linux Device Driver | 20 |
-| 05 | Embedded Linux | 15 |
-| 06 | USB Development | 34 |
-| 07 | Linux System Services | 14 |
-| 08 | Linux Debugging | 20 |
+| #   | Module                   | Topics |
+| --- | ------------------------ | ------ |
+| 01  | Linux Fundamentals       | 16     |
+| 02  | Linux System Programming | 14     |
+| 03  | Linux Kernel             | 20     |
+| 04  | Linux Device Driver      | 20     |
+| 05  | Embedded Linux           | 15     |
+| 06  | USB Development          | 34     |
+| 07  | Linux System Services    | 14     |
+| 08  | Linux Debugging          | 20     |
 
 ## Requirements
 
@@ -41,14 +41,14 @@ npm run preview    # serve dist/ on http://localhost:4173
 
 ## Scripts
 
-| Script | Purpose |
-|---|---|
-| `npm run dev` | Development server with hot reload (runs `index` first) |
-| `npm run build` | Production build into `dist/` |
-| `npm run preview` | Serve the production build locally |
-| `npm run index` | Rebuild `src/generated/docs-index.json` and the Pagefind index; fails on broken related/internal links |
-| `npm run check` | Compile every MDX file, validate tables, flag placeholders and thin topics |
-| `npm run typecheck` | TypeScript check only |
+| Script              | Purpose                                                                                                |
+| ------------------- | ------------------------------------------------------------------------------------------------------ |
+| `npm run dev`       | Development server with hot reload (runs `index` first)                                                |
+| `npm run build`     | Production build into `dist/`                                                                          |
+| `npm run preview`   | Serve the production build locally                                                                     |
+| `npm run index`     | Rebuild `src/generated/docs-index.json` and the Pagefind index; fails on broken related/internal links |
+| `npm run check`     | Compile every MDX file, validate tables, flag placeholders and thin topics                             |
+| `npm run typecheck` | TypeScript check only                                                                                  |
 
 Set `ALLOW_MISSING=1` to let `npm run index` pass while you write topics that other pages already link to.
 
@@ -76,18 +76,19 @@ Each topic is an MDX file at `docs/<module>/NN-<slug>.mdx`. Its id is `<module>/
 ---
 title: USB Role Switch
 description: One or two sentences used for cards, search and meta tags.
-difficulty: Advanced            # Beginner | Intermediate | Advanced
-kernelVersion: "6.12 LTS"
+difficulty: Advanced # Beginner | Intermediate | Advanced
+kernelVersion: '6.12 LTS'
 lastUpdated: 2026-12-11
 objectives:
-  - What the reader will be able to do.
+    - What the reader will be able to do.
 related:
-  - usb-development/usb-drd     # topic ids; the build fails if one does not exist
+    - usb-development/usb-drd # topic ids; the build fails if one does not exist
 references:
-  - "Book or document title — https://..."
+    - 'Book or document title — https://...'
 ---
 
 ## Overview
+
 ...
 ```
 
@@ -95,7 +96,7 @@ Conventions:
 
 - Do not write an H1 heading; the page renders the title. H2/H3 headings feed the table of contents.
 - Diagrams: fenced code blocks with the language `mermaid`. Avoid `#`, `;` and HTML entities inside labels and messages, and do not name a state `Default`.
-- Code blocks support a title: `` ```c title="driver.c" ``.
+- Code blocks support a title: ` ```c title="driver.c" `.
 - Callouts: `<Callout type="note|tip|warning|danger|version|verify">...</Callout>`. Use `version` for API changes between kernel releases and `verify` for facts that should be checked against current upstream sources.
 - In prose, put `{`, `}` and `<` inside backticks (MDX treats them as JSX). In table cells, escape `|` as `\|`.
 - Link to other topics with absolute paths such as `[xHCI](/docs/usb-development/xhci)`.
