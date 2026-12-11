@@ -59,62 +59,62 @@ flowchart LR
 #include <linux/completion.h>
 
 struct demo {
-	struct device *dev;
-	struct dma_chan *rx_chan;
-	phys_addr_t fifo_phys;          /* physical address of the RX FIFO register */
-	struct completion done;
+    struct device *dev;
+    struct dma_chan *rx_chan;
+    phys_addr_t fifo_phys;          /* physical address of the RX FIFO register */
+    struct completion done;
 };
 
 static void demo_rx_done(void *param)        /* called in tasklet/softirq context by most providers */
 {
-	complete(&((struct demo *)param)->done);
+    complete(&((struct demo *)param)->done);
 }
 
 static int demo_dma_rx(struct demo *d, void *buf, size_t len)
 {
-	struct dma_slave_config cfg = {
-		.direction = DMA_DEV_TO_MEM,
-		.src_addr = d->fifo_phys,
-		.src_addr_width = DMA_SLAVE_BUSWIDTH_1_BYTE,
-		.src_maxburst = 8,
-	};
-	struct dma_async_tx_descriptor *desc;
-	struct scatterlist sg;
-	dma_cookie_t cookie;
-	int ret;
+    struct dma_slave_config cfg = {
+        .direction = DMA_DEV_TO_MEM,
+        .src_addr = d->fifo_phys,
+        .src_addr_width = DMA_SLAVE_BUSWIDTH_1_BYTE,
+        .src_maxburst = 8,
+    };
+    struct dma_async_tx_descriptor *desc;
+    struct scatterlist sg;
+    dma_cookie_t cookie;
+    int ret;
 
-	ret = dmaengine_slave_config(d->rx_chan, &cfg);
-	if (ret)
-		return ret;
+    ret = dmaengine_slave_config(d->rx_chan, &cfg);
+    if (ret)
+        return ret;
 
-	sg_init_one(&sg, buf, len);                 /* buf must be kmalloc'ed (DMA-able) */
-	if (!dma_map_sg(d->rx_chan->device->dev, &sg, 1, DMA_FROM_DEVICE))
-		return -ENOMEM;
+    sg_init_one(&sg, buf, len);                 /* buf must be kmalloc'ed (DMA-able) */
+    if (!dma_map_sg(d->rx_chan->device->dev, &sg, 1, DMA_FROM_DEVICE))
+        return -ENOMEM;
 
-	desc = dmaengine_prep_slave_sg(d->rx_chan, &sg, 1, DMA_DEV_TO_MEM,
-				       DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
-	if (!desc) {
-		ret = -EIO;
-		goto unmap;
-	}
-	desc->callback = demo_rx_done;
-	desc->callback_param = d;
-	reinit_completion(&d->done);
+    desc = dmaengine_prep_slave_sg(d->rx_chan, &sg, 1, DMA_DEV_TO_MEM,
+                       DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
+    if (!desc) {
+        ret = -EIO;
+        goto unmap;
+    }
+    desc->callback = demo_rx_done;
+    desc->callback_param = d;
+    reinit_completion(&d->done);
 
-	cookie = dmaengine_submit(desc);
-	ret = dma_submit_error(cookie);
-	if (ret)
-		goto unmap;
-	dma_async_issue_pending(d->rx_chan);        /* nothing starts until this call */
+    cookie = dmaengine_submit(desc);
+    ret = dma_submit_error(cookie);
+    if (ret)
+        goto unmap;
+    dma_async_issue_pending(d->rx_chan);        /* nothing starts until this call */
 
-	if (!wait_for_completion_timeout(&d->done, msecs_to_jiffies(1000))) {
-		dmaengine_terminate_sync(d->rx_chan);
-		ret = -ETIMEDOUT;
-	}
+    if (!wait_for_completion_timeout(&d->done, msecs_to_jiffies(1000))) {
+        dmaengine_terminate_sync(d->rx_chan);
+        ret = -ETIMEDOUT;
+    }
 unmap:
-	/* map/unmap with the DMA controller's device, which performs the transfer */
-	dma_unmap_sg(d->rx_chan->device->dev, &sg, 1, DMA_FROM_DEVICE);
-	return ret;
+    /* map/unmap with the DMA controller's device, which performs the transfer */
+    dma_unmap_sg(d->rx_chan->device->dev, &sg, 1, DMA_FROM_DEVICE);
+    return ret;
 }
 
 /* probe: d->rx_chan = dma_request_chan(dev, "rx");

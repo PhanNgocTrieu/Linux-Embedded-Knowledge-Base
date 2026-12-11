@@ -86,14 +86,14 @@ static void on_term(int sig) { (void)sig; running = 0; }
 
 int main(void)
 {
-	signal(SIGTERM, on_term);            /* systemd stops services with SIGTERM */
-	setvbuf(stdout, NULL, _IOLBF, 0);    /* line-buffer: logs appear immediately in the journal */
-	while (running) {
-		printf("heartbeat\n");           /* stdout goes to journald */
-		sleep(5);
-	}
-	printf("stopping cleanly\n");
-	return 0;
+    signal(SIGTERM, on_term);            /* systemd stops services with SIGTERM */
+    setvbuf(stdout, NULL, _IOLBF, 0);    /* line-buffer: logs appear immediately in the journal */
+    while (running) {
+        printf("heartbeat\n");           /* stdout goes to journald */
+        sleep(5);
+    }
+    printf("stopping cleanly\n");
+    return 0;
 }
 ```
 

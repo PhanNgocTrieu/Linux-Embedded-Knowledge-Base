@@ -64,11 +64,11 @@ Trusted fields start with `_` and are added by journald.
 #include <syslog.h>
 
 sd_journal_send("MESSAGE=Role switched to %s", role,
-		"PRIORITY=%i", LOG_INFO,
-		"USB_PORT=%s", port,
-		"USB_ROLE=%s", role,
-		"MESSAGE_ID=8f2a6c3a1d1e4b2c9a7b1f0e2d3c4b5a",   /* 128-bit ID for this message type */
-		NULL);
+        "PRIORITY=%i", LOG_INFO,
+        "USB_PORT=%s", port,
+        "USB_ROLE=%s", role,
+        "MESSAGE_ID=8f2a6c3a1d1e4b2c9a7b1f0e2d3c4b5a",   /* 128-bit ID for this message type */
+        NULL);
 ```
 
 Simpler alternatives: write to stdout/stderr from a service (journald captures it; prefix lines with `<3>` … `<7>` to set priority when `SyslogLevelPrefix=yes`, the default), or use `syslog(3)`.

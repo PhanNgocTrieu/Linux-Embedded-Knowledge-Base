@@ -158,16 +158,16 @@ The kernel uses structs of function pointers as "interfaces" and embeds generic 
 
 ```c
 struct my_dev {
-	int status;
-	struct cdev cdev;           /* generic object embedded in my object */
+    int status;
+    struct cdev cdev;           /* generic object embedded in my object */
 };
 
 static int my_open(struct inode *inode, struct file *file)
 {
-	/* from the embedded cdev back to the containing my_dev */
-	struct my_dev *dev = container_of(inode->i_cdev, struct my_dev, cdev);
-	file->private_data = dev;
-	return 0;
+    /* from the embedded cdev back to the containing my_dev */
+    struct my_dev *dev = container_of(inode->i_cdev, struct my_dev, cdev);
+    file->private_data = dev;
+    return 0;
 }
 ```
 
@@ -240,45 +240,45 @@ static struct work_struct demo_work;
 
 static void report(const char *where)
 {
-	pr_info("%-8s task=%d hardirq=%d serving_softirq=%d preemptible=%d comm=%s cpu=%d\n",
-		where, !!in_task(), !!in_hardirq(), !!in_serving_softirq(),
-		!!preemptible(), current->comm, raw_smp_processor_id());
+    pr_info("%-8s task=%d hardirq=%d serving_softirq=%d preemptible=%d comm=%s cpu=%d\n",
+        where, !!in_task(), !!in_hardirq(), !!in_serving_softirq(),
+        !!preemptible(), current->comm, raw_smp_processor_id());
 }
 
 static void demo_work_fn(struct work_struct *w)
 {
-	report("work");                 /* may sleep here */
+    report("work");                 /* may sleep here */
 }
 
 static void demo_timer_fn(struct timer_list *t)
 {
-	report("timer");                /* softirq: must not sleep */
-	schedule_work(&demo_work);      /* defer sleeping work */
+    report("timer");                /* softirq: must not sleep */
+    schedule_work(&demo_work);      /* defer sleeping work */
 }
 
 static enum hrtimer_restart demo_hrtimer_fn(struct hrtimer *t)
 {
-	report("hrtimer");
-	return HRTIMER_NORESTART;
+    report("hrtimer");
+    return HRTIMER_NORESTART;
 }
 
 static int __init ctxdemo_init(void)
 {
-	report("init");
-	INIT_WORK(&demo_work, demo_work_fn);
-	timer_setup(&demo_timer, demo_timer_fn, 0);
-	mod_timer(&demo_timer, jiffies + msecs_to_jiffies(100));
-	hrtimer_init(&demo_hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	demo_hrtimer.function = demo_hrtimer_fn;
-	hrtimer_start(&demo_hrtimer, ms_to_ktime(50), HRTIMER_MODE_REL);
-	return 0;
+    report("init");
+    INIT_WORK(&demo_work, demo_work_fn);
+    timer_setup(&demo_timer, demo_timer_fn, 0);
+    mod_timer(&demo_timer, jiffies + msecs_to_jiffies(100));
+    hrtimer_init(&demo_hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+    demo_hrtimer.function = demo_hrtimer_fn;
+    hrtimer_start(&demo_hrtimer, ms_to_ktime(50), HRTIMER_MODE_REL);
+    return 0;
 }
 
 static void __exit ctxdemo_exit(void)
 {
-	hrtimer_cancel(&demo_hrtimer);
-	timer_delete_sync(&demo_timer);
-	cancel_work_sync(&demo_work);
+    hrtimer_cancel(&demo_hrtimer);
+    timer_delete_sync(&demo_timer);
+    cancel_work_sync(&demo_work);
 }
 
 module_init(ctxdemo_init);

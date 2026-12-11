@@ -56,80 +56,80 @@ flowchart TB
 #define DEMO_DEVICE 0x11e8
 
 struct demo_pci {
-	void __iomem *bar0;
-	int nvec;
+    void __iomem *bar0;
+    int nvec;
 };
 
 static irqreturn_t demo_pci_irq(int irq, void *data)
 {
-	struct demo_pci *d = data;
-	u32 status = ioread32(d->bar0 + 0x24);   /* edu: interrupt status */
+    struct demo_pci *d = data;
+    u32 status = ioread32(d->bar0 + 0x24);   /* edu: interrupt status */
 
-	if (!status)
-		return IRQ_NONE;
-	iowrite32(status, d->bar0 + 0x64);       /* edu: interrupt acknowledge */
-	return IRQ_HANDLED;
+    if (!status)
+        return IRQ_NONE;
+    iowrite32(status, d->bar0 + 0x64);       /* edu: interrupt acknowledge */
+    return IRQ_HANDLED;
 }
 
 static int demo_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
-	struct demo_pci *d;
-	int ret;
+    struct demo_pci *d;
+    int ret;
 
-	d = devm_kzalloc(&pdev->dev, sizeof(*d), GFP_KERNEL);
-	if (!d)
-		return -ENOMEM;
+    d = devm_kzalloc(&pdev->dev, sizeof(*d), GFP_KERNEL);
+    if (!d)
+        return -ENOMEM;
 
-	ret = pcim_enable_device(pdev);                    /* managed: disabled on remove */
-	if (ret)
-		return ret;
+    ret = pcim_enable_device(pdev);                    /* managed: disabled on remove */
+    if (ret)
+        return ret;
 
-	ret = pcim_iomap_regions(pdev, BIT(0), KBUILD_MODNAME);   /* request + map BAR0 */
-	if (ret)
-		return ret;
-	d->bar0 = pcim_iomap_table(pdev)[0];
+    ret = pcim_iomap_regions(pdev, BIT(0), KBUILD_MODNAME);   /* request + map BAR0 */
+    if (ret)
+        return ret;
+    d->bar0 = pcim_iomap_table(pdev)[0];
 
-	pci_set_master(pdev);                              /* allow device-initiated DMA */
-	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
-	if (ret)
-		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
-	if (ret)
-		return ret;
+    pci_set_master(pdev);                              /* allow device-initiated DMA */
+    ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+    if (ret)
+        ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+    if (ret)
+        return ret;
 
-	d->nvec = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSIX | PCI_IRQ_MSI | PCI_IRQ_INTX);
-	if (d->nvec < 0)
-		return d->nvec;
-	ret = devm_request_irq(&pdev->dev, pci_irq_vector(pdev, 0), demo_pci_irq, 0,
-			       KBUILD_MODNAME, d);
-	if (ret) {
-		pci_free_irq_vectors(pdev);
-		return ret;
-	}
+    d->nvec = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSIX | PCI_IRQ_MSI | PCI_IRQ_INTX);
+    if (d->nvec < 0)
+        return d->nvec;
+    ret = devm_request_irq(&pdev->dev, pci_irq_vector(pdev, 0), demo_pci_irq, 0,
+                   KBUILD_MODNAME, d);
+    if (ret) {
+        pci_free_irq_vectors(pdev);
+        return ret;
+    }
 
-	pci_set_drvdata(pdev, d);
-	dev_info(&pdev->dev, "edu device id 0x%08x\n", ioread32(d->bar0 + 0x00));
-	return 0;
+    pci_set_drvdata(pdev, d);
+    dev_info(&pdev->dev, "edu device id 0x%08x\n", ioread32(d->bar0 + 0x00));
+    return 0;
 }
 
 static void demo_pci_remove(struct pci_dev *pdev)
 {
-	struct demo_pci *d = pci_get_drvdata(pdev);
+    struct demo_pci *d = pci_get_drvdata(pdev);
 
-	devm_free_irq(&pdev->dev, pci_irq_vector(pdev, 0), d);
-	pci_free_irq_vectors(pdev);
+    devm_free_irq(&pdev->dev, pci_irq_vector(pdev, 0), d);
+    pci_free_irq_vectors(pdev);
 }
 
 static const struct pci_device_id demo_pci_ids[] = {
-	{ PCI_DEVICE(DEMO_VENDOR, DEMO_DEVICE) },
-	{ }
+    { PCI_DEVICE(DEMO_VENDOR, DEMO_DEVICE) },
+    { }
 };
 MODULE_DEVICE_TABLE(pci, demo_pci_ids);
 
 static struct pci_driver demo_pci_driver = {
-	.name     = KBUILD_MODNAME,
-	.id_table = demo_pci_ids,
-	.probe    = demo_pci_probe,
-	.remove   = demo_pci_remove,
+    .name     = KBUILD_MODNAME,
+    .id_table = demo_pci_ids,
+    .probe    = demo_pci_probe,
+    .remove   = demo_pci_remove,
 };
 module_pci_driver(demo_pci_driver);
 MODULE_LICENSE("GPL");

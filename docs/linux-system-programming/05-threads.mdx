@@ -65,91 +65,91 @@ The reader must never block on slow storage; decoupling it from the writer with 
 
 #define QSIZE 64
 struct queue {
-	int buf[QSIZE];
-	int head, tail, count, closed;
-	pthread_mutex_t lock;
-	pthread_cond_t not_empty, not_full;
+    int buf[QSIZE];
+    int head, tail, count, closed;
+    pthread_mutex_t lock;
+    pthread_cond_t not_empty, not_full;
 };
 
 static struct queue q = {
-	.lock = PTHREAD_MUTEX_INITIALIZER,
-	.not_empty = PTHREAD_COND_INITIALIZER,
-	.not_full = PTHREAD_COND_INITIALIZER,
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .not_empty = PTHREAD_COND_INITIALIZER,
+    .not_full = PTHREAD_COND_INITIALIZER,
 };
 
 static void q_push(int v)
 {
-	pthread_mutex_lock(&q.lock);
-	while (q.count == QSIZE)                 /* always loop: spurious wakeups */
-		pthread_cond_wait(&q.not_full, &q.lock);
-	q.buf[q.tail] = v;
-	q.tail = (q.tail + 1) % QSIZE;
-	q.count++;
-	pthread_cond_signal(&q.not_empty);
-	pthread_mutex_unlock(&q.lock);
+    pthread_mutex_lock(&q.lock);
+    while (q.count == QSIZE)                 /* always loop: spurious wakeups */
+        pthread_cond_wait(&q.not_full, &q.lock);
+    q.buf[q.tail] = v;
+    q.tail = (q.tail + 1) % QSIZE;
+    q.count++;
+    pthread_cond_signal(&q.not_empty);
+    pthread_mutex_unlock(&q.lock);
 }
 
 static int q_pop(int *v)
 {
-	pthread_mutex_lock(&q.lock);
-	while (q.count == 0 && !q.closed)
-		pthread_cond_wait(&q.not_empty, &q.lock);
-	if (q.count == 0) {                      /* closed and drained */
-		pthread_mutex_unlock(&q.lock);
-		return 0;
-	}
-	*v = q.buf[q.head];
-	q.head = (q.head + 1) % QSIZE;
-	q.count--;
-	pthread_cond_signal(&q.not_full);
-	pthread_mutex_unlock(&q.lock);
-	return 1;
+    pthread_mutex_lock(&q.lock);
+    while (q.count == 0 && !q.closed)
+        pthread_cond_wait(&q.not_empty, &q.lock);
+    if (q.count == 0) {                      /* closed and drained */
+        pthread_mutex_unlock(&q.lock);
+        return 0;
+    }
+    *v = q.buf[q.head];
+    q.head = (q.head + 1) % QSIZE;
+    q.count--;
+    pthread_cond_signal(&q.not_full);
+    pthread_mutex_unlock(&q.lock);
+    return 1;
 }
 
 static void *producer(void *arg)
 {
-	(void)arg;
-	pthread_setname_np(pthread_self(), "producer");
-	for (int i = 0; i < 1000; i++)
-		q_push(i);
-	pthread_mutex_lock(&q.lock);
-	q.closed = 1;
-	pthread_cond_broadcast(&q.not_empty);
-	pthread_mutex_unlock(&q.lock);
-	return NULL;
+    (void)arg;
+    pthread_setname_np(pthread_self(), "producer");
+    for (int i = 0; i < 1000; i++)
+        q_push(i);
+    pthread_mutex_lock(&q.lock);
+    q.closed = 1;
+    pthread_cond_broadcast(&q.not_empty);
+    pthread_mutex_unlock(&q.lock);
+    return NULL;
 }
 
 static void *consumer(void *arg)
 {
-	long sum = 0;
-	int v;
-	pthread_setname_np(pthread_self(), "consumer");
-	while (q_pop(&v))
-		sum += v;
-	*(long *)arg = sum;
-	return arg;
+    long sum = 0;
+    int v;
+    pthread_setname_np(pthread_self(), "consumer");
+    while (q_pop(&v))
+        sum += v;
+    *(long *)arg = sum;
+    return arg;
 }
 
 int main(void)
 {
-	pthread_t p, c;
-	pthread_attr_t attr;
-	long result = 0;
+    pthread_t p, c;
+    pthread_attr_t attr;
+    long result = 0;
 
-	pthread_attr_init(&attr);
-	pthread_attr_setstacksize(&attr, 256 * 1024);   /* smaller than the 8 MB default */
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256 * 1024);   /* smaller than the 8 MB default */
 
-	if (pthread_create(&p, &attr, producer, NULL) ||
-	    pthread_create(&c, &attr, consumer, &result)) {
-		fprintf(stderr, "pthread_create failed\n");
-		return 1;
-	}
-	pthread_attr_destroy(&attr);
+    if (pthread_create(&p, &attr, producer, NULL) ||
+        pthread_create(&c, &attr, consumer, &result)) {
+        fprintf(stderr, "pthread_create failed\n");
+        return 1;
+    }
+    pthread_attr_destroy(&attr);
 
-	pthread_join(p, NULL);
-	pthread_join(c, NULL);
-	printf("sum = %ld (expected %d)\n", result, 999 * 1000 / 2);
-	return 0;
+    pthread_join(p, NULL);
+    pthread_join(c, NULL);
+    printf("sum = %ld (expected %d)\n", result, 999 * 1000 / 2);
+    return 0;
 }
 ```
 

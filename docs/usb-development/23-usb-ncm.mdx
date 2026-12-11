@@ -173,50 +173,50 @@ The NTB structures are part of the kernel's user-space API (`include/uapi/linux/
 
 int main(int argc, char **argv)
 {
-	static unsigned char buf[65536];
-	FILE *f = argc > 1 ? fopen(argv[1], "rb") : NULL;
-	size_t n;
+    static unsigned char buf[65536];
+    FILE *f = argc > 1 ? fopen(argv[1], "rb") : NULL;
+    size_t n;
 
-	if (!f) {
-		fprintf(stderr, "usage: %s ntb.bin\n", argv[0]);
-		return 1;
-	}
-	n = fread(buf, 1, sizeof(buf), f);
-	fclose(f);
+    if (!f) {
+        fprintf(stderr, "usage: %s ntb.bin\n", argv[0]);
+        return 1;
+    }
+    n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
 
-	struct usb_cdc_ncm_nth16 *nth = (void *)buf;
-	if (n < sizeof(*nth) || le32toh(nth->dwSignature) != USB_CDC_NCM_NTH16_SIGN) {
-		fprintf(stderr, "not an NTH16 block\n");
-		return 1;
-	}
-	printf("NTH16 seq=%u block_len=%u first_ndp=%u\n",
-	       le16toh(nth->wSequence), le16toh(nth->wBlockLength),
-	       le16toh(nth->wNdpIndex));
+    struct usb_cdc_ncm_nth16 *nth = (void *)buf;
+    if (n < sizeof(*nth) || le32toh(nth->dwSignature) != USB_CDC_NCM_NTH16_SIGN) {
+        fprintf(stderr, "not an NTH16 block\n");
+        return 1;
+    }
+    printf("NTH16 seq=%u block_len=%u first_ndp=%u\n",
+           le16toh(nth->wSequence), le16toh(nth->wBlockLength),
+           le16toh(nth->wNdpIndex));
 
-	unsigned int ndp_off = le16toh(nth->wNdpIndex);
-	while (ndp_off && ndp_off + sizeof(struct usb_cdc_ncm_ndp16) <= n) {
-		struct usb_cdc_ncm_ndp16 *ndp = (void *)(buf + ndp_off);
-		unsigned int entries = (le16toh(ndp->wLength) -
-					sizeof(*ndp)) / sizeof(ndp->dpe16[0]);
+    unsigned int ndp_off = le16toh(nth->wNdpIndex);
+    while (ndp_off && ndp_off + sizeof(struct usb_cdc_ncm_ndp16) <= n) {
+        struct usb_cdc_ncm_ndp16 *ndp = (void *)(buf + ndp_off);
+        unsigned int entries = (le16toh(ndp->wLength) -
+                    sizeof(*ndp)) / sizeof(ndp->dpe16[0]);
 
-		printf("NDP16 at %u sig=0x%08x entries=%u\n", ndp_off,
-		       le32toh(ndp->dwSignature), entries);
-		for (unsigned int i = 0; i < entries; i++) {
-			unsigned int off = le16toh(ndp->dpe16[i].wDatagramIndex);
-			unsigned int len = le16toh(ndp->dpe16[i].wDatagramLength);
+        printf("NDP16 at %u sig=0x%08x entries=%u\n", ndp_off,
+               le32toh(ndp->dwSignature), entries);
+        for (unsigned int i = 0; i < entries; i++) {
+            unsigned int off = le16toh(ndp->dpe16[i].wDatagramIndex);
+            unsigned int len = le16toh(ndp->dpe16[i].wDatagramLength);
 
-			if (!off || !len)
-				break;                  /* terminator entry */
-			if (off + len > n) {
-				printf("  datagram %u out of bounds\n", i);
-				break;
-			}
-			printf("  datagram %u: offset=%u len=%u ethertype=0x%02x%02x\n",
-			       i, off, len, buf[off + 12], buf[off + 13]);
-		}
-		ndp_off = le16toh(ndp->wNextNdpIndex);
-	}
-	return 0;
+            if (!off || !len)
+                break;                  /* terminator entry */
+            if (off + len > n) {
+                printf("  datagram %u out of bounds\n", i);
+                break;
+            }
+            printf("  datagram %u: offset=%u len=%u ethertype=0x%02x%02x\n",
+                   i, off, len, buf[off + 12], buf[off + 13]);
+        }
+        ndp_off = le16toh(ndp->wNextNdpIndex);
+    }
+    return 0;
 }
 ```
 

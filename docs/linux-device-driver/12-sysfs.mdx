@@ -55,52 +55,52 @@ static const char * const mode_names[] = { "off", "auto", "on" };
 
 static ssize_t mode_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct demo *d = dev_get_drvdata(dev);
+    struct demo *d = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%s\n", mode_names[READ_ONCE(d->mode)]);  /* bounded to PAGE_SIZE */
+    return sysfs_emit(buf, "%s\n", mode_names[READ_ONCE(d->mode)]);  /* bounded to PAGE_SIZE */
 }
 
 static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
-			  const char *buf, size_t count)
+              const char *buf, size_t count)
 {
-	struct demo *d = dev_get_drvdata(dev);
-	int m = sysfs_match_string(mode_names, buf);   /* index or -EINVAL */
+    struct demo *d = dev_get_drvdata(dev);
+    int m = sysfs_match_string(mode_names, buf);   /* index or -EINVAL */
 
-	if (m < 0)
-		return m;                           /* -EINVAL for unknown strings */
-	mutex_lock(&d->lock);
-	d->mode = m;
-	demo_apply_mode(d);                     /* may talk to hardware */
-	mutex_unlock(&d->lock);
-	sysfs_notify(&dev->kobj, NULL, "mode"); /* wake poll() waiters on this file */
-	return count;                           /* consumed everything */
+    if (m < 0)
+        return m;                           /* -EINVAL for unknown strings */
+    mutex_lock(&d->lock);
+    d->mode = m;
+    demo_apply_mode(d);                     /* may talk to hardware */
+    mutex_unlock(&d->lock);
+    sysfs_notify(&dev->kobj, NULL, "mode"); /* wake poll() waiters on this file */
+    return count;                           /* consumed everything */
 }
 static DEVICE_ATTR_RW(mode);                /* 0644, mode_show/mode_store */
 
 static ssize_t temperature_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "%d\n", demo_read_temp(dev_get_drvdata(dev)));
+    return sysfs_emit(buf, "%d\n", demo_read_temp(dev_get_drvdata(dev)));
 }
 static DEVICE_ATTR_RO(temperature);         /* 0444 */
 
 static struct attribute *demo_attrs[] = {
-	&dev_attr_mode.attr,
-	&dev_attr_temperature.attr,
-	NULL,
+    &dev_attr_mode.attr,
+    &dev_attr_temperature.attr,
+    NULL,
 };
 
 static umode_t demo_attr_visible(struct kobject *kobj, struct attribute *a, int n)
 {
-	struct demo *d = dev_get_drvdata(kobj_to_dev(kobj));
+    struct demo *d = dev_get_drvdata(kobj_to_dev(kobj));
 
-	if (a == &dev_attr_temperature.attr && !d->has_sensor)
-		return 0;                           /* hide on variants without a sensor */
-	return a->mode;
+    if (a == &dev_attr_temperature.attr && !d->has_sensor)
+        return 0;                           /* hide on variants without a sensor */
+    return a->mode;
 }
 
 static const struct attribute_group demo_group = {
-	.attrs = demo_attrs,
-	.is_visible = demo_attr_visible,
+    .attrs = demo_attrs,
+    .is_visible = demo_attr_visible,
 };
 __ATTRIBUTE_GROUPS(demo);                   /* defines demo_groups[] */
 

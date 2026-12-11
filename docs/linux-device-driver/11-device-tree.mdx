@@ -212,16 +212,16 @@ if (!device_property_read_string(dev, "dr_mode", &mode)) { /* "host", "periphera
 
 struct device_node *np = of_get_child_by_name(dev->of_node, "connector");
 if (np) {
-	/* ... */
-	of_node_put(np);            /* OF iterators/getters take references: release them */
+    /* ... */
+    of_node_put(np);            /* OF iterators/getters take references: release them */
 }
 
 /* iterate children */
 struct fwnode_handle *child;
 device_for_each_child_node(dev, child) {
-	u32 reg;
-	if (fwnode_property_read_u32(child, "reg", &reg))
-		continue;
+    u32 reg;
+    if (fwnode_property_read_u32(child, "reg", &reg))
+        continue;
 }
 ```
 

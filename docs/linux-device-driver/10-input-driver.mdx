@@ -91,61 +91,61 @@ gpio-keys {
 #include <linux/module.h>
 
 struct demo_knob {
-	struct i2c_client *client;
-	struct input_dev *input;
+    struct i2c_client *client;
+    struct input_dev *input;
 };
 
 /* Threaded IRQ: I2C reads sleep */
 static irqreturn_t demo_knob_irq(int irq, void *data)
 {
-	struct demo_knob *k = data;
-	s32 delta = i2c_smbus_read_byte_data(k->client, 0x10);   /* signed steps since last read */
-	s32 btn   = i2c_smbus_read_byte_data(k->client, 0x11);
+    struct demo_knob *k = data;
+    s32 delta = i2c_smbus_read_byte_data(k->client, 0x10);   /* signed steps since last read */
+    s32 btn   = i2c_smbus_read_byte_data(k->client, 0x11);
 
-	if (delta < 0 || btn < 0)
-		return IRQ_NONE;
-	input_report_rel(k->input, REL_DIAL, (s8)delta);
-	input_report_key(k->input, KEY_ENTER, btn & 1);
-	input_sync(k->input);                                    /* end of frame */
-	return IRQ_HANDLED;
+    if (delta < 0 || btn < 0)
+        return IRQ_NONE;
+    input_report_rel(k->input, REL_DIAL, (s8)delta);
+    input_report_key(k->input, KEY_ENTER, btn & 1);
+    input_sync(k->input);                                    /* end of frame */
+    return IRQ_HANDLED;
 }
 
 static int demo_knob_probe(struct i2c_client *client)
 {
-	struct device *dev = &client->dev;
-	struct demo_knob *k;
-	int ret;
+    struct device *dev = &client->dev;
+    struct demo_knob *k;
+    int ret;
 
-	k = devm_kzalloc(dev, sizeof(*k), GFP_KERNEL);
-	if (!k)
-		return -ENOMEM;
-	k->client = client;
+    k = devm_kzalloc(dev, sizeof(*k), GFP_KERNEL);
+    if (!k)
+        return -ENOMEM;
+    k->client = client;
 
-	k->input = devm_input_allocate_device(dev);
-	if (!k->input)
-		return -ENOMEM;
-	k->input->name = "Demo rotary knob";
-	k->input->id.bustype = BUS_I2C;
-	input_set_capability(k->input, EV_REL, REL_DIAL);       /* declare what we report */
-	input_set_capability(k->input, EV_KEY, KEY_ENTER);
+    k->input = devm_input_allocate_device(dev);
+    if (!k->input)
+        return -ENOMEM;
+    k->input->name = "Demo rotary knob";
+    k->input->id.bustype = BUS_I2C;
+    input_set_capability(k->input, EV_REL, REL_DIAL);       /* declare what we report */
+    input_set_capability(k->input, EV_KEY, KEY_ENTER);
 
-	ret = devm_request_threaded_irq(dev, client->irq, NULL, demo_knob_irq,
-					IRQF_ONESHOT, "demo-knob", k);
-	if (ret)
-		return ret;
+    ret = devm_request_threaded_irq(dev, client->irq, NULL, demo_knob_irq,
+                    IRQF_ONESHOT, "demo-knob", k);
+    if (ret)
+        return ret;
 
-	return input_register_device(k->input);                  /* /dev/input/eventN appears */
+    return input_register_device(k->input);                  /* /dev/input/eventN appears */
 }
 
 static const struct of_device_id demo_knob_of_match[] = {
-	{ .compatible = "demo,knob" },
-	{ }
+    { .compatible = "demo,knob" },
+    { }
 };
 MODULE_DEVICE_TABLE(of, demo_knob_of_match);
 
 static struct i2c_driver demo_knob_driver = {
-	.driver = { .name = "demo-knob", .of_match_table = demo_knob_of_match },
-	.probe = demo_knob_probe,
+    .driver = { .name = "demo-knob", .of_match_table = demo_knob_of_match },
+    .probe = demo_knob_probe,
 };
 module_i2c_driver(demo_knob_driver);
 MODULE_LICENSE("GPL");

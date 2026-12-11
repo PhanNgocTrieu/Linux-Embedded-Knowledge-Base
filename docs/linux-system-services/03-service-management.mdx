@@ -88,25 +88,25 @@ busctl get-property org.freedesktop.systemd1 \
 
 int start_unit(const char *unit)
 {
-	sd_bus *bus = NULL;
-	sd_bus_error err = SD_BUS_ERROR_NULL;
-	sd_bus_message *reply = NULL;
-	const char *job;
-	int r = sd_bus_open_system(&bus);
+    sd_bus *bus = NULL;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    sd_bus_message *reply = NULL;
+    const char *job;
+    int r = sd_bus_open_system(&bus);
 
-	if (r < 0)
-		return r;
-	r = sd_bus_call_method(bus, "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
-			       "org.freedesktop.systemd1.Manager", "StartUnit",
-			       &err, &reply, "ss", unit, "replace");
-	if (r < 0)
-		fprintf(stderr, "StartUnit failed: %s\n", err.message);
-	else if (sd_bus_message_read(reply, "o", &job) >= 0)
-		printf("queued job %s\n", job);       /* completion: JobRemoved signal */
-	sd_bus_error_free(&err);
-	sd_bus_message_unref(reply);
-	sd_bus_unref(bus);
-	return r;
+    if (r < 0)
+        return r;
+    r = sd_bus_call_method(bus, "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                   "org.freedesktop.systemd1.Manager", "StartUnit",
+                   &err, &reply, "ss", unit, "replace");
+    if (r < 0)
+        fprintf(stderr, "StartUnit failed: %s\n", err.message);
+    else if (sd_bus_message_read(reply, "o", &job) >= 0)
+        printf("queued job %s\n", job);       /* completion: JobRemoved signal */
+    sd_bus_error_free(&err);
+    sd_bus_message_unref(reply);
+    sd_bus_unref(bus);
+    return r;
 }
 ```
 

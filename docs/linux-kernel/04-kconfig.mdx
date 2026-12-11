@@ -141,11 +141,11 @@ Controller drivers that provide a role switch (e.g. DWC3 dual-role) `select USB_
 #include <linux/kconfig.h>     /* included automatically by the build */
 
 if (IS_ENABLED(CONFIG_DEMO_SENSOR))       /* true for =y or =m */
-	...;
+    ...;
 if (IS_BUILTIN(CONFIG_DEMO_SENSOR))       /* only =y */
-	...;
+    ...;
 if (IS_REACHABLE(CONFIG_HWMON))           /* callable from this code (handles y vs m) */
-	...;
+    ...;
 #ifdef CONFIG_PM_SLEEP                     /* bool options */
 #endif
 ```

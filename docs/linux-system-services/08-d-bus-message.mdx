@@ -75,8 +75,8 @@ Values are aligned to their natural size (int32 to 4, int64/struct/dict entry to
 sd_bus_message *m;
 
 sd_bus_message_new_method_call(bus, &m, "com.example.UsbManager1",
-			       "/com/example/UsbManager1", "com.example.UsbManager1",
-			       "SetGadgetOptions");
+                   "/com/example/UsbManager1", "com.example.UsbManager1",
+                   "SetGadgetOptions");
 sd_bus_message_append(m, "s", "port0");
 sd_bus_message_open_container(m, 'a', "{sv}");
 sd_bus_message_append(m, "{sv}", "profile", "s", "projection");
@@ -89,11 +89,11 @@ const char *port;
 sd_bus_message_read(msg, "s", &port);
 sd_bus_message_enter_container(msg, 'a', "{sv}");
 while (sd_bus_message_enter_container(msg, 'e', "sv") > 0) {
-	const char *key;
-	sd_bus_message_read(msg, "s", &key);
-	/* inspect variant type with sd_bus_message_peek_type(), then read it */
-	sd_bus_message_skip(msg, "v");          /* or read the variant */
-	sd_bus_message_exit_container(msg);
+    const char *key;
+    sd_bus_message_read(msg, "s", &key);
+    /* inspect variant type with sd_bus_message_peek_type(), then read it */
+    sd_bus_message_skip(msg, "v");          /* or read the variant */
+    sd_bus_message_exit_container(msg);
 }
 sd_bus_message_exit_container(msg);
 ```

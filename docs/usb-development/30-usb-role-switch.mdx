@@ -61,33 +61,33 @@ Roles: `USB_ROLE_NONE`, `USB_ROLE_HOST`, `USB_ROLE_DEVICE`.
 
 static int demo_role_set(struct usb_role_switch *sw, enum usb_role role)
 {
-	struct demo_ctrl *c = usb_role_switch_get_drvdata(sw);
+    struct demo_ctrl *c = usb_role_switch_get_drvdata(sw);
 
-	/* do the heavy lifting in a work item; this may be called from a source's IRQ thread */
-	c->pending_role = role;
-	queue_work(system_freezable_wq, &c->role_work);
-	return 0;
+    /* do the heavy lifting in a work item; this may be called from a source's IRQ thread */
+    c->pending_role = role;
+    queue_work(system_freezable_wq, &c->role_work);
+    return 0;
 }
 
 static enum usb_role demo_role_get(struct usb_role_switch *sw)
 {
-	struct demo_ctrl *c = usb_role_switch_get_drvdata(sw);
+    struct demo_ctrl *c = usb_role_switch_get_drvdata(sw);
 
-	return c->current_role;
+    return c->current_role;
 }
 
 static int demo_register_role_switch(struct demo_ctrl *c)
 {
-	struct usb_role_switch_desc desc = {
-		.fwnode = dev_fwnode(c->dev),       /* matched via graph/fwnode by consumers */
-		.set = demo_role_set,
-		.get = demo_role_get,
-		.allow_userspace_control = true,    /* /sys/class/usb_role/.../role writable */
-		.driver_data = c,
-	};
+    struct usb_role_switch_desc desc = {
+        .fwnode = dev_fwnode(c->dev),       /* matched via graph/fwnode by consumers */
+        .set = demo_role_set,
+        .get = demo_role_get,
+        .allow_userspace_control = true,    /* /sys/class/usb_role/.../role writable */
+        .driver_data = c,
+    };
 
-	c->role_sw = usb_role_switch_register(c->dev, &desc);
-	return PTR_ERR_OR_ZERO(c->role_sw);
+    c->role_sw = usb_role_switch_register(c->dev, &desc);
+    return PTR_ERR_OR_ZERO(c->role_sw);
 }
 /* remove: usb_role_switch_unregister(c->role_sw); */
 ```
@@ -99,13 +99,13 @@ struct usb_role_switch *sw;
 
 sw = fwnode_usb_role_switch_get(dev_fwnode(dev));   /* follows the graph to the provider */
 if (IS_ERR(sw))
-	return PTR_ERR(sw);           /* -EPROBE_DEFER until the provider registers */
+    return PTR_ERR(sw);           /* -EPROBE_DEFER until the provider registers */
 if (!sw)
-	return -ENODEV;               /* no switch described for this device */
+    return -ENODEV;               /* no switch described for this device */
 
 /* in the event handler (process context) */
 usb_role_switch_set_role(sw, id_grounded ? USB_ROLE_HOST :
-			     vbus_present ? USB_ROLE_DEVICE : USB_ROLE_NONE);
+                 vbus_present ? USB_ROLE_DEVICE : USB_ROLE_NONE);
 
 /* teardown */
 usb_role_switch_put(sw);

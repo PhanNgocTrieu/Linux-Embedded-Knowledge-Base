@@ -116,13 +116,13 @@ struct usb_host_interface *alt = intf->cur_altsetting;
 struct usb_endpoint_descriptor *ep_in, *ep_out;
 
 dev_info(&intf->dev, "VID %04x PID %04x, %u endpoints\n",
-	 le16_to_cpu(udev->descriptor.idVendor),
-	 le16_to_cpu(udev->descriptor.idProduct),
-	 alt->desc.bNumEndpoints);
+     le16_to_cpu(udev->descriptor.idVendor),
+     le16_to_cpu(udev->descriptor.idProduct),
+     alt->desc.bNumEndpoints);
 
 /* helper finds the first bulk IN and bulk OUT endpoints in this altsetting */
 if (usb_find_common_endpoints(alt, &ep_in, &ep_out, NULL, NULL))
-	return -ENODEV;
+    return -ENODEV;
 ```
 
 Descriptors are little-endian; use `le16_to_cpu()` for 16-bit fields.

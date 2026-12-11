@@ -103,14 +103,14 @@ flowchart LR
 
 int main(void)
 {
-	struct sched_param sp = { .sched_priority = 80 };
-	if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0) {    /* needs CAP_SYS_NICE */
-		perror("sched_setscheduler");
-		return 1;
-	}
-	mlockall(MCL_CURRENT | MCL_FUTURE);   /* avoid page faults on the RT path */
-	/* periodic control loop using clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...) */
-	return 0;
+    struct sched_param sp = { .sched_priority = 80 };
+    if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0) {    /* needs CAP_SYS_NICE */
+        perror("sched_setscheduler");
+        return 1;
+    }
+    mlockall(MCL_CURRENT | MCL_FUTURE);   /* avoid page faults on the RT path */
+    /* periodic control loop using clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...) */
+    return 0;
 }
 ```
 
@@ -122,10 +122,10 @@ int main(void)
 /* Classic wait pattern used throughout drivers (simplified) */
 set_current_state(TASK_INTERRUPTIBLE);
 while (!condition) {
-	schedule();                         /* give up the CPU until woken */
-	if (signal_pending(current))
-		break;
-	set_current_state(TASK_INTERRUPTIBLE);
+    schedule();                         /* give up the CPU until woken */
+    if (signal_pending(current))
+        break;
+    set_current_state(TASK_INTERRUPTIBLE);
 }
 __set_current_state(TASK_RUNNING);
 ```

@@ -129,10 +129,10 @@ Most kernel objects are small (dentries, inodes, `sk_buff`s, your driver structs
 #include <linux/spinlock.h>
 
 struct usb_event {
-	struct list_head node;
-	u16 port;
-	u8 type;
-	u64 timestamp_ns;
+    struct list_head node;
+    u16 port;
+    u8 type;
+    u64 timestamp_ns;
 };
 
 static struct kmem_cache *event_cache;
@@ -142,38 +142,38 @@ static DEFINE_SPINLOCK(event_lock);
 /* May be called from IRQ context → GFP_ATOMIC */
 static int record_event(u16 port, u8 type)
 {
-	struct usb_event *ev = kmem_cache_zalloc(event_cache, GFP_ATOMIC);
-	unsigned long flags;
+    struct usb_event *ev = kmem_cache_zalloc(event_cache, GFP_ATOMIC);
+    unsigned long flags;
 
-	if (!ev)
-		return -ENOMEM;              /* atomic allocations can fail: handle it */
-	ev->port = port;
-	ev->type = type;
-	ev->timestamp_ns = ktime_get_ns();
-	spin_lock_irqsave(&event_lock, flags);
-	list_add_tail(&ev->node, &event_list);
-	spin_unlock_irqrestore(&event_lock, flags);
-	return 0;
+    if (!ev)
+        return -ENOMEM;              /* atomic allocations can fail: handle it */
+    ev->port = port;
+    ev->type = type;
+    ev->timestamp_ns = ktime_get_ns();
+    spin_lock_irqsave(&event_lock, flags);
+    list_add_tail(&ev->node, &event_list);
+    spin_unlock_irqrestore(&event_lock, flags);
+    return 0;
 }
 
 static int __init slab_demo_init(void)
 {
-	/* SLAB_HWCACHE_ALIGN: align objects to cache lines */
-	event_cache = KMEM_CACHE(usb_event, SLAB_HWCACHE_ALIGN);
-	if (!event_cache)
-		return -ENOMEM;
-	return record_event(1, 0);
+    /* SLAB_HWCACHE_ALIGN: align objects to cache lines */
+    event_cache = KMEM_CACHE(usb_event, SLAB_HWCACHE_ALIGN);
+    if (!event_cache)
+        return -ENOMEM;
+    return record_event(1, 0);
 }
 
 static void __exit slab_demo_exit(void)
 {
-	struct usb_event *ev, *tmp;
+    struct usb_event *ev, *tmp;
 
-	list_for_each_entry_safe(ev, tmp, &event_list, node) {
-		list_del(&ev->node);
-		kmem_cache_free(event_cache, ev);
-	}
-	kmem_cache_destroy(event_cache);    /* all objects must be freed first */
+    list_for_each_entry_safe(ev, tmp, &event_list, node) {
+        list_del(&ev->node);
+        kmem_cache_free(event_cache, ev);
+    }
+    kmem_cache_destroy(event_cache);    /* all objects must be freed first */
 }
 
 module_init(slab_demo_init);

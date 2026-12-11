@@ -69,9 +69,9 @@ struct demo { struct timer_list watchdog; };
 
 static void watchdog_fn(struct timer_list *t)
 {
-	struct demo *d = from_timer(d, t, watchdog);
-	/* softirq context: no sleeping */
-	pr_warn("device did not respond in time\n");
+    struct demo *d = from_timer(d, t, watchdog);
+    /* softirq context: no sleeping */
+    pr_warn("device did not respond in time\n");
 }
 
 timer_setup(&d->watchdog, watchdog_fn, 0);
@@ -89,12 +89,12 @@ struct pwm_sw { struct hrtimer t; bool level; ktime_t period; };
 
 static enum hrtimer_restart pwm_tick(struct hrtimer *t)
 {
-	struct pwm_sw *p = container_of(t, struct pwm_sw, t);
+    struct pwm_sw *p = container_of(t, struct pwm_sw, t);
 
-	p->level = !p->level;
-	/* toggle a GPIO here with gpiod_set_value() (non-sleeping GPIO only) */
-	hrtimer_forward_now(t, p->period);      /* compute next expiry without drift */
-	return HRTIMER_RESTART;
+    p->level = !p->level;
+    /* toggle a GPIO here with gpiod_set_value() (non-sleeping GPIO only) */
+    hrtimer_forward_now(t, p->period);      /* compute next expiry without drift */
+    return HRTIMER_RESTART;
 }
 
 hrtimer_init(&p->t, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
@@ -116,7 +116,7 @@ u32 val;
 /* poll every 10 µs, give up after 1 ms; sleeps between polls (process context) */
 ret = readl_poll_timeout(base + STATUS, val, val & READY_BIT, 10, 1000);
 if (ret)       /* -ETIMEDOUT */
-	dev_err(dev, "PHY not ready\n");
+    dev_err(dev, "PHY not ready\n");
 /* atomic variant: readl_poll_timeout_atomic() busy-waits */
 ```
 

@@ -120,9 +120,9 @@ sequenceDiagram
 #include <linux/platform_device.h>
 
 struct demo {
-	void __iomem *base;
-	struct device *dev;
-	u32 last_status;
+    void __iomem *base;
+    struct device *dev;
+    u32 last_status;
 };
 
 #define REG_STATUS 0x00
@@ -131,48 +131,48 @@ struct demo {
 /* Hard IRQ: runs with this IRQ line masked, must be fast */
 static irqreturn_t demo_hardirq(int irq, void *data)
 {
-	struct demo *d = data;
-	u32 status = readl(d->base + REG_STATUS);
+    struct demo *d = data;
+    u32 status = readl(d->base + REG_STATUS);
 
-	if (!status)
-		return IRQ_NONE;                  /* not ours (important for shared lines) */
-	writel(status, d->base + REG_ACK);    /* acknowledge at the device */
-	d->last_status = status;
-	return IRQ_WAKE_THREAD;               /* run demo_thread() */
+    if (!status)
+        return IRQ_NONE;                  /* not ours (important for shared lines) */
+    writel(status, d->base + REG_ACK);    /* acknowledge at the device */
+    d->last_status = status;
+    return IRQ_WAKE_THREAD;               /* run demo_thread() */
 }
 
 /* Threaded handler: process context, may sleep (I2C, mutexes, GFP_KERNEL) */
 static irqreturn_t demo_thread(int irq, void *data)
 {
-	struct demo *d = data;
+    struct demo *d = data;
 
-	dev_dbg(d->dev, "processing status 0x%x\n", d->last_status);
-	/* ... talk to the device over a slow bus, update state, notify user space ... */
-	return IRQ_HANDLED;
+    dev_dbg(d->dev, "processing status 0x%x\n", d->last_status);
+    /* ... talk to the device over a slow bus, update state, notify user space ... */
+    return IRQ_HANDLED;
 }
 
 static int demo_probe(struct platform_device *pdev)
 {
-	struct demo *d;
-	int irq, ret;
+    struct demo *d;
+    int irq, ret;
 
-	d = devm_kzalloc(&pdev->dev, sizeof(*d), GFP_KERNEL);
-	if (!d)
-		return -ENOMEM;
-	d->dev = &pdev->dev;
-	d->base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(d->base))
-		return PTR_ERR(d->base);
+    d = devm_kzalloc(&pdev->dev, sizeof(*d), GFP_KERNEL);
+    if (!d)
+        return -ENOMEM;
+    d->dev = &pdev->dev;
+    d->base = devm_platform_ioremap_resource(pdev, 0);
+    if (IS_ERR(d->base))
+        return PTR_ERR(d->base);
 
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0)
-		return irq;                       /* may be -EPROBE_DEFER */
+    irq = platform_get_irq(pdev, 0);
+    if (irq < 0)
+        return irq;                       /* may be -EPROBE_DEFER */
 
-	ret = devm_request_threaded_irq(&pdev->dev, irq, demo_hardirq, demo_thread,
-					IRQF_ONESHOT, dev_name(&pdev->dev), d);
-	if (ret)
-		return dev_err_probe(&pdev->dev, ret, "failed to request IRQ %d\n", irq);
-	return 0;
+    ret = devm_request_threaded_irq(&pdev->dev, irq, demo_hardirq, demo_thread,
+                    IRQF_ONESHOT, dev_name(&pdev->dev), d);
+    if (ret)
+        return dev_err_probe(&pdev->dev, ret, "failed to request IRQ %d\n", irq);
+    return 0;
 }
 ```
 

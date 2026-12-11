@@ -66,32 +66,32 @@ The **owner** field records the task holding the lock, which enables optimistic 
 #include <linux/i2c.h>
 
 struct sensor {
-	struct i2c_client *client;
-	struct mutex lock;                   /* protects cache and bus sequences */
-	s16 cached;
-	unsigned long last_jiffies;
+    struct i2c_client *client;
+    struct mutex lock;                   /* protects cache and bus sequences */
+    s16 cached;
+    unsigned long last_jiffies;
 };
 
 static int sensor_read_temp(struct sensor *s, s16 *out)
 {
-	int ret;
+    int ret;
 
-	ret = mutex_lock_interruptible(&s->lock);   /* user can Ctrl-C while waiting */
-	if (ret)
-		return ret;                             /* -EINTR */
+    ret = mutex_lock_interruptible(&s->lock);   /* user can Ctrl-C while waiting */
+    if (ret)
+        return ret;                             /* -EINTR */
 
-	if (time_after(jiffies, s->last_jiffies + HZ)) {
-		ret = i2c_smbus_read_word_swapped(s->client, 0x00);   /* sleeps: OK under mutex */
-		if (ret < 0)
-			goto out;
-		s->cached = ret;
-		s->last_jiffies = jiffies;
-	}
-	*out = s->cached;
-	ret = 0;
+    if (time_after(jiffies, s->last_jiffies + HZ)) {
+        ret = i2c_smbus_read_word_swapped(s->client, 0x00);   /* sleeps: OK under mutex */
+        if (ret < 0)
+            goto out;
+        s->cached = ret;
+        s->last_jiffies = jiffies;
+    }
+    *out = s->cached;
+    ret = 0;
 out:
-	mutex_unlock(&s->lock);
-	return ret;
+    mutex_unlock(&s->lock);
+    return ret;
 }
 ```
 
@@ -103,15 +103,15 @@ out:
 
 static int sensor_set_mode(struct sensor *s, u8 mode)
 {
-	guard(mutex)(&s->lock);                /* unlocked when the function returns */
-	if (mode > 3)
-		return -EINVAL;                    /* no goto needed */
-	return i2c_smbus_write_byte_data(s->client, 0x01, mode);
+    guard(mutex)(&s->lock);                /* unlocked when the function returns */
+    if (mode > 3)
+        return -EINVAL;                    /* no goto needed */
+    return i2c_smbus_write_byte_data(s->client, 0x01, mode);
 }
 
 /* or limit the scope: */
 scoped_guard(mutex, &s->lock) {
-	s->cached = 0;
+    s->cached = 0;
 }
 ```
 
@@ -134,7 +134,7 @@ DECLARE_COMPLETION_ONSTACK(done);       /* or init_completion(&d->done) */
 d->done_ptr = &done;
 start_dma(d);
 if (!wait_for_completion_timeout(&done, msecs_to_jiffies(100)))
-	return -ETIMEDOUT;
+    return -ETIMEDOUT;
 /* IRQ handler: complete(d->done_ptr); */
 ```
 

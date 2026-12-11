@@ -177,36 +177,36 @@ The program below runs as a `Type=notify` service with a software watchdog. It p
 
 static void read_line(const char *path, char *buf, size_t len)
 {
-	FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "r");
 
-	buf[0] = '\0';
-	if (f) {
-		if (fgets(buf, (int)len, f))
-			buf[strcspn(buf, "\n")] = '\0';
-		fclose(f);
-	}
+    buf[0] = '\0';
+    if (f) {
+        if (fgets(buf, (int)len, f))
+            buf[strcspn(buf, "\n")] = '\0';
+        fclose(f);
+    }
 }
 
 int main(void)
 {
-	char cg[512], path[640], mem[64];
-	uint64_t wd_usec = 0;
+    char cg[512], path[640], mem[64];
+    uint64_t wd_usec = 0;
 
-	read_line("/proc/self/cgroup", cg, sizeof(cg));      /* "0::/system.slice/cgview.service" */
-	snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.max", cg + 3);
-	read_line(path, mem, sizeof(mem));
-	printf("cgroup=%s memory.max=%s\n", cg + 3, mem);
-	fflush(stdout);
+    read_line("/proc/self/cgroup", cg, sizeof(cg));      /* "0::/system.slice/cgview.service" */
+    snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.max", cg + 3);
+    read_line(path, mem, sizeof(mem));
+    printf("cgroup=%s memory.max=%s\n", cg + 3, mem);
+    fflush(stdout);
 
-	sd_notifyf(0, "READY=1\nSTATUS=cgroup %s, memory.max %s", cg + 3, mem);
+    sd_notifyf(0, "READY=1\nSTATUS=cgroup %s, memory.max %s", cg + 3, mem);
 
-	int wd = sd_watchdog_enabled(0, &wd_usec);          /* >0 if WatchdogSec= is set */
-	for (;;) {
-		/* real work would go here */
-		if (wd > 0)
-			sd_notify(0, "WATCHDOG=1");
-		usleep(wd > 0 ? wd_usec / 2 : 1000000);
-	}
+    int wd = sd_watchdog_enabled(0, &wd_usec);          /* >0 if WatchdogSec= is set */
+    for (;;) {
+        /* real work would go here */
+        if (wd > 0)
+            sd_notify(0, "WATCHDOG=1");
+        usleep(wd > 0 ? wd_usec / 2 : 1000000);
+    }
 }
 ```
 

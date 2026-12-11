@@ -47,22 +47,22 @@ Key facts:
 
 static int demo_runtime_suspend(struct device *dev)
 {
-	struct demo *d = dev_get_drvdata(dev);
+    struct demo *d = dev_get_drvdata(dev);
 
-	d->saved_ctrl = readl(d->base + REG_CTRL);
-	clk_disable_unprepare(d->clk);
-	return 0;
+    d->saved_ctrl = readl(d->base + REG_CTRL);
+    clk_disable_unprepare(d->clk);
+    return 0;
 }
 
 static int demo_runtime_resume(struct device *dev)
 {
-	struct demo *d = dev_get_drvdata(dev);
-	int ret = clk_prepare_enable(d->clk);
+    struct demo *d = dev_get_drvdata(dev);
+    int ret = clk_prepare_enable(d->clk);
 
-	if (ret)
-		return ret;
-	writel(d->saved_ctrl, d->base + REG_CTRL);
-	return 0;
+    if (ret)
+        return ret;
+    writel(d->saved_ctrl, d->base + REG_CTRL);
+    return 0;
 }
 
 /* runtime PM callbacks + system sleep via pm_runtime_force_suspend/resume */
@@ -71,46 +71,46 @@ static DEFINE_RUNTIME_DEV_PM_OPS(demo_pm_ops, demo_runtime_suspend, demo_runtime
 /* I/O path: power up around every hardware access */
 static int demo_do_transfer(struct demo *d, const void *buf, size_t len)
 {
-	int ret = pm_runtime_resume_and_get(d->dev);    /* resumes synchronously; drops ref on error */
+    int ret = pm_runtime_resume_and_get(d->dev);    /* resumes synchronously; drops ref on error */
 
-	if (ret < 0)
-		return ret;
-	ret = demo_hw_xfer(d, buf, len);
-	pm_runtime_mark_last_busy(d->dev);
-	pm_runtime_put_autosuspend(d->dev);              /* suspend after delay if idle */
-	return ret;
+    if (ret < 0)
+        return ret;
+    ret = demo_hw_xfer(d, buf, len);
+    pm_runtime_mark_last_busy(d->dev);
+    pm_runtime_put_autosuspend(d->dev);              /* suspend after delay if idle */
+    return ret;
 }
 
 static int demo_probe(struct platform_device *pdev)
 {
-	struct device *dev = &pdev->dev;
-	struct demo *d;
-	int ret;
+    struct device *dev = &pdev->dev;
+    struct demo *d;
+    int ret;
 
-	/* ... allocate d, map registers, get clock (not enabled yet) ... */
+    /* ... allocate d, map registers, get clock (not enabled yet) ... */
 
-	ret = clk_prepare_enable(d->clk);               /* device active during probe */
-	if (ret)
-		return ret;
-	demo_hw_init(d);
+    ret = clk_prepare_enable(d->clk);               /* device active during probe */
+    if (ret)
+        return ret;
+    demo_hw_init(d);
 
-	pm_runtime_get_noresume(dev);                   /* hold a reference during probe */
-	pm_runtime_set_active(dev);                     /* tell core: it's powered now */
-	pm_runtime_set_autosuspend_delay(dev, 200);     /* ms */
-	pm_runtime_use_autosuspend(dev);
-	ret = devm_pm_runtime_enable(dev);              /* disables automatically on unbind */
-	if (ret) {
-		pm_runtime_put_noidle(dev);
-		return ret;
-	}
-	pm_runtime_mark_last_busy(dev);
-	pm_runtime_put_autosuspend(dev);                /* drop probe reference → may autosuspend */
-	return 0;
+    pm_runtime_get_noresume(dev);                   /* hold a reference during probe */
+    pm_runtime_set_active(dev);                     /* tell core: it's powered now */
+    pm_runtime_set_autosuspend_delay(dev, 200);     /* ms */
+    pm_runtime_use_autosuspend(dev);
+    ret = devm_pm_runtime_enable(dev);              /* disables automatically on unbind */
+    if (ret) {
+        pm_runtime_put_noidle(dev);
+        return ret;
+    }
+    pm_runtime_mark_last_busy(dev);
+    pm_runtime_put_autosuspend(dev);                /* drop probe reference → may autosuspend */
+    return 0;
 }
 
 static struct platform_driver demo_driver = {
-	.probe = demo_probe,
-	.driver = { .name = "demo", .pm = pm_ptr(&demo_pm_ops) },
+    .probe = demo_probe,
+    .driver = { .name = "demo", .pm = pm_ptr(&demo_pm_ops) },
 };
 ```
 

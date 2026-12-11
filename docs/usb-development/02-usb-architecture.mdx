@@ -234,43 +234,43 @@ A clean product design keeps applications on the class interfaces and D-Bus, and
 #include <linux/usb.h>
 
 static int usbwatch_notify(struct notifier_block *nb,
-			   unsigned long action, void *data)
+               unsigned long action, void *data)
 {
-	struct usb_device *udev;
+    struct usb_device *udev;
 
-	switch (action) {
-	case USB_DEVICE_ADD:
-		udev = data;
-		dev_info(&udev->dev, "added %04x:%04x speed=%s level=%d\n",
-			 le16_to_cpu(udev->descriptor.idVendor),
-			 le16_to_cpu(udev->descriptor.idProduct),
-			 usb_speed_string(udev->speed), udev->level);
-		break;
-	case USB_DEVICE_REMOVE:
-		udev = data;
-		dev_info(&udev->dev, "removed\n");
-		break;
-	case USB_BUS_ADD:
-	case USB_BUS_REMOVE:
-		/* data is a struct usb_bus * */
-		break;
-	}
-	return NOTIFY_OK;
+    switch (action) {
+    case USB_DEVICE_ADD:
+        udev = data;
+        dev_info(&udev->dev, "added %04x:%04x speed=%s level=%d\n",
+             le16_to_cpu(udev->descriptor.idVendor),
+             le16_to_cpu(udev->descriptor.idProduct),
+             usb_speed_string(udev->speed), udev->level);
+        break;
+    case USB_DEVICE_REMOVE:
+        udev = data;
+        dev_info(&udev->dev, "removed\n");
+        break;
+    case USB_BUS_ADD:
+    case USB_BUS_REMOVE:
+        /* data is a struct usb_bus * */
+        break;
+    }
+    return NOTIFY_OK;
 }
 
 static struct notifier_block usbwatch_nb = {
-	.notifier_call = usbwatch_notify,
+    .notifier_call = usbwatch_notify,
 };
 
 static int __init usbwatch_init(void)
 {
-	usb_register_notify(&usbwatch_nb);
-	return 0;
+    usb_register_notify(&usbwatch_nb);
+    return 0;
 }
 
 static void __exit usbwatch_exit(void)
 {
-	usb_unregister_notify(&usbwatch_nb);
+    usb_unregister_notify(&usbwatch_nb);
 }
 
 module_init(usbwatch_init);

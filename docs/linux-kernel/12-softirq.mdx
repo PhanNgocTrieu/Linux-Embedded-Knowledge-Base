@@ -87,21 +87,21 @@ Network drivers do not register softirqs themselves; they use **NAPI**, which sc
 ```c title="NAPI pattern in a network driver (simplified)"
 static irqreturn_t mynic_irq(int irq, void *data)
 {
-	struct mynic *p = data;
+    struct mynic *p = data;
 
-	mynic_disable_rx_irq(p);            /* stop further RX interrupts */
-	napi_schedule(&p->napi);            /* raise NET_RX_SOFTIRQ on this CPU */
-	return IRQ_HANDLED;
+    mynic_disable_rx_irq(p);            /* stop further RX interrupts */
+    napi_schedule(&p->napi);            /* raise NET_RX_SOFTIRQ on this CPU */
+    return IRQ_HANDLED;
 }
 
 static int mynic_poll(struct napi_struct *napi, int budget)   /* runs in softirq */
 {
-	struct mynic *p = container_of(napi, struct mynic, napi);
-	int done = mynic_rx(p, budget);     /* build skbs, napi_gro_receive() */
+    struct mynic *p = container_of(napi, struct mynic, napi);
+    int done = mynic_rx(p, budget);     /* build skbs, napi_gro_receive() */
 
-	if (done < budget && napi_complete_done(napi, done))
-		mynic_enable_rx_irq(p);         /* idle again: back to interrupt mode */
-	return done;
+    if (done < budget && napi_complete_done(napi, done))
+        mynic_enable_rx_irq(p);         /* idle again: back to interrupt mode */
+    return done;
 }
 ```
 

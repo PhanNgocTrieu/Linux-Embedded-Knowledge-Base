@@ -46,15 +46,15 @@ ret = usb_set_interface(udev, ifnum, 1);   /* sends SET_INTERFACE, updates intf-
 
 ```c title="usb_device_id tables"
 static const struct usb_device_id demo_ids[] = {
-	/* exact product */
-	{ USB_DEVICE(0x1d6b, 0x0104) },
-	/* product + only interface class/subclass/protocol */
-	{ USB_DEVICE_AND_INTERFACE_INFO(0x0bda, 0x8153, USB_CLASS_VENDOR_SPEC, 0xff, 0) },
-	/* any device with a CDC NCM control interface */
-	{ USB_INTERFACE_INFO(USB_CLASS_COMM, USB_CDC_SUBCLASS_NCM, USB_CDC_PROTO_NONE) },
-	/* specific interface number of a vendor device */
-	{ USB_DEVICE_INTERFACE_NUMBER(0x2c7c, 0x0125, 4) },
-	{ }
+    /* exact product */
+    { USB_DEVICE(0x1d6b, 0x0104) },
+    /* product + only interface class/subclass/protocol */
+    { USB_DEVICE_AND_INTERFACE_INFO(0x0bda, 0x8153, USB_CLASS_VENDOR_SPEC, 0xff, 0) },
+    /* any device with a CDC NCM control interface */
+    { USB_INTERFACE_INFO(USB_CLASS_COMM, USB_CDC_SUBCLASS_NCM, USB_CDC_PROTO_NONE) },
+    /* specific interface number of a vendor device */
+    { USB_DEVICE_INTERFACE_NUMBER(0x2c7c, 0x0125, 4) },
+    { }
 };
 MODULE_DEVICE_TABLE(usb, demo_ids);
 ```
@@ -68,19 +68,19 @@ Functions like CDC NCM (control + data interface) or UVC have one driver bound t
 ```c
 static int demo_probe(struct usb_interface *intf, const struct usb_device_id *id)
 {
-	struct usb_device *udev = interface_to_usbdev(intf);
-	struct usb_interface *data_intf;
-	int ret;
+    struct usb_device *udev = interface_to_usbdev(intf);
+    struct usb_interface *data_intf;
+    int ret;
 
-	/* the CDC Union descriptor tells which interface is the data interface */
-	data_intf = usb_ifnum_to_if(udev, demo_parse_union(intf));
-	if (!data_intf)
-		return -ENODEV;
-	ret = usb_driver_claim_interface(&demo_driver, data_intf, demo_priv);
-	if (ret)
-		return ret;
-	/* ... */
-	return 0;
+    /* the CDC Union descriptor tells which interface is the data interface */
+    data_intf = usb_ifnum_to_if(udev, demo_parse_union(intf));
+    if (!data_intf)
+        return -ENODEV;
+    ret = usb_driver_claim_interface(&demo_driver, data_intf, demo_priv);
+    if (ret)
+        return ret;
+    /* ... */
+    return 0;
 }
 /* disconnect: usb_driver_release_interface(&demo_driver, data_intf); */
 ```

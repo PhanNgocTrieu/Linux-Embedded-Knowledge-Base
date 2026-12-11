@@ -71,23 +71,23 @@ static atomic_t events = ATOMIC_INIT(0);
 
 static int demo_stats_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "events: %d\n", atomic_read(&events));
-	seq_puts(m, "state: running\n");
-	return 0;
+    seq_printf(m, "events: %d\n", atomic_read(&events));
+    seq_puts(m, "state: running\n");
+    return 0;
 }
 
 static struct proc_dir_entry *entry;
 
 static int __init demo_proc_init(void)
 {
-	/* proc_create_single() wraps single_open + seq_file for a one-shot show() */
-	entry = proc_create_single("demo_stats", 0444, NULL, demo_stats_show);
-	return entry ? 0 : -ENOMEM;
+    /* proc_create_single() wraps single_open + seq_file for a one-shot show() */
+    entry = proc_create_single("demo_stats", 0444, NULL, demo_stats_show);
+    return entry ? 0 : -ENOMEM;
 }
 
 static void __exit demo_proc_exit(void)
 {
-	proc_remove(entry);
+    proc_remove(entry);
 }
 
 module_init(demo_proc_init);
@@ -102,11 +102,11 @@ Since Linux 5.6 procfs files use `struct proc_ops` (with `proc_open`, `proc_read
 For a writable entry with custom handlers:
 ```c
 static const struct proc_ops demo_ops = {
-	.proc_open    = demo_open,          /* typically single_open(file, show, data) */
-	.proc_read    = seq_read,
-	.proc_write   = demo_write,
-	.proc_lseek   = seq_lseek,
-	.proc_release = single_release,
+    .proc_open    = demo_open,          /* typically single_open(file, show, data) */
+    .proc_read    = seq_read,
+    .proc_write   = demo_write,
+    .proc_lseek   = seq_lseek,
+    .proc_release = single_release,
 };
 proc_create("demo_ctl", 0644, NULL, &demo_ops);
 ```
@@ -134,8 +134,8 @@ cat /proc/self/status | head
 #include <linux/slab.h>
 
 struct demo_item {
-	struct list_head node;
-	int id;
+    struct list_head node;
+    int id;
 };
 
 static LIST_HEAD(items);
@@ -143,69 +143,69 @@ static DEFINE_MUTEX(items_lock);
 
 static void *demo_start(struct seq_file *m, loff_t *pos)
 {
-	mutex_lock(&items_lock);
-	return seq_list_start_head(&items, *pos);   /* position 0 = header line */
+    mutex_lock(&items_lock);
+    return seq_list_start_head(&items, *pos);   /* position 0 = header line */
 }
 
 static void *demo_next(struct seq_file *m, void *v, loff_t *pos)
 {
-	return seq_list_next(v, &items, pos);
+    return seq_list_next(v, &items, pos);
 }
 
 static void demo_stop(struct seq_file *m, void *v)
 {
-	mutex_unlock(&items_lock);
+    mutex_unlock(&items_lock);
 }
 
 static int demo_show(struct seq_file *m, void *v)
 {
-	if (v == &items) {
-		seq_puts(m, "id\n");
-		return 0;
-	}
-	seq_printf(m, "%d\n", list_entry(v, struct demo_item, node)->id);
-	return 0;
+    if (v == &items) {
+        seq_puts(m, "id\n");
+        return 0;
+    }
+    seq_printf(m, "%d\n", list_entry(v, struct demo_item, node)->id);
+    return 0;
 }
 
 static const struct seq_operations demo_seq_ops = {
-	.start = demo_start,
-	.next  = demo_next,
-	.stop  = demo_stop,
-	.show  = demo_show,
+    .start = demo_start,
+    .next  = demo_next,
+    .stop  = demo_stop,
+    .show  = demo_show,
 };
 
 static struct proc_dir_entry *dir;
 
 static int __init demo_list_init(void)
 {
-	int i;
+    int i;
 
-	for (i = 0; i < 3; i++) {
-		struct demo_item *it = kzalloc(sizeof(*it), GFP_KERNEL);
+    for (i = 0; i < 3; i++) {
+        struct demo_item *it = kzalloc(sizeof(*it), GFP_KERNEL);
 
-		if (!it)
-			break;
-		it->id = i;
-		list_add_tail(&it->node, &items);
-	}
-	dir = proc_mkdir("demo", NULL);                       /* /proc/demo/ */
-	if (!dir || !proc_create_seq("items", 0444, dir, &demo_seq_ops))
-		goto err;
-	return 0;
+        if (!it)
+            break;
+        it->id = i;
+        list_add_tail(&it->node, &items);
+    }
+    dir = proc_mkdir("demo", NULL);                       /* /proc/demo/ */
+    if (!dir || !proc_create_seq("items", 0444, dir, &demo_seq_ops))
+        goto err;
+    return 0;
 err:
-	proc_remove(dir);
-	return -ENOMEM;
+    proc_remove(dir);
+    return -ENOMEM;
 }
 
 static void __exit demo_list_exit(void)
 {
-	struct demo_item *it, *tmp;
+    struct demo_item *it, *tmp;
 
-	proc_remove(dir);                                     /* removes the whole subtree */
-	list_for_each_entry_safe(it, tmp, &items, node) {
-		list_del(&it->node);
-		kfree(it);
-	}
+    proc_remove(dir);                                     /* removes the whole subtree */
+    list_for_each_entry_safe(it, tmp, &items, node) {
+        list_del(&it->node);
+        kfree(it);
+    }
 }
 
 module_init(demo_list_init);

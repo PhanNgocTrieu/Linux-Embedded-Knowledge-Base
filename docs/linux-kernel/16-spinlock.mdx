@@ -65,42 +65,42 @@ A spinlock alone protects against **other CPUs**. On the **same CPU**, an interr
 #include <linux/wait.h>
 
 struct uart_demo {
-	spinlock_t lock;
-	DECLARE_KFIFO(rx, u8, 256);
-	wait_queue_head_t rx_wait;
-	void __iomem *base;
+    spinlock_t lock;
+    DECLARE_KFIFO(rx, u8, 256);
+    wait_queue_head_t rx_wait;
+    void __iomem *base;
 };
 
 static irqreturn_t uart_demo_irq(int irq, void *data)
 {
-	struct uart_demo *u = data;
-	u8 c = readb(u->base + 0x00);
+    struct uart_demo *u = data;
+    u8 c = readb(u->base + 0x00);
 
-	spin_lock(&u->lock);                  /* IRQs already off for this handler */
-	kfifo_put(&u->rx, c);
-	spin_unlock(&u->lock);
-	wake_up_interruptible(&u->rx_wait);
-	return IRQ_HANDLED;
+    spin_lock(&u->lock);                  /* IRQs already off for this handler */
+    kfifo_put(&u->rx, c);
+    spin_unlock(&u->lock);
+    wake_up_interruptible(&u->rx_wait);
+    return IRQ_HANDLED;
 }
 
 static ssize_t uart_demo_read(struct file *f, char __user *buf, size_t len, loff_t *off)
 {
-	struct uart_demo *u = f->private_data;
-	u8 tmp[64];
-	unsigned long flags;
-	unsigned int n;
+    struct uart_demo *u = f->private_data;
+    u8 tmp[64];
+    unsigned long flags;
+    unsigned int n;
 
-	if (wait_event_interruptible(u->rx_wait, !kfifo_is_empty(&u->rx)))
-		return -ERESTARTSYS;
+    if (wait_event_interruptible(u->rx_wait, !kfifo_is_empty(&u->rx)))
+        return -ERESTARTSYS;
 
-	spin_lock_irqsave(&u->lock, flags);   /* block the IRQ handler on this CPU */
-	n = kfifo_out(&u->rx, tmp, min(len, sizeof(tmp)));
-	spin_unlock_irqrestore(&u->lock, flags);
+    spin_lock_irqsave(&u->lock, flags);   /* block the IRQ handler on this CPU */
+    n = kfifo_out(&u->rx, tmp, min(len, sizeof(tmp)));
+    spin_unlock_irqrestore(&u->lock, flags);
 
-	/* copy_to_user may sleep (page fault) → must be OUTSIDE the spinlock */
-	if (copy_to_user(buf, tmp, n))
-		return -EFAULT;
-	return n;
+    /* copy_to_user may sleep (page fault) → must be OUTSIDE the spinlock */
+    if (copy_to_user(buf, tmp, n))
+        return -EFAULT;
+    return n;
 }
 /* init: spin_lock_init(&u->lock); INIT_KFIFO(u->rx); init_waitqueue_head(&u->rx_wait); */
 ```

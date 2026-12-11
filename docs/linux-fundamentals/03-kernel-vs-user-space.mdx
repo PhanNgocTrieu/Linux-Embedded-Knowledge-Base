@@ -115,16 +115,16 @@ A user pointer passed to the kernel cannot be trusted: it may be `NULL`, point i
 static ssize_t demo_write(struct file *file, const char __user *ubuf,
                           size_t len, loff_t *ppos)
 {
-	char kbuf[64];
+    char kbuf[64];
 
-	if (len >= sizeof(kbuf))
-		return -EINVAL;
-	/* Returns the number of bytes NOT copied: 0 means success. */
-	if (copy_from_user(kbuf, ubuf, len))
-		return -EFAULT;
-	kbuf[len] = '\0';
-	pr_info("demo: user wrote '%s'\n", kbuf);
-	return len;
+    if (len >= sizeof(kbuf))
+        return -EINVAL;
+    /* Returns the number of bytes NOT copied: 0 means success. */
+    if (copy_from_user(kbuf, ubuf, len))
+        return -EFAULT;
+    kbuf[len] = '\0';
+    pr_info("demo: user wrote '%s'\n", kbuf);
+    return len;
 }
 ```
 
@@ -168,10 +168,10 @@ Write a small program that writes to a kernel address and observe the result:
 #include <stdio.h>
 int main(void)
 {
-	volatile unsigned long *p = (unsigned long *)0xffff000000000000UL;
-	printf("about to touch kernel space...\n");
-	*p = 42;            /* MMU fault: user mode cannot access kernel mappings */
-	return 0;
+    volatile unsigned long *p = (unsigned long *)0xffff000000000000UL;
+    printf("about to touch kernel space...\n");
+    *p = 42;            /* MMU fault: user mode cannot access kernel mappings */
+    return 0;
 }
 ```
 

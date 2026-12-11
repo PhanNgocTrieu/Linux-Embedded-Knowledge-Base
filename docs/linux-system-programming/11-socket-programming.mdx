@@ -70,27 +70,27 @@ The **listening socket** only accepts connections; each `accept()` returns a **n
 
 int main(void)
 {
-	struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE };
-	struct addrinfo *res;
-	int rc = getaddrinfo(NULL, "5000", &hints, &res);
-	if (rc) { fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(rc)); return 1; }
+    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE };
+    struct addrinfo *res;
+    int rc = getaddrinfo(NULL, "5000", &hints, &res);
+    if (rc) { fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(rc)); return 1; }
 
-	int ls = socket(res->ai_family, res->ai_socktype | SOCK_CLOEXEC, res->ai_protocol);
-	int one = 1;
-	setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));  /* restart without waiting for TIME_WAIT */
-	if (bind(ls, res->ai_addr, res->ai_addrlen) < 0 || listen(ls, 16) < 0) { perror("bind/listen"); return 1; }
-	freeaddrinfo(res);
+    int ls = socket(res->ai_family, res->ai_socktype | SOCK_CLOEXEC, res->ai_protocol);
+    int one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));  /* restart without waiting for TIME_WAIT */
+    if (bind(ls, res->ai_addr, res->ai_addrlen) < 0 || listen(ls, 16) < 0) { perror("bind/listen"); return 1; }
+    freeaddrinfo(res);
 
-	for (;;) {
-		int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
-		if (c < 0) { perror("accept4"); continue; }
-		char buf[1024];
-		ssize_t n;
-		while ((n = recv(c, buf, sizeof(buf), 0)) > 0)
-			if (send(c, buf, n, MSG_NOSIGNAL) < 0)    /* no SIGPIPE on broken connection */
-				break;
-		close(c);
-	}
+    for (;;) {
+        int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
+        if (c < 0) { perror("accept4"); continue; }
+        char buf[1024];
+        ssize_t n;
+        while ((n = recv(c, buf, sizeof(buf), 0)) > 0)
+            if (send(c, buf, n, MSG_NOSIGNAL) < 0)    /* no SIGPIPE on broken connection */
+                break;
+        close(c);
+    }
 }
 ```
 
@@ -99,10 +99,10 @@ struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, 
 getaddrinfo("192.168.7.2", "5000", &hints, &res);
 int s = -1;
 for (rp = res; rp; rp = rp->ai_next) {          /* try each address (IPv6, IPv4…) */
-	s = socket(rp->ai_family, rp->ai_socktype | SOCK_CLOEXEC, rp->ai_protocol);
-	if (s >= 0 && connect(s, rp->ai_addr, rp->ai_addrlen) == 0) break;
-	if (s >= 0) close(s);
-	s = -1;
+    s = socket(rp->ai_family, rp->ai_socktype | SOCK_CLOEXEC, rp->ai_protocol);
+    if (s >= 0 && connect(s, rp->ai_addr, rp->ai_addrlen) == 0) break;
+    if (s >= 0) close(s);
+    s = -1;
 }
 freeaddrinfo(res);
 send(s, "ping", 4, MSG_NOSIGNAL);
@@ -134,19 +134,19 @@ Each datagram is delivered whole or not at all; there is no ordering or retransm
 
 int send_fd(int sock, int fd_to_send)
 {
-	char dummy = 'F';
-	struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
-	union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
-	struct msghdr msg = {
-		.msg_iov = &iov, .msg_iovlen = 1,
-		.msg_control = u.buf, .msg_controllen = sizeof(u.buf),
-	};
-	struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-	c->cmsg_level = SOL_SOCKET;
-	c->cmsg_type = SCM_RIGHTS;
-	c->cmsg_len = CMSG_LEN(sizeof(int));
-	memcpy(CMSG_DATA(c), &fd_to_send, sizeof(int));
-	return sendmsg(sock, &msg, 0) == 1 ? 0 : -1;
+    char dummy = 'F';
+    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
+    union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
+    struct msghdr msg = {
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = u.buf, .msg_controllen = sizeof(u.buf),
+    };
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd_to_send, sizeof(int));
+    return sendmsg(sock, &msg, 0) == 1 ? 0 : -1;
 }
 ```
 

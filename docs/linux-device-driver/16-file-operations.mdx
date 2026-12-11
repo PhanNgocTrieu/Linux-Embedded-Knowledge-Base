@@ -64,19 +64,19 @@ struct demo_file { struct demo_dev *dev; u32 read_mode; /* per open() */ };
 
 static int demo_open(struct inode *inode, struct file *file)
 {
-	struct demo_file *df = kzalloc(sizeof(*df), GFP_KERNEL);
+    struct demo_file *df = kzalloc(sizeof(*df), GFP_KERNEL);
 
-	if (!df)
-		return -ENOMEM;
-	df->dev = container_of(inode->i_cdev, struct demo_dev, cdev);
-	file->private_data = df;
-	return 0;
+    if (!df)
+        return -ENOMEM;
+    df->dev = container_of(inode->i_cdev, struct demo_dev, cdev);
+    file->private_data = df;
+    return 0;
 }
 
 static int demo_release(struct inode *inode, struct file *file)
 {
-	kfree(file->private_data);
-	return 0;
+    kfree(file->private_data);
+    return 0;
 }
 ```
 
@@ -85,9 +85,9 @@ static int demo_release(struct inode *inode, struct file *file)
 ```c
 static ssize_t demo_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
-	struct demo_file *df = file->private_data;
-	/* simple_read_from_buffer handles bounds, *ppos and copy_to_user */
-	return simple_read_from_buffer(buf, count, ppos, df->dev->buffer, df->dev->buf_len);
+    struct demo_file *df = file->private_data;
+    /* simple_read_from_buffer handles bounds, *ppos and copy_to_user */
+    return simple_read_from_buffer(buf, count, ppos, df->dev->buffer, df->dev->buf_len);
 }
 ```
 
@@ -100,13 +100,13 @@ Exposing a device buffer lets user space access data without copies (frame buffe
 ```c title="mmap of a coherent DMA buffer"
 static int demo_mmap(struct file *file, struct vm_area_struct *vma)
 {
-	struct demo_dev *d = ((struct demo_file *)file->private_data)->dev;
-	size_t size = vma->vm_end - vma->vm_start;
+    struct demo_dev *d = ((struct demo_file *)file->private_data)->dev;
+    size_t size = vma->vm_end - vma->vm_start;
 
-	if (vma->vm_pgoff || size > d->dma_size)       /* only offset 0, within buffer */
-		return -EINVAL;
-	/* handles cache attributes correctly for coherent DMA memory */
-	return dma_mmap_coherent(d->dev, vma, d->dma_cpu, d->dma_handle, size);
+    if (vma->vm_pgoff || size > d->dma_size)       /* only offset 0, within buffer */
+        return -EINVAL;
+    /* handles cache attributes correctly for coherent DMA memory */
+    return dma_mmap_coherent(d->dev, vma, d->dma_cpu, d->dma_handle, size);
 }
 ```
 

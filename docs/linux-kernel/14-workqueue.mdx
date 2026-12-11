@@ -104,91 +104,91 @@ A work item is **non-reentrant**: the same work item never runs concurrently on 
 #include <linux/workqueue.h>
 
 struct cable_det {
-	struct device *dev;
-	struct gpio_desc *id_gpio;          /* USB ID pin: low = host (OTG cable) */
-	struct usb_role_switch *role_sw;    /* consumer handle to the controller's role switch */
-	struct delayed_work det_work;
-	struct workqueue_struct *wq;
+    struct device *dev;
+    struct gpio_desc *id_gpio;          /* USB ID pin: low = host (OTG cable) */
+    struct usb_role_switch *role_sw;    /* consumer handle to the controller's role switch */
+    struct delayed_work det_work;
+    struct workqueue_struct *wq;
 };
 
 /* Process context: may sleep (gpiod_get_value_cansleep, role switch locks) */
 static void cable_det_work(struct work_struct *work)
 {
-	struct cable_det *cd = container_of(to_delayed_work(work), struct cable_det, det_work);
-	int id = gpiod_get_value_cansleep(cd->id_gpio);
-	enum usb_role role = id ? USB_ROLE_DEVICE : USB_ROLE_HOST;
-	int ret;
+    struct cable_det *cd = container_of(to_delayed_work(work), struct cable_det, det_work);
+    int id = gpiod_get_value_cansleep(cd->id_gpio);
+    enum usb_role role = id ? USB_ROLE_DEVICE : USB_ROLE_HOST;
+    int ret;
 
-	ret = usb_role_switch_set_role(cd->role_sw, role);
-	if (ret)
-		dev_err(cd->dev, "failed to set role %s: %d\n", usb_role_string(role), ret);
-	else
-		dev_info(cd->dev, "role -> %s\n", usb_role_string(role));
+    ret = usb_role_switch_set_role(cd->role_sw, role);
+    if (ret)
+        dev_err(cd->dev, "failed to set role %s: %d\n", usb_role_string(role), ret);
+    else
+        dev_info(cd->dev, "role -> %s\n", usb_role_string(role));
 }
 
 /* Hard IRQ: just (re)start a 30 ms debounce timer */
 static irqreturn_t cable_det_irq(int irq, void *data)
 {
-	struct cable_det *cd = data;
+    struct cable_det *cd = data;
 
-	mod_delayed_work(cd->wq, &cd->det_work, msecs_to_jiffies(30));
-	return IRQ_HANDLED;
+    mod_delayed_work(cd->wq, &cd->det_work, msecs_to_jiffies(30));
+    return IRQ_HANDLED;
 }
 
 static void cable_det_cleanup(void *data)
 {
-	struct cable_det *cd = data;
+    struct cable_det *cd = data;
 
-	cancel_delayed_work_sync(&cd->det_work);  /* IRQ already freed (devm order) */
-	destroy_workqueue(cd->wq);
-	usb_role_switch_put(cd->role_sw);
+    cancel_delayed_work_sync(&cd->det_work);  /* IRQ already freed (devm order) */
+    destroy_workqueue(cd->wq);
+    usb_role_switch_put(cd->role_sw);
 }
 
 static int cable_det_probe(struct platform_device *pdev)
 {
-	struct device *dev = &pdev->dev;
-	struct cable_det *cd;
-	int irq, ret;
+    struct device *dev = &pdev->dev;
+    struct cable_det *cd;
+    int irq, ret;
 
-	cd = devm_kzalloc(dev, sizeof(*cd), GFP_KERNEL);
-	if (!cd)
-		return -ENOMEM;
-	cd->dev = dev;
+    cd = devm_kzalloc(dev, sizeof(*cd), GFP_KERNEL);
+    if (!cd)
+        return -ENOMEM;
+    cd->dev = dev;
 
-	cd->id_gpio = devm_gpiod_get(dev, "id", GPIOD_IN);
-	if (IS_ERR(cd->id_gpio))
-		return dev_err_probe(dev, PTR_ERR(cd->id_gpio), "no id gpio\n");
+    cd->id_gpio = devm_gpiod_get(dev, "id", GPIOD_IN);
+    if (IS_ERR(cd->id_gpio))
+        return dev_err_probe(dev, PTR_ERR(cd->id_gpio), "no id gpio\n");
 
-	/* ERR_PTR(-EPROBE_DEFER) if the switch exists in DT but is not registered yet */
-	cd->role_sw = usb_role_switch_get(dev);
-	if (IS_ERR(cd->role_sw))
-		return dev_err_probe(dev, PTR_ERR(cd->role_sw), "no role switch\n");
-	if (!cd->role_sw)        /* NULL: no connection described in firmware (DT/ACPI) */
-		return dev_err_probe(dev, -ENODEV, "no usb-role-switch connection\n");
+    /* ERR_PTR(-EPROBE_DEFER) if the switch exists in DT but is not registered yet */
+    cd->role_sw = usb_role_switch_get(dev);
+    if (IS_ERR(cd->role_sw))
+        return dev_err_probe(dev, PTR_ERR(cd->role_sw), "no role switch\n");
+    if (!cd->role_sw)        /* NULL: no connection described in firmware (DT/ACPI) */
+        return dev_err_probe(dev, -ENODEV, "no usb-role-switch connection\n");
 
-	cd->wq = alloc_ordered_workqueue("cable-det", WQ_FREEZABLE);
-	if (!cd->wq) {
-		usb_role_switch_put(cd->role_sw);
-		return -ENOMEM;
-	}
-	INIT_DELAYED_WORK(&cd->det_work, cable_det_work);
+    cd->wq = alloc_ordered_workqueue("cable-det", WQ_FREEZABLE);
+    if (!cd->wq) {
+        usb_role_switch_put(cd->role_sw);
+        return -ENOMEM;
+    }
+    INIT_DELAYED_WORK(&cd->det_work, cable_det_work);
 
-	/* registered before the IRQ, so it runs after the IRQ is freed on unbind */
-	ret = devm_add_action_or_reset(dev, cable_det_cleanup, cd);
-	if (ret)
-		return ret;
+    /* registered before the IRQ, so it runs after the IRQ is freed on unbind */
+    ret = devm_add_action_or_reset(dev, cable_det_cleanup, cd);
+    if (ret)
+        return ret;
 
-	irq = gpiod_to_irq(cd->id_gpio);
-	if (irq < 0)
-		return irq;
-	ret = devm_request_irq(dev, irq, cable_det_irq,
-			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
-			       "usb-id", cd);
-	if (ret)
-		return ret;
+    irq = gpiod_to_irq(cd->id_gpio);
+    if (irq < 0)
+        return irq;
+    ret = devm_request_irq(dev, irq, cable_det_irq,
+                   IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+                   "usb-id", cd);
+    if (ret)
+        return ret;
 
-	queue_delayed_work(cd->wq, &cd->det_work, 0);   /* evaluate initial state */
-	return 0;
+    queue_delayed_work(cd->wq, &cd->det_work, 0);   /* evaluate initial state */
+    return 0;
 }
 ```
 

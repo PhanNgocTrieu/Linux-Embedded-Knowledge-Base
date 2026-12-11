@@ -135,35 +135,35 @@ flowchart LR
 #include <linux/platform_device.h>
 
 struct skel_priv {
-	void __iomem *base;
+    void __iomem *base;
 };
 
 static int skel_probe(struct platform_device *pdev)
 {
-	struct skel_priv *priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+    struct skel_priv *priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
 
-	if (!priv)
-		return -ENOMEM;
-	priv->base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(priv->base))
-		return PTR_ERR(priv->base);
-	platform_set_drvdata(pdev, priv);          /* retrieve later with platform_get_drvdata() */
-	dev_info(&pdev->dev, "bound\n");
-	return 0;
+    if (!priv)
+        return -ENOMEM;
+    priv->base = devm_platform_ioremap_resource(pdev, 0);
+    if (IS_ERR(priv->base))
+        return PTR_ERR(priv->base);
+    platform_set_drvdata(pdev, priv);          /* retrieve later with platform_get_drvdata() */
+    dev_info(&pdev->dev, "bound\n");
+    return 0;
 }
 
 static const struct of_device_id skel_of_match[] = {
-	{ .compatible = "demo,skeleton" },
-	{ /* sentinel */ }
+    { .compatible = "demo,skeleton" },
+    { /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, skel_of_match);        /* enables autoloading via modalias */
 
 static struct platform_driver skel_driver = {
-	.probe = skel_probe,
-	.driver = {
-		.name = "skeleton",
-		.of_match_table = skel_of_match,
-	},
+    .probe = skel_probe,
+    .driver = {
+        .name = "skeleton",
+        .of_match_table = skel_of_match,
+    },
 };
 module_platform_driver(skel_driver);           /* generates init/exit that (un)register */
 

@@ -82,28 +82,28 @@ Every USB device has a node `/dev/bus/usb/BBB/DDD` (bus, device number). Through
 
 int main(void)
 {
-	libusb_context *ctx;
-	libusb_device_handle *h;
-	struct libusb_device_descriptor dd;
-	unsigned char s[256];
+    libusb_context *ctx;
+    libusb_device_handle *h;
+    struct libusb_device_descriptor dd;
+    unsigned char s[256];
 
-	if (libusb_init_context(&ctx, NULL, 0) < 0)      /* libusb >= 1.0.27; older: libusb_init(&ctx) */
-		return 1;
-	h = libusb_open_device_with_vid_pid(ctx, 0x1d6b, 0x0104);
-	if (!h) {
-		fprintf(stderr, "device not found or no permission\n");
-		return 1;
-	}
-	libusb_get_device_descriptor(libusb_get_device(h), &dd);
-	if (dd.iSerialNumber &&
-	    libusb_get_string_descriptor_ascii(h, dd.iSerialNumber, s, sizeof(s)) > 0)
-		printf("serial: %s\n", s);
+    if (libusb_init_context(&ctx, NULL, 0) < 0)      /* libusb >= 1.0.27; older: libusb_init(&ctx) */
+        return 1;
+    h = libusb_open_device_with_vid_pid(ctx, 0x1d6b, 0x0104);
+    if (!h) {
+        fprintf(stderr, "device not found or no permission\n");
+        return 1;
+    }
+    libusb_get_device_descriptor(libusb_get_device(h), &dd);
+    if (dd.iSerialNumber &&
+        libusb_get_string_descriptor_ascii(h, dd.iSerialNumber, s, sizeof(s)) > 0)
+        printf("serial: %s\n", s);
 
-	/* For bulk I/O: libusb_set_auto_detach_kernel_driver(h, 1);
-	 * libusb_claim_interface(h, 0); libusb_bulk_transfer(h, 0x81, buf, len, &got, 1000); */
-	libusb_close(h);
-	libusb_exit(ctx);
-	return 0;
+    /* For bulk I/O: libusb_set_auto_detach_kernel_driver(h, 1);
+     * libusb_claim_interface(h, 0); libusb_bulk_transfer(h, 0x81, buf, len, &got, 1000); */
+    libusb_close(h);
+    libusb_exit(ctx);
+    return 0;
 }
 ```
 

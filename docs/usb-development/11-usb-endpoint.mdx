@@ -64,8 +64,8 @@ A device stalls an endpoint on errors (e.g. Mass Storage on a failed command). T
 
 ```c title="Host driver"
 if (urb->status == -EPIPE) {
-	/* from process context (e.g. a work item), not from the completion handler */
-	usb_clear_halt(udev, usb_rcvbulkpipe(udev, ep_in_addr));
+    /* from process context (e.g. a work item), not from the completion handler */
+    usb_clear_halt(udev, usb_rcvbulkpipe(udev, ep_in_addr));
 }
 ```
 
@@ -84,7 +84,7 @@ struct usb_endpoint_descriptor *in, *out;
 int ret = usb_find_common_endpoints(intf->cur_altsetting, &in, &out, NULL, NULL);
 
 if (ret)
-	return ret;
+    return ret;
 priv->in_pipe = usb_rcvbulkpipe(udev, usb_endpoint_num(in));
 priv->out_pipe = usb_sndbulkpipe(udev, usb_endpoint_num(out));
 priv->in_maxp = usb_endpoint_maxp(in);

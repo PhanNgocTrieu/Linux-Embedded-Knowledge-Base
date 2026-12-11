@@ -84,50 +84,50 @@ Between `dma_map_*()` and `dma_unmap_*()` (or `dma_sync_*_for_cpu()`), the buffe
 #include <linux/dma-mapping.h>
 
 struct desc {                       /* hardware descriptor format (device-defined) */
-	__le64 addr;
-	__le32 len;
-	__le32 flags;
+    __le64 addr;
+    __le32 len;
+    __le32 flags;
 };
 
 struct demo_dma {
-	struct device *dev;
-	struct desc *ring;              /* CPU address of coherent ring */
-	dma_addr_t ring_dma;            /* device address of ring */
-	void __iomem *regs;
+    struct device *dev;
+    struct desc *ring;              /* CPU address of coherent ring */
+    dma_addr_t ring_dma;            /* device address of ring */
+    void __iomem *regs;
 };
 
 static int demo_dma_init(struct demo_dma *d)
 {
-	int ret;
+    int ret;
 
-	/* 1. Tell the core what the device can address (here: 32 bits) */
-	ret = dma_set_mask_and_coherent(d->dev, DMA_BIT_MASK(32));
-	if (ret)
-		return ret;
+    /* 1. Tell the core what the device can address (here: 32 bits) */
+    ret = dma_set_mask_and_coherent(d->dev, DMA_BIT_MASK(32));
+    if (ret)
+        return ret;
 
-	/* 2. Coherent memory for the descriptor ring (freed automatically with devm) */
-	d->ring = dmam_alloc_coherent(d->dev, 64 * sizeof(struct desc), &d->ring_dma, GFP_KERNEL);
-	if (!d->ring)
-		return -ENOMEM;
-	writel(lower_32_bits(d->ring_dma), d->regs + 0x10);   /* program ring base */
-	return 0;
+    /* 2. Coherent memory for the descriptor ring (freed automatically with devm) */
+    d->ring = dmam_alloc_coherent(d->dev, 64 * sizeof(struct desc), &d->ring_dma, GFP_KERNEL);
+    if (!d->ring)
+        return -ENOMEM;
+    writel(lower_32_bits(d->ring_dma), d->regs + 0x10);   /* program ring base */
+    return 0;
 }
 
 static int demo_dma_send(struct demo_dma *d, void *buf, size_t len, int idx)
 {
-	/* 3. Streaming mapping of a data buffer (kmalloc memory, NOT stack/vmalloc) */
-	dma_addr_t a = dma_map_single(d->dev, buf, len, DMA_TO_DEVICE);
+    /* 3. Streaming mapping of a data buffer (kmalloc memory, NOT stack/vmalloc) */
+    dma_addr_t a = dma_map_single(d->dev, buf, len, DMA_TO_DEVICE);
 
-	if (dma_mapping_error(d->dev, a))
-		return -ENOMEM;
+    if (dma_mapping_error(d->dev, a))
+        return -ENOMEM;
 
-	d->ring[idx].addr = cpu_to_le64(a);
-	d->ring[idx].len = cpu_to_le32(len);
-	dma_wmb();                                  /* descriptor fields before OWN flag */
-	d->ring[idx].flags = cpu_to_le32(BIT(31));  /* OWN: hand to device */
-	writel(idx, d->regs + 0x20);                /* doorbell (writel includes a barrier) */
-	return 0;
-	/* on completion IRQ: dma_unmap_single(d->dev, a, len, DMA_TO_DEVICE); */
+    d->ring[idx].addr = cpu_to_le64(a);
+    d->ring[idx].len = cpu_to_le32(len);
+    dma_wmb();                                  /* descriptor fields before OWN flag */
+    d->ring[idx].flags = cpu_to_le32(BIT(31));  /* OWN: hand to device */
+    writel(idx, d->regs + 0x20);                /* doorbell (writel includes a barrier) */
+    return 0;
+    /* on completion IRQ: dma_unmap_single(d->dev, a, len, DMA_TO_DEVICE); */
 }
 ```
 

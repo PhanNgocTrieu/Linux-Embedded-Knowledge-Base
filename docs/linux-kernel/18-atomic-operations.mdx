@@ -55,7 +55,7 @@ struct session { refcount_t ref; /* ... */ };
 refcount_set(&s->ref, 1);
 refcount_inc(&s->ref);                          /* WARNs and saturates instead of overflowing */
 if (refcount_dec_and_test(&s->ref))
-	kfree(s);
+    kfree(s);
 ```
 Use `refcount_t` rather than `atomic_t` for object lifetimes: it detects overflow and use-after-free style increments from zero, turning potential exploits into warnings. For embedded objects in the device model, `kref` wraps `refcount_t`.
 
@@ -101,25 +101,25 @@ On Arm64 these map to instructions such as `LDAR` (load-acquire), `STLR` (store-
 
 ```c
 struct mailbox {
-	u32 payload[16];
-	int ready;           /* 0 = empty, 1 = full */
+    u32 payload[16];
+    int ready;           /* 0 = empty, 1 = full */
 };
 
 /* producer (e.g. IRQ handler) */
 static void mb_post(struct mailbox *mb, const u32 *src)
 {
-	memcpy(mb->payload, src, sizeof(mb->payload));
-	smp_store_release(&mb->ready, 1);       /* publish after the data */
+    memcpy(mb->payload, src, sizeof(mb->payload));
+    smp_store_release(&mb->ready, 1);       /* publish after the data */
 }
 
 /* consumer (e.g. workqueue) */
 static bool mb_take(struct mailbox *mb, u32 *dst)
 {
-	if (!smp_load_acquire(&mb->ready))      /* see the flag before reading data */
-		return false;
-	memcpy(dst, mb->payload, sizeof(mb->payload));
-	smp_store_release(&mb->ready, 0);       /* hand the buffer back */
-	return true;
+    if (!smp_load_acquire(&mb->ready))      /* see the flag before reading data */
+        return false;
+    memcpy(dst, mb->payload, sizeof(mb->payload));
+    smp_store_release(&mb->ready, 0);       /* hand the buffer back */
+    return true;
 }
 ```
 

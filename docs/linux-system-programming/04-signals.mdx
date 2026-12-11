@@ -91,27 +91,27 @@ static volatile sig_atomic_t stop_requested;
 
 static void on_signal(int sig)
 {
-	(void)sig;
-	stop_requested = 1;            /* only set a flag: async-signal-safe */
+    (void)sig;
+    stop_requested = 1;            /* only set a flag: async-signal-safe */
 }
 
 int main(void)
 {
-	struct sigaction sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = on_signal;
-	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = 0;               /* no SA_RESTART: let sleep()/read() return EINTR */
-	sigaction(SIGTERM, &sa, NULL);
-	sigaction(SIGINT,  &sa, NULL);
-	signal(SIGPIPE, SIG_IGN);      /* handle EPIPE from write() instead of dying */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;               /* no SA_RESTART: let sleep()/read() return EINTR */
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT,  &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);      /* handle EPIPE from write() instead of dying */
 
-	while (!stop_requested) {
-		/* do work ... */
-		sleep(1);
-	}
-	fprintf(stderr, "shutting down cleanly\n");   /* safe here: outside the handler */
-	return 0;
+    while (!stop_requested) {
+        /* do work ... */
+        sleep(1);
+    }
+    fprintf(stderr, "shutting down cleanly\n");   /* safe here: outside the handler */
+    return 0;
 }
 ```
 
@@ -130,26 +130,26 @@ The cleanest design for daemons: **block** the signals and read them as data fro
 
 int main(void)
 {
-	sigset_t mask;
-	sigemptyset(&mask);
-	sigaddset(&mask, SIGTERM);
-	sigaddset(&mask, SIGINT);
-	sigaddset(&mask, SIGCHLD);
-	sigprocmask(SIG_BLOCK, &mask, NULL);    /* must block first (in all threads) */
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &mask, NULL);    /* must block first (in all threads) */
 
-	int sfd = signalfd(-1, &mask, SFD_CLOEXEC);
-	for (;;) {
-		struct signalfd_siginfo si;
-		if (read(sfd, &si, sizeof(si)) != sizeof(si))
-			continue;
-		if (si.ssi_signo == SIGCHLD) {
-			/* reap children with waitpid(-1, ..., WNOHANG) in a loop */
-		} else {
-			printf("got signal %u from pid %u, exiting\n", si.ssi_signo, si.ssi_pid);
-			break;
-		}
-	}
-	return 0;
+    int sfd = signalfd(-1, &mask, SFD_CLOEXEC);
+    for (;;) {
+        struct signalfd_siginfo si;
+        if (read(sfd, &si, sizeof(si)) != sizeof(si))
+            continue;
+        if (si.ssi_signo == SIGCHLD) {
+            /* reap children with waitpid(-1, ..., WNOHANG) in a loop */
+        } else {
+            printf("got signal %u from pid %u, exiting\n", si.ssi_signo, si.ssi_pid);
+            break;
+        }
+    }
+    return 0;
 }
 ```
 

@@ -47,13 +47,13 @@ Precise rules reduce wakeups: a client that matches only `type='signal'` receive
 
 ```c
 sd_bus_emit_signal(bus, "/com/example/UsbManager1/ports/port0",
-		   "com.example.UsbManager1.Port", "DeviceAttached", "a{sv}", 3,
-		   "vid", "q", (uint16_t)0x1d6b,
-		   "pid", "q", (uint16_t)0x0104,
-		   "class", "s", "phone");
+           "com.example.UsbManager1.Port", "DeviceAttached", "a{sv}", 3,
+           "vid", "q", (uint16_t)0x1d6b,
+           "pid", "q", (uint16_t)0x0104,
+           "class", "s", "phone");
 /* state change of a property: */
 sd_bus_emit_properties_changed(bus, "/com/example/UsbManager1/ports/port0",
-			       "com.example.UsbManager1.Port", "Role", NULL);
+                   "com.example.UsbManager1.Port", "Role", NULL);
 ```
 
 ## Subscribing (client)
@@ -61,26 +61,26 @@ sd_bus_emit_properties_changed(bus, "/com/example/UsbManager1/ports/port0",
 ```c title="Client subscribing to a signal and PropertiesChanged"
 static int on_attached(sd_bus_message *m, void *userdata, sd_bus_error *err)
 {
-	printf("device attached on %s\n", sd_bus_message_get_path(m));
-	return 0;
+    printf("device attached on %s\n", sd_bus_message_get_path(m));
+    return 0;
 }
 
 static int on_props(sd_bus_message *m, void *userdata, sd_bus_error *err)
 {
-	const char *iface;
+    const char *iface;
 
-	sd_bus_message_read(m, "s", &iface);     /* followed by a{sv} changed, as invalidated */
-	printf("properties changed on %s\n", iface);
-	return 0;
+    sd_bus_message_read(m, "s", &iface);     /* followed by a{sv} changed, as invalidated */
+    printf("properties changed on %s\n", iface);
+    return 0;
 }
 
 /* setup */
 sd_bus_match_signal(bus, NULL, "com.example.UsbManager1", NULL,
-		    "com.example.UsbManager1.Port", "DeviceAttached", on_attached, NULL);
+            "com.example.UsbManager1.Port", "DeviceAttached", on_attached, NULL);
 sd_bus_add_match(bus, NULL,
-		 "type='signal',sender='com.example.UsbManager1',"
-		 "interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',"
-		 "arg0='com.example.UsbManager1.Port'", on_props, NULL);
+         "type='signal',sender='com.example.UsbManager1',"
+         "interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',"
+         "arg0='com.example.UsbManager1.Port'", on_props, NULL);
 ```
 
 Command line:
@@ -159,8 +159,8 @@ These rules explain the race-free pattern above: correctness must come from *sub
 
 ```c
 sd_bus_match_signal_async(bus, NULL, "com.example.UsbManager1", NULL,
-			  "com.example.UsbManager1.Port", "DeviceAttached",
-			  on_attached, on_match_installed, NULL);
+              "com.example.UsbManager1.Port", "DeviceAttached",
+              on_attached, on_match_installed, NULL);
 /* on_match_installed() is called once AddMatch completes: read initial state there */
 ```
 

@@ -60,14 +60,14 @@ dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DB
 sd_bus_error err = SD_BUS_ERROR_NULL;
 sd_bus_message *reply = NULL;
 int r = sd_bus_call_method(bus, "com.example.UsbManager1",
-			   "/com/example/UsbManager1/ports/port0",
-			   "com.example.UsbManager1.Port", "SetRole",
-			   &err, &reply, "s", "device");
+               "/com/example/UsbManager1/ports/port0",
+               "com.example.UsbManager1.Port", "SetRole",
+               &err, &reply, "s", "device");
 if (r < 0) {
-	if (sd_bus_error_has_name(&err, "com.example.UsbManager1.Error.SwapRejected"))
-		fprintf(stderr, "partner refused: %s\n", err.message);
-	else
-		fprintf(stderr, "call failed: %s\n", err.message ? err.message : strerror(-r));
+    if (sd_bus_error_has_name(&err, "com.example.UsbManager1.Error.SwapRejected"))
+        fprintf(stderr, "partner refused: %s\n", err.message);
+    else
+        fprintf(stderr, "call failed: %s\n", err.message ? err.message : strerror(-r));
 }
 sd_bus_error_free(&err);
 sd_bus_message_unref(reply);
@@ -78,19 +78,19 @@ sd_bus_message_unref(reply);
 ```c
 static int on_reply(sd_bus_message *reply, void *userdata, sd_bus_error *ret_error)
 {
-	const sd_bus_error *e = sd_bus_message_get_error(reply);
+    const sd_bus_error *e = sd_bus_message_get_error(reply);
 
-	if (e)
-		fprintf(stderr, "SetRole failed: %s\n", e->message);
-	else
-		printf("SetRole done\n");
-	return 0;
+    if (e)
+        fprintf(stderr, "SetRole failed: %s\n", e->message);
+    else
+        printf("SetRole done\n");
+    return 0;
 }
 
 sd_bus_call_method_async(bus, NULL, "com.example.UsbManager1",
-			 "/com/example/UsbManager1/ports/port0",
-			 "com.example.UsbManager1.Port", "SetRole",
-			 on_reply, NULL, "s", "device");
+             "/com/example/UsbManager1/ports/port0",
+             "com.example.UsbManager1.Port", "SetRole",
+             on_reply, NULL, "s", "device");
 /* the event loop (sd_event / sd_bus_process) dispatches on_reply later */
 ```
 
@@ -120,28 +120,28 @@ A method whose work takes time (a USB role swap may take seconds) should not blo
 ```c title="Deferred reply"
 static int method_set_role(sd_bus_message *m, void *userdata, sd_bus_error *err)
 {
-	struct port *p = userdata;
-	const char *role;
-	int r = sd_bus_message_read(m, "s", &role);
+    struct port *p = userdata;
+    const char *role;
+    int r = sd_bus_message_read(m, "s", &role);
 
-	if (r < 0)
-		return r;
-	if (p->pending_call)
-		return sd_bus_error_set(err, "com.example.UsbManager1.Error.Busy", "swap in progress");
-	p->pending_call = sd_bus_message_ref(m);   /* keep the call */
-	start_role_swap(p, role);                   /* returns immediately */
-	return 1;                                   /* reply will be sent later */
+    if (r < 0)
+        return r;
+    if (p->pending_call)
+        return sd_bus_error_set(err, "com.example.UsbManager1.Error.Busy", "swap in progress");
+    p->pending_call = sd_bus_message_ref(m);   /* keep the call */
+    start_role_swap(p, role);                   /* returns immediately */
+    return 1;                                   /* reply will be sent later */
 }
 
 /* called from the state machine when the swap finishes */
 static void role_swap_done(struct port *p, int result)
 {
-	if (result < 0)
-		sd_bus_reply_method_errorf(p->pending_call, "com.example.UsbManager1.Error.SwapRejected",
-					   "swap failed: %s", strerror(-result));
-	else
-		sd_bus_reply_method_return(p->pending_call, "");
-	p->pending_call = sd_bus_message_unref(p->pending_call);
+    if (result < 0)
+        sd_bus_reply_method_errorf(p->pending_call, "com.example.UsbManager1.Error.SwapRejected",
+                       "swap failed: %s", strerror(-result));
+    else
+        sd_bus_reply_method_return(p->pending_call, "");
+    p->pending_call = sd_bus_message_unref(p->pending_call);
 }
 ```
 

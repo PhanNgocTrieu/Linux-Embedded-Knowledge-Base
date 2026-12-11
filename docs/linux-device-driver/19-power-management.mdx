@@ -76,41 +76,41 @@ Devices are suspended in **reverse order of registration** (children before pare
 
 static int demo_suspend(struct device *dev)
 {
-	struct demo *d = dev_get_drvdata(dev);
+    struct demo *d = dev_get_drvdata(dev);
 
-	cancel_delayed_work_sync(&d->poll_work);     /* stop activity */
-	d->saved_ctrl = readl(d->base + REG_CTRL);   /* save context lost in power-off */
-	writel(0, d->base + REG_CTRL);
-	clk_disable_unprepare(d->clk);
-	return regulator_disable(d->vdd);            /* errors abort the system suspend */
+    cancel_delayed_work_sync(&d->poll_work);     /* stop activity */
+    d->saved_ctrl = readl(d->base + REG_CTRL);   /* save context lost in power-off */
+    writel(0, d->base + REG_CTRL);
+    clk_disable_unprepare(d->clk);
+    return regulator_disable(d->vdd);            /* errors abort the system suspend */
 }
 
 static int demo_resume(struct device *dev)
 {
-	struct demo *d = dev_get_drvdata(dev);
-	int ret;
+    struct demo *d = dev_get_drvdata(dev);
+    int ret;
 
-	ret = regulator_enable(d->vdd);
-	if (ret)
-		return ret;
-	ret = clk_prepare_enable(d->clk);
-	if (ret) {
-		regulator_disable(d->vdd);
-		return ret;
-	}
-	writel(d->saved_ctrl, d->base + REG_CTRL);   /* restore context */
-	schedule_delayed_work(&d->poll_work, 0);
-	return 0;
+    ret = regulator_enable(d->vdd);
+    if (ret)
+        return ret;
+    ret = clk_prepare_enable(d->clk);
+    if (ret) {
+        regulator_disable(d->vdd);
+        return ret;
+    }
+    writel(d->saved_ctrl, d->base + REG_CTRL);   /* restore context */
+    schedule_delayed_work(&d->poll_work, 0);
+    return 0;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(demo_pm_ops, demo_suspend, demo_resume);
 
 static struct platform_driver demo_driver = {
-	.driver = {
-		.name = "demo",
-		.pm = pm_sleep_ptr(&demo_pm_ops),         /* compiled out if !CONFIG_PM_SLEEP */
-	},
-	/* .probe, .remove ... */
+    .driver = {
+        .name = "demo",
+        .pm = pm_sleep_ptr(&demo_pm_ops),         /* compiled out if !CONFIG_PM_SLEEP */
+    },
+    /* .probe, .remove ... */
 };
 ```
 

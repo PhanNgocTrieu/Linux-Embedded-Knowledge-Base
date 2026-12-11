@@ -55,16 +55,16 @@ Encoding size and direction lets tools like `strace` decode commands and lets th
 #include <linux/types.h>
 
 struct demo_config {
-	__u32 mode;          /* fixed-size types: same layout on 32- and 64-bit */
-	__u32 period_ms;
-	__u64 flags;         /* 64-bit fields naturally aligned; no pointers, no 'long' */
+    __u32 mode;          /* fixed-size types: same layout on 32- and 64-bit */
+    __u32 period_ms;
+    __u64 flags;         /* 64-bit fields naturally aligned; no pointers, no 'long' */
 };
 
 struct demo_stats {
-	__u64 rx_bytes;
-	__u64 tx_bytes;
-	__u32 errors;
-	__u32 reserved;      /* explicit padding, must be zero */
+    __u64 rx_bytes;
+    __u64 tx_bytes;
+    __u32 errors;
+    __u32 reserved;      /* explicit padding, must be zero */
 };
 
 #define DEMO_IOC_MAGIC 'D'
@@ -81,56 +81,56 @@ struct demo_stats {
 ```c title="unlocked_ioctl handler"
 static long demo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	struct demo_dev *d = file->private_data;
-	void __user *uarg = (void __user *)arg;
-	struct demo_config cfg;
-	struct demo_stats st = {};       /* zero-init: never leak kernel stack bytes */
-	long ret = 0;
+    struct demo_dev *d = file->private_data;
+    void __user *uarg = (void __user *)arg;
+    struct demo_config cfg;
+    struct demo_stats st = {};       /* zero-init: never leak kernel stack bytes */
+    long ret = 0;
 
-	switch (cmd) {
-	case DEMO_IOC_RESET:
-		if (!capable(CAP_SYS_ADMIN))
-			return -EPERM;
-		mutex_lock(&d->lock);
-		demo_hw_reset(d);
-		mutex_unlock(&d->lock);
-		return 0;
+    switch (cmd) {
+    case DEMO_IOC_RESET:
+        if (!capable(CAP_SYS_ADMIN))
+            return -EPERM;
+        mutex_lock(&d->lock);
+        demo_hw_reset(d);
+        mutex_unlock(&d->lock);
+        return 0;
 
-	case DEMO_IOC_SET_CONFIG:
-		if (copy_from_user(&cfg, uarg, sizeof(cfg)))
-			return -EFAULT;
-		if (cfg.mode > 2 || cfg.period_ms < 10 || cfg.flags)   /* validate everything */
-			return -EINVAL;
-		mutex_lock(&d->lock);
-		d->cfg = cfg;
-		ret = demo_hw_apply(d);
-		mutex_unlock(&d->lock);
-		return ret;
+    case DEMO_IOC_SET_CONFIG:
+        if (copy_from_user(&cfg, uarg, sizeof(cfg)))
+            return -EFAULT;
+        if (cfg.mode > 2 || cfg.period_ms < 10 || cfg.flags)   /* validate everything */
+            return -EINVAL;
+        mutex_lock(&d->lock);
+        d->cfg = cfg;
+        ret = demo_hw_apply(d);
+        mutex_unlock(&d->lock);
+        return ret;
 
-	case DEMO_IOC_GET_CONFIG:
-		mutex_lock(&d->lock);
-		cfg = d->cfg;
-		mutex_unlock(&d->lock);
-		return copy_to_user(uarg, &cfg, sizeof(cfg)) ? -EFAULT : 0;
+    case DEMO_IOC_GET_CONFIG:
+        mutex_lock(&d->lock);
+        cfg = d->cfg;
+        mutex_unlock(&d->lock);
+        return copy_to_user(uarg, &cfg, sizeof(cfg)) ? -EFAULT : 0;
 
-	case DEMO_IOC_GET_STATS:
-		mutex_lock(&d->lock);
-		st.rx_bytes = d->rx_bytes;
-		st.tx_bytes = d->tx_bytes;
-		st.errors = d->errors;
-		mutex_unlock(&d->lock);
-		return copy_to_user(uarg, &st, sizeof(st)) ? -EFAULT : 0;
+    case DEMO_IOC_GET_STATS:
+        mutex_lock(&d->lock);
+        st.rx_bytes = d->rx_bytes;
+        st.tx_bytes = d->tx_bytes;
+        st.errors = d->errors;
+        mutex_unlock(&d->lock);
+        return copy_to_user(uarg, &st, sizeof(st)) ? -EFAULT : 0;
 
-	default:
-		return -ENOTTY;              /* the standard "unknown ioctl" error */
-	}
+    default:
+        return -ENOTTY;              /* the standard "unknown ioctl" error */
+    }
 }
 
 static const struct file_operations demo_fops = {
-	.owner          = THIS_MODULE,
-	.unlocked_ioctl = demo_ioctl,
-	.compat_ioctl   = compat_ptr_ioctl,   /* 32-bit user space on 64-bit kernel */
-	/* ... open, release, read ... */
+    .owner          = THIS_MODULE,
+    .unlocked_ioctl = demo_ioctl,
+    .compat_ioctl   = compat_ptr_ioctl,   /* 32-bit user space on 64-bit kernel */
+    /* ... open, release, read ... */
 };
 ```
 
@@ -166,14 +166,14 @@ sequenceDiagram
 
 int main(void)
 {
-	int fd = open("/dev/demo0", O_RDWR);
-	struct demo_config c = { .mode = 1, .period_ms = 100 };
-	struct demo_stats s;
+    int fd = open("/dev/demo0", O_RDWR);
+    struct demo_config c = { .mode = 1, .period_ms = 100 };
+    struct demo_stats s;
 
-	if (ioctl(fd, DEMO_IOC_SET_CONFIG, &c) < 0) perror("SET_CONFIG");
-	if (ioctl(fd, DEMO_IOC_GET_STATS, &s) == 0)
-		printf("rx=%llu tx=%llu err=%u\n", s.rx_bytes, s.tx_bytes, s.errors);
-	return 0;
+    if (ioctl(fd, DEMO_IOC_SET_CONFIG, &c) < 0) perror("SET_CONFIG");
+    if (ioctl(fd, DEMO_IOC_GET_STATS, &s) == 0)
+        printf("rx=%llu tx=%llu err=%u\n", s.rx_bytes, s.tx_bytes, s.errors);
+    return 0;
 }
 ```
 

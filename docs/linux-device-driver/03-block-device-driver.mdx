@@ -70,104 +70,104 @@ static struct gendisk *disk;
 static u8 *storage;                            /* RAM backing store */
 
 static blk_status_t demo_queue_rq(struct blk_mq_hw_ctx *hctx,
-				  const struct blk_mq_queue_data *bd)
+                  const struct blk_mq_queue_data *bd)
 {
-	struct request *rq = bd->rq;
-	sector_t pos = blk_rq_pos(rq);
-	struct req_iterator iter;
-	struct bio_vec bv;
+    struct request *rq = bd->rq;
+    sector_t pos = blk_rq_pos(rq);
+    struct req_iterator iter;
+    struct bio_vec bv;
 
-	blk_mq_start_request(rq);
+    blk_mq_start_request(rq);
 
-	if (pos + blk_rq_sectors(rq) > DEMO_SECTORS) {
-		blk_mq_end_request(rq, BLK_STS_IOERR);
-		return BLK_STS_OK;
-	}
+    if (pos + blk_rq_sectors(rq) > DEMO_SECTORS) {
+        blk_mq_end_request(rq, BLK_STS_IOERR);
+        return BLK_STS_OK;
+    }
 
-	rq_for_each_segment(bv, rq, iter) {      /* walk every page segment */
-		void *buf = bvec_kmap_local(&bv);
-		u8 *dst = storage + (pos << SECTOR_SHIFT);
+    rq_for_each_segment(bv, rq, iter) {      /* walk every page segment */
+        void *buf = bvec_kmap_local(&bv);
+        u8 *dst = storage + (pos << SECTOR_SHIFT);
 
-		if (rq_data_dir(rq) == WRITE)
-			memcpy(dst, buf, bv.bv_len);
-		else
-			memcpy(buf, dst, bv.bv_len);
-		kunmap_local(buf);
-		pos += bv.bv_len >> SECTOR_SHIFT;
-	}
-	blk_mq_end_request(rq, BLK_STS_OK);      /* real HW: complete from IRQ instead */
-	return BLK_STS_OK;
+        if (rq_data_dir(rq) == WRITE)
+            memcpy(dst, buf, bv.bv_len);
+        else
+            memcpy(buf, dst, bv.bv_len);
+        kunmap_local(buf);
+        pos += bv.bv_len >> SECTOR_SHIFT;
+    }
+    blk_mq_end_request(rq, BLK_STS_OK);      /* real HW: complete from IRQ instead */
+    return BLK_STS_OK;
 }
 
 static const struct blk_mq_ops demo_mq_ops = {
-	.queue_rq = demo_queue_rq,
+    .queue_rq = demo_queue_rq,
 };
 
 static const struct block_device_operations demo_bdops = {
-	.owner = THIS_MODULE,
+    .owner = THIS_MODULE,
 };
 
 static int __init demo_blk_init(void)
 {
-	struct queue_limits lim = {
-		.logical_block_size = 512,
-	};
-	int ret;
+    struct queue_limits lim = {
+        .logical_block_size = 512,
+    };
+    int ret;
 
-	storage = vzalloc(DEMO_SECTORS << SECTOR_SHIFT);
-	if (!storage)
-		return -ENOMEM;
+    storage = vzalloc(DEMO_SECTORS << SECTOR_SHIFT);
+    if (!storage)
+        return -ENOMEM;
 
-	demo_major = register_blkdev(0, "demoblk");
-	if (demo_major < 0) {
-		ret = demo_major;
-		goto err_free;
-	}
+    demo_major = register_blkdev(0, "demoblk");
+    if (demo_major < 0) {
+        ret = demo_major;
+        goto err_free;
+    }
 
-	tag_set.ops = &demo_mq_ops;
-	tag_set.nr_hw_queues = 1;
-	tag_set.queue_depth = 64;
-	tag_set.numa_node = NUMA_NO_NODE;
-	tag_set.flags = BLK_MQ_F_SHOULD_MERGE;
-	ret = blk_mq_alloc_tag_set(&tag_set);
-	if (ret)
-		goto err_unreg;
+    tag_set.ops = &demo_mq_ops;
+    tag_set.nr_hw_queues = 1;
+    tag_set.queue_depth = 64;
+    tag_set.numa_node = NUMA_NO_NODE;
+    tag_set.flags = BLK_MQ_F_SHOULD_MERGE;
+    ret = blk_mq_alloc_tag_set(&tag_set);
+    if (ret)
+        goto err_unreg;
 
-	disk = blk_mq_alloc_disk(&tag_set, &lim, NULL);  /* 6.9+: limits passed at allocation */
-	if (IS_ERR(disk)) {
-		ret = PTR_ERR(disk);
-		goto err_tags;
-	}
-	disk->major = demo_major;
-	disk->first_minor = 0;
-	disk->minors = 16;                                 /* allow partitions */
-	disk->fops = &demo_bdops;
-	snprintf(disk->disk_name, DISK_NAME_LEN, "demoblk");
-	set_capacity(disk, DEMO_SECTORS);
+    disk = blk_mq_alloc_disk(&tag_set, &lim, NULL);  /* 6.9+: limits passed at allocation */
+    if (IS_ERR(disk)) {
+        ret = PTR_ERR(disk);
+        goto err_tags;
+    }
+    disk->major = demo_major;
+    disk->first_minor = 0;
+    disk->minors = 16;                                 /* allow partitions */
+    disk->fops = &demo_bdops;
+    snprintf(disk->disk_name, DISK_NAME_LEN, "demoblk");
+    set_capacity(disk, DEMO_SECTORS);
 
-	ret = add_disk(disk);                              /* /dev/demoblk appears */
-	if (ret)
-		goto err_disk;
-	return 0;
+    ret = add_disk(disk);                              /* /dev/demoblk appears */
+    if (ret)
+        goto err_disk;
+    return 0;
 
 err_disk:
-	put_disk(disk);
+    put_disk(disk);
 err_tags:
-	blk_mq_free_tag_set(&tag_set);
+    blk_mq_free_tag_set(&tag_set);
 err_unreg:
-	unregister_blkdev(demo_major, "demoblk");
+    unregister_blkdev(demo_major, "demoblk");
 err_free:
-	vfree(storage);
-	return ret;
+    vfree(storage);
+    return ret;
 }
 
 static void __exit demo_blk_exit(void)
 {
-	del_gendisk(disk);
-	put_disk(disk);
-	blk_mq_free_tag_set(&tag_set);
-	unregister_blkdev(demo_major, "demoblk");
-	vfree(storage);
+    del_gendisk(disk);
+    put_disk(disk);
+    blk_mq_free_tag_set(&tag_set);
+    unregister_blkdev(demo_major, "demoblk");
+    vfree(storage);
 }
 
 module_init(demo_blk_init);

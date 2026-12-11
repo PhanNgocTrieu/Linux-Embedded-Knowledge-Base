@@ -129,14 +129,14 @@ kill -TERM 1234; kill -KILL 1234
 
 int main(void)
 {
-	pid_t pid = fork();
-	if (pid == 0) {
-		printf("child %d exiting\n", getpid());
-		exit(0);             /* child becomes a zombie... */
-	}
-	printf("parent %d sleeping, check: ps -o pid,stat,comm -p %d\n", getpid(), pid);
-	sleep(30);               /* ...because the parent does not call wait() */
-	return 0;                /* when the parent exits, init reaps the zombie */
+    pid_t pid = fork();
+    if (pid == 0) {
+        printf("child %d exiting\n", getpid());
+        exit(0);             /* child becomes a zombie... */
+    }
+    printf("parent %d sleeping, check: ps -o pid,stat,comm -p %d\n", getpid(), pid);
+    sleep(30);               /* ...because the parent does not call wait() */
+    return 0;                /* when the parent exits, init reaps the zombie */
 }
 ```
 

@@ -179,41 +179,41 @@ This sd-bus program connects to the system bus, prints its unique name, and asks
 
 int main(void)
 {
-	sd_bus *bus = NULL;
-	sd_bus_error err = SD_BUS_ERROR_NULL;
-	sd_bus_message *reply = NULL;
-	const char *unique;
-	uint32_t uid = 0, pid = 0;
-	int r;
+    sd_bus *bus = NULL;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    sd_bus_message *reply = NULL;
+    const char *unique;
+    uint32_t uid = 0, pid = 0;
+    int r;
 
-	r = sd_bus_open_system(&bus);
-	if (r < 0) {
-		fprintf(stderr, "connect: %d\n", r);
-		return 1;
-	}
-	sd_bus_get_unique_name(bus, &unique);
+    r = sd_bus_open_system(&bus);
+    if (r < 0) {
+        fprintf(stderr, "connect: %d\n", r);
+        return 1;
+    }
+    sd_bus_get_unique_name(bus, &unique);
 
-	r = sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-			       "org.freedesktop.DBus", "GetConnectionUnixUser",
-			       &err, &reply, "s", unique);
-	if (r >= 0)
-		sd_bus_message_read(reply, "u", &uid);
-	reply = sd_bus_message_unref(reply);
+    r = sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                   "org.freedesktop.DBus", "GetConnectionUnixUser",
+                   &err, &reply, "s", unique);
+    if (r >= 0)
+        sd_bus_message_read(reply, "u", &uid);
+    reply = sd_bus_message_unref(reply);
 
-	r = sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-			       "org.freedesktop.DBus", "GetConnectionUnixProcessID",
-			       &err, &reply, "s", unique);
-	if (r >= 0)
-		sd_bus_message_read(reply, "u", &pid);
+    r = sd_bus_call_method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                   "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+                   &err, &reply, "s", unique);
+    if (r >= 0)
+        sd_bus_message_read(reply, "u", &pid);
 
-	printf("unique=%s uid=%u pid=%u\n", unique, uid, pid);
-	if (sd_bus_error_is_set(&err))
-		fprintf(stderr, "error: %s\n", err.message);
+    printf("unique=%s uid=%u pid=%u\n", unique, uid, pid);
+    if (sd_bus_error_is_set(&err))
+        fprintf(stderr, "error: %s\n", err.message);
 
-	sd_bus_message_unref(reply);
-	sd_bus_error_free(&err);
-	sd_bus_unref(bus);
-	return 0;
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&err);
+    sd_bus_unref(bus);
+    return 0;
 }
 ```
 

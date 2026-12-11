@@ -89,18 +89,18 @@ sudo hid-decode /sys/bus/hid/devices/0003:*/report_descriptor 2>/dev/null   # fr
 
 int main(void)
 {
-	int fd = open("/dev/hidraw0", O_RDWR);
-	struct hidraw_devinfo info;
-	unsigned char out[2] = { 0x00, 0x02 };   /* report ID 0, payload */
-	unsigned char in[64];
+    int fd = open("/dev/hidraw0", O_RDWR);
+    struct hidraw_devinfo info;
+    unsigned char out[2] = { 0x00, 0x02 };   /* report ID 0, payload */
+    unsigned char in[64];
 
-	ioctl(fd, HIDIOCGRAWINFO, &info);
-	printf("bus %d vid %04hx pid %04hx\n", info.bustype, info.vendor, info.product);
-	write(fd, out, sizeof(out));
-	ssize_t n = read(fd, in, sizeof(in));   /* blocks until an input report arrives */
-	printf("got %zd bytes\n", n);
-	close(fd);
-	return 0;
+    ioctl(fd, HIDIOCGRAWINFO, &info);
+    printf("bus %d vid %04hx pid %04hx\n", info.bustype, info.vendor, info.product);
+    write(fd, out, sizeof(out));
+    ssize_t n = read(fd, in, sizeof(in));   /* blocks until an input report arrives */
+    printf("got %zd bytes\n", n);
+    close(fd);
+    return 0;
 }
 ```
 

@@ -97,26 +97,26 @@ Some calls are so frequent and harmless that a trap is wasteful. The kernel maps
 
 int main(void)
 {
-	/* 1. Normal: libc wrapper */
-	if (write(STDOUT_FILENO, "hello\n", 6) < 0)
-		perror("write");
+    /* 1. Normal: libc wrapper */
+    if (write(STDOUT_FILENO, "hello\n", 6) < 0)
+        perror("write");
 
-	/* 2. Raw: syscall(2) — useful when libc has no wrapper (e.g. new syscalls) */
-	long tid = syscall(SYS_gettid);
-	printf("tid=%ld\n", tid);
+    /* 2. Raw: syscall(2) — useful when libc has no wrapper (e.g. new syscalls) */
+    long tid = syscall(SYS_gettid);
+    printf("tid=%ld\n", tid);
 
-	/* 3. Error handling: check return value, then errno */
-	int fd = open("/nonexistent", O_RDONLY);
-	if (fd < 0)
-		printf("open failed: errno=%d (%s)\n", errno, strerror(errno));
+    /* 3. Error handling: check return value, then errno */
+    int fd = open("/nonexistent", O_RDONLY);
+    if (fd < 0)
+        printf("open failed: errno=%d (%s)\n", errno, strerror(errno));
 
-	/* 4. EINTR: a blocking call interrupted by a signal handler */
-	char c;
-	ssize_t n;
-	do {
-		n = read(STDIN_FILENO, &c, 1);
-	} while (n < 0 && errno == EINTR);   /* or install handlers with SA_RESTART */
-	return 0;
+    /* 4. EINTR: a blocking call interrupted by a signal handler */
+    char c;
+    ssize_t n;
+    do {
+        n = read(STDIN_FILENO, &c, 1);
+    } while (n < 0 && errno == EINTR);   /* or install handlers with SA_RESTART */
+    return 0;
 }
 ```
 

@@ -91,148 +91,148 @@ The `compatible` must be documented in a binding (`Documentation/devicetree/bind
 #define CTRL_ENABLE  BIT(0)
 
 struct demo_blink {
-	struct device *dev;
-	void __iomem *base;
-	struct gpio_desc *led;
-	struct delayed_work work;
-	u32 period_ms;
-	bool state;
-	atomic_t irq_count;
+    struct device *dev;
+    void __iomem *base;
+    struct gpio_desc *led;
+    struct delayed_work work;
+    u32 period_ms;
+    bool state;
+    atomic_t irq_count;
 };
 
 static void demo_blink_work(struct work_struct *w)
 {
-	struct demo_blink *db = container_of(to_delayed_work(w), struct demo_blink, work);
+    struct demo_blink *db = container_of(to_delayed_work(w), struct demo_blink, work);
 
-	db->state = !db->state;
-	gpiod_set_value_cansleep(db->led, db->state);
-	schedule_delayed_work(&db->work, msecs_to_jiffies(READ_ONCE(db->period_ms)));
+    db->state = !db->state;
+    gpiod_set_value_cansleep(db->led, db->state);
+    schedule_delayed_work(&db->work, msecs_to_jiffies(READ_ONCE(db->period_ms)));
 }
 
 static irqreturn_t demo_blink_irq(int irq, void *data)
 {
-	struct demo_blink *db = data;
-	u32 status = readl(db->base + REG_STATUS);
+    struct demo_blink *db = data;
+    u32 status = readl(db->base + REG_STATUS);
 
-	if (!status)
-		return IRQ_NONE;
-	writel(status, db->base + REG_IRQ_ACK);
-	atomic_inc(&db->irq_count);
-	return IRQ_HANDLED;
+    if (!status)
+        return IRQ_NONE;
+    writel(status, db->base + REG_IRQ_ACK);
+    atomic_inc(&db->irq_count);
+    return IRQ_HANDLED;
 }
 
 /* ---- sysfs: /sys/devices/platform/soc/30200000.demo-blink/period_ms ---- */
 static ssize_t period_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct demo_blink *db = dev_get_drvdata(dev);
+    struct demo_blink *db = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%u\n", READ_ONCE(db->period_ms));
+    return sysfs_emit(buf, "%u\n", READ_ONCE(db->period_ms));
 }
 
 static ssize_t period_ms_store(struct device *dev, struct device_attribute *attr,
-			       const char *buf, size_t count)
+                   const char *buf, size_t count)
 {
-	struct demo_blink *db = dev_get_drvdata(dev);
-	u32 val;
-	int ret = kstrtou32(buf, 0, &val);
+    struct demo_blink *db = dev_get_drvdata(dev);
+    u32 val;
+    int ret = kstrtou32(buf, 0, &val);
 
-	if (ret)
-		return ret;
-	if (val < 50 || val > 10000)
-		return -EINVAL;
-	WRITE_ONCE(db->period_ms, val);
-	return count;
+    if (ret)
+        return ret;
+    if (val < 50 || val > 10000)
+        return -EINVAL;
+    WRITE_ONCE(db->period_ms, val);
+    return count;
 }
 static DEVICE_ATTR_RW(period_ms);
 
 static ssize_t irq_count_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct demo_blink *db = dev_get_drvdata(dev);
+    struct demo_blink *db = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%d\n", atomic_read(&db->irq_count));
+    return sysfs_emit(buf, "%d\n", atomic_read(&db->irq_count));
 }
 static DEVICE_ATTR_RO(irq_count);
 
 static struct attribute *demo_blink_attrs[] = {
-	&dev_attr_period_ms.attr,
-	&dev_attr_irq_count.attr,
-	NULL
+    &dev_attr_period_ms.attr,
+    &dev_attr_irq_count.attr,
+    NULL
 };
 ATTRIBUTE_GROUPS(demo_blink);
 
 /* ---- probe / remove ---- */
 static int demo_blink_probe(struct platform_device *pdev)
 {
-	struct device *dev = &pdev->dev;
-	struct demo_blink *db;
-	struct reset_control *rst;
-	struct clk *clk;
-	int irq, ret;
+    struct device *dev = &pdev->dev;
+    struct demo_blink *db;
+    struct reset_control *rst;
+    struct clk *clk;
+    int irq, ret;
 
-	db = devm_kzalloc(dev, sizeof(*db), GFP_KERNEL);
-	if (!db)
-		return -ENOMEM;
-	db->dev = dev;
+    db = devm_kzalloc(dev, sizeof(*db), GFP_KERNEL);
+    if (!db)
+        return -ENOMEM;
+    db->dev = dev;
 
-	db->base = devm_platform_ioremap_resource(pdev, 0);     /* 'reg' entry 0 */
-	if (IS_ERR(db->base))
-		return PTR_ERR(db->base);
+    db->base = devm_platform_ioremap_resource(pdev, 0);     /* 'reg' entry 0 */
+    if (IS_ERR(db->base))
+        return PTR_ERR(db->base);
 
-	clk = devm_clk_get_enabled(dev, NULL);                   /* prepare+enable, auto-disable */
-	if (IS_ERR(clk))
-		return dev_err_probe(dev, PTR_ERR(clk), "failed to get clock\n");
+    clk = devm_clk_get_enabled(dev, NULL);                   /* prepare+enable, auto-disable */
+    if (IS_ERR(clk))
+        return dev_err_probe(dev, PTR_ERR(clk), "failed to get clock\n");
 
-	rst = devm_reset_control_get_optional_exclusive(dev, NULL);
-	if (IS_ERR(rst))
-		return dev_err_probe(dev, PTR_ERR(rst), "failed to get reset\n");
-	reset_control_deassert(rst);                             /* NULL-safe for optional */
+    rst = devm_reset_control_get_optional_exclusive(dev, NULL);
+    if (IS_ERR(rst))
+        return dev_err_probe(dev, PTR_ERR(rst), "failed to get reset\n");
+    reset_control_deassert(rst);                             /* NULL-safe for optional */
 
-	db->led = devm_gpiod_get(dev, "led", GPIOD_OUT_LOW);     /* DT: led-gpios */
-	if (IS_ERR(db->led))
-		return dev_err_probe(dev, PTR_ERR(db->led), "failed to get led gpio\n");
+    db->led = devm_gpiod_get(dev, "led", GPIOD_OUT_LOW);     /* DT: led-gpios */
+    if (IS_ERR(db->led))
+        return dev_err_probe(dev, PTR_ERR(db->led), "failed to get led gpio\n");
 
-	db->period_ms = 500;
-	device_property_read_u32(dev, "blink-period-ms", &db->period_ms);   /* optional */
+    db->period_ms = 500;
+    device_property_read_u32(dev, "blink-period-ms", &db->period_ms);   /* optional */
 
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0)
-		return irq;
-	ret = devm_request_irq(dev, irq, demo_blink_irq, 0, dev_name(dev), db);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to request irq\n");
+    irq = platform_get_irq(pdev, 0);
+    if (irq < 0)
+        return irq;
+    ret = devm_request_irq(dev, irq, demo_blink_irq, 0, dev_name(dev), db);
+    if (ret)
+        return dev_err_probe(dev, ret, "failed to request irq\n");
 
-	platform_set_drvdata(pdev, db);
-	INIT_DELAYED_WORK(&db->work, demo_blink_work);
-	writel(CTRL_ENABLE, db->base + REG_CTRL);
-	schedule_delayed_work(&db->work, 0);
+    platform_set_drvdata(pdev, db);
+    INIT_DELAYED_WORK(&db->work, demo_blink_work);
+    writel(CTRL_ENABLE, db->base + REG_CTRL);
+    schedule_delayed_work(&db->work, 0);
 
-	dev_info(dev, "probed, period %u ms, irq %d\n", db->period_ms, irq);
-	return 0;
+    dev_info(dev, "probed, period %u ms, irq %d\n", db->period_ms, irq);
+    return 0;
 }
 
 static void demo_blink_remove(struct platform_device *pdev)
 {
-	struct demo_blink *db = platform_get_drvdata(pdev);
+    struct demo_blink *db = platform_get_drvdata(pdev);
 
-	cancel_delayed_work_sync(&db->work);      /* stop blinking before resources go away */
-	writel(0, db->base + REG_CTRL);
-	/* devm releases IRQ, GPIO, clock, mapping and memory after we return */
+    cancel_delayed_work_sync(&db->work);      /* stop blinking before resources go away */
+    writel(0, db->base + REG_CTRL);
+    /* devm releases IRQ, GPIO, clock, mapping and memory after we return */
 }
 
 static const struct of_device_id demo_blink_of_match[] = {
-	{ .compatible = "demo,blink-v1" },
-	{ }
+    { .compatible = "demo,blink-v1" },
+    { }
 };
 MODULE_DEVICE_TABLE(of, demo_blink_of_match);
 
 static struct platform_driver demo_blink_driver = {
-	.probe  = demo_blink_probe,
-	.remove = demo_blink_remove,
-	.driver = {
-		.name = "demo-blink",
-		.of_match_table = demo_blink_of_match,
-		.dev_groups = demo_blink_groups,      /* sysfs attributes created before uevent */
-	},
+    .probe  = demo_blink_probe,
+    .remove = demo_blink_remove,
+    .driver = {
+        .name = "demo-blink",
+        .of_match_table = demo_blink_of_match,
+        .dev_groups = demo_blink_groups,      /* sysfs attributes created before uevent */
+    },
 };
 module_platform_driver(demo_blink_driver);
 

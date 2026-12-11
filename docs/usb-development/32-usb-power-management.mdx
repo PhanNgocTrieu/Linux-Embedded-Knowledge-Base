@@ -71,32 +71,32 @@ udev rules or tools (TLP, powertop) set `power/control=auto` for known-good devi
 
 ```c title="Interface driver with autosuspend"
 static struct usb_driver demo_driver = {
-	.name = "demo",
-	.probe = demo_probe,
-	.disconnect = demo_disconnect,
-	.suspend = demo_suspend,          /* stop URBs, save state */
-	.resume = demo_resume,            /* restart URBs */
-	.reset_resume = demo_reset_resume,/* device was reset during resume: reinit */
-	.supports_autosuspend = 1,
-	.id_table = demo_ids,
+    .name = "demo",
+    .probe = demo_probe,
+    .disconnect = demo_disconnect,
+    .suspend = demo_suspend,          /* stop URBs, save state */
+    .resume = demo_resume,            /* restart URBs */
+    .reset_resume = demo_reset_resume,/* device was reset during resume: reinit */
+    .supports_autosuspend = 1,
+    .id_table = demo_ids,
 };
 
 static int demo_suspend(struct usb_interface *intf, pm_message_t message)
 {
-	struct demo *d = usb_get_intfdata(intf);
+    struct demo *d = usb_get_intfdata(intf);
 
-	/* PMSG_IS_AUTO(message): runtime autosuspend; may refuse with -EBUSY if busy */
-	if (PMSG_IS_AUTO(message) && demo_is_busy(d))
-		return -EBUSY;
-	usb_kill_anchored_urbs(&d->submitted);
-	return 0;
+    /* PMSG_IS_AUTO(message): runtime autosuspend; may refuse with -EBUSY if busy */
+    if (PMSG_IS_AUTO(message) && demo_is_busy(d))
+        return -EBUSY;
+    usb_kill_anchored_urbs(&d->submitted);
+    return 0;
 }
 
 static int demo_resume(struct usb_interface *intf)
 {
-	struct demo *d = usb_get_intfdata(intf);
+    struct demo *d = usb_get_intfdata(intf);
 
-	return demo_start_rx(d);          /* resubmit interrupt/bulk IN URBs */
+    return demo_start_rx(d);          /* resubmit interrupt/bulk IN URBs */
 }
 
 /* I/O paths */

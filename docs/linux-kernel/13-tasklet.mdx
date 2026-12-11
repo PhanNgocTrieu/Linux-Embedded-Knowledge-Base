@@ -35,16 +35,16 @@ Tasklets are **deprecated for new code**. Since Linux 6.9 the workqueue subsyste
 #include <linux/interrupt.h>
 
 struct demo {
-	struct tasklet_struct tl;
-	void __iomem *base;
-	u32 status;
+    struct tasklet_struct tl;
+    void __iomem *base;
+    u32 status;
 };
 
 static void demo_tasklet_fn(struct tasklet_struct *t)
 {
-	struct demo *d = from_tasklet(d, t, tl);   /* container_of helper */
-	/* softirq context: no sleeping, GFP_ATOMIC only */
-	process_status(d->status);
+    struct demo *d = from_tasklet(d, t, tl);   /* container_of helper */
+    /* softirq context: no sleeping, GFP_ATOMIC only */
+    process_status(d->status);
 }
 
 /* setup (e.g. in probe) */
@@ -114,14 +114,14 @@ Because tasklets are atomic, they inherit all the restrictions of softirqs: no m
 #include <linux/workqueue.h>
 
 struct demo {
-	struct work_struct bh_work;
-	u32 status;
+    struct work_struct bh_work;
+    u32 status;
 };
 
 static void demo_bh_fn(struct work_struct *w)
 {
-	struct demo *d = container_of(w, struct demo, bh_work);
-	process_status(d->status);              /* still atomic: same rules as a tasklet */
+    struct demo *d = container_of(w, struct demo, bh_work);
+    process_status(d->status);              /* still atomic: same rules as a tasklet */
 }
 
 INIT_WORK(&d->bh_work, demo_bh_fn);         /* probe */
@@ -150,7 +150,7 @@ static unsigned int n_tl, n_bh, n_wq;
 
 static u64 since_fire(void)
 {
-	return ktime_to_ns(ktime_sub(ktime_get(), READ_ONCE(t_fire)));
+    return ktime_to_ns(ktime_sub(ktime_get(), READ_ONCE(t_fire)));
 }
 
 static void tl_fn(struct tasklet_struct *t)   { sum_tl += since_fire(); n_tl++; }
@@ -159,34 +159,34 @@ static void wq_fn(struct work_struct *w)       { sum_wq += since_fire(); n_wq++;
 
 static enum hrtimer_restart tick_fn(struct hrtimer *t)
 {
-	WRITE_ONCE(t_fire, ktime_get());
-	tasklet_schedule(&tl);
-	queue_work(system_bh_wq, &bh_work);
-	queue_work(system_wq, &wq_work);
-	hrtimer_forward_now(t, ms_to_ktime(100));
-	return HRTIMER_RESTART;
+    WRITE_ONCE(t_fire, ktime_get());
+    tasklet_schedule(&tl);
+    queue_work(system_bh_wq, &bh_work);
+    queue_work(system_wq, &wq_work);
+    hrtimer_forward_now(t, ms_to_ktime(100));
+    return HRTIMER_RESTART;
 }
 
 static int __init bhcompare_init(void)
 {
-	tasklet_setup(&tl, tl_fn);
-	INIT_WORK(&bh_work, bh_fn);
-	INIT_WORK(&wq_work, wq_fn);
-	hrtimer_init(&tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	tick.function = tick_fn;
-	hrtimer_start(&tick, ms_to_ktime(100), HRTIMER_MODE_REL);
-	return 0;
+    tasklet_setup(&tl, tl_fn);
+    INIT_WORK(&bh_work, bh_fn);
+    INIT_WORK(&wq_work, wq_fn);
+    hrtimer_init(&tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+    tick.function = tick_fn;
+    hrtimer_start(&tick, ms_to_ktime(100), HRTIMER_MODE_REL);
+    return 0;
 }
 
 static void __exit bhcompare_exit(void)
 {
-	hrtimer_cancel(&tick);          /* stop the "interrupt source" first */
-	tasklet_kill(&tl);
-	cancel_work_sync(&bh_work);
-	cancel_work_sync(&wq_work);
-	pr_info("avg delay ns: tasklet=%llu bh_wq=%llu wq=%llu (samples %u/%u/%u)\n",
-		n_tl ? div_u64(sum_tl, n_tl) : 0, n_bh ? div_u64(sum_bh, n_bh) : 0,
-		n_wq ? div_u64(sum_wq, n_wq) : 0, n_tl, n_bh, n_wq);
+    hrtimer_cancel(&tick);          /* stop the "interrupt source" first */
+    tasklet_kill(&tl);
+    cancel_work_sync(&bh_work);
+    cancel_work_sync(&wq_work);
+    pr_info("avg delay ns: tasklet=%llu bh_wq=%llu wq=%llu (samples %u/%u/%u)\n",
+        n_tl ? div_u64(sum_tl, n_tl) : 0, n_bh ? div_u64(sum_bh, n_bh) : 0,
+        n_wq ? div_u64(sum_wq, n_wq) : 0, n_tl, n_bh, n_wq);
 }
 
 module_init(bhcompare_init);

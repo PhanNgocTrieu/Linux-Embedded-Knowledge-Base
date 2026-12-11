@@ -58,9 +58,9 @@ u8 *buf = kmalloc(2, GFP_KERNEL);   /* DMA-safe buffer, never on the stack */
 int ret;
 
 ret = usb_control_msg(udev, usb_rcvctrlpipe(udev, 0),
-		      0x01,                                   /* bRequest (vendor) */
-		      USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
-		      0, 0, buf, 2, USB_CTRL_GET_TIMEOUT);    /* wValue, wIndex, data, len, ms */
+              0x01,                                   /* bRequest (vendor) */
+              USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
+              0, 0, buf, 2, USB_CTRL_GET_TIMEOUT);    /* wValue, wIndex, data, len, ms */
 /* newer helpers that also check the length: usb_control_msg_recv()/usb_control_msg_send() */
 kfree(buf);
 ```
@@ -70,22 +70,22 @@ kfree(buf);
 ```c title="Asynchronous bulk IN with a URB"
 static void demo_bulk_complete(struct urb *urb)
 {
-	struct demo *d = urb->context;
+    struct demo *d = urb->context;
 
-	switch (urb->status) {
-	case 0:
-		demo_consume(d, urb->transfer_buffer, urb->actual_length);
-		break;
-	case -ECONNRESET: case -ENOENT: case -ESHUTDOWN:
-		return;                         /* unlinked or device gone: stop */
-	default:
-		dev_dbg(&d->intf->dev, "bulk in status %d\n", urb->status);
-	}
-	usb_submit_urb(urb, GFP_ATOMIC);    /* resubmit (completion runs in atomic context) */
+    switch (urb->status) {
+    case 0:
+        demo_consume(d, urb->transfer_buffer, urb->actual_length);
+        break;
+    case -ECONNRESET: case -ENOENT: case -ESHUTDOWN:
+        return;                         /* unlinked or device gone: stop */
+    default:
+        dev_dbg(&d->intf->dev, "bulk in status %d\n", urb->status);
+    }
+    usb_submit_urb(urb, GFP_ATOMIC);    /* resubmit (completion runs in atomic context) */
 }
 
 usb_fill_bulk_urb(d->urb, d->udev, usb_rcvbulkpipe(d->udev, d->ep_in),
-		  d->buf, d->buf_len, demo_bulk_complete, d);
+          d->buf, d->buf_len, demo_bulk_complete, d);
 ret = usb_submit_urb(d->urb, GFP_KERNEL);
 ```
 
@@ -95,7 +95,7 @@ For throughput, keep **several URBs queued** so the controller never idles betwe
 
 ```c
 usb_fill_int_urb(d->irq_urb, udev, usb_rcvintpipe(udev, ep->bEndpointAddress),
-		 d->irq_buf, usb_endpoint_maxp(ep), demo_irq_complete, d, ep->bInterval);
+         d->irq_buf, usb_endpoint_maxp(ep), demo_irq_complete, d, ep->bInterval);
 usb_submit_urb(d->irq_urb, GFP_KERNEL);   /* the HC polls the endpoint every interval */
 ```
 
@@ -116,8 +116,8 @@ urb->transfer_buffer = buf;
 urb->transfer_buffer_length = NUM_PACKETS * pkt_size;
 urb->complete = demo_iso_complete;
 for (i = 0; i < NUM_PACKETS; i++) {
-	urb->iso_frame_desc[i].offset = i * pkt_size;
-	urb->iso_frame_desc[i].length = pkt_size;
+    urb->iso_frame_desc[i].offset = i * pkt_size;
+    urb->iso_frame_desc[i].length = pkt_size;
 }
 usb_submit_urb(urb, GFP_KERNEL);
 /* completion: check iso_frame_desc[i].status and .actual_length per packet */

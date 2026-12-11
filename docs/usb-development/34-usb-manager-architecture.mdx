@@ -196,118 +196,118 @@ Guidelines: version the interface name (`...UsbManager1`), keep methods asynchro
 #include <string.h>
 
 struct manager {
-	sd_event *event;
-	sd_bus *bus;
-	sd_device_monitor *monitor;
-	char role[16];
+    sd_event *event;
+    sd_bus *bus;
+    sd_device_monitor *monitor;
+    char role[16];
 };
 
 static int write_attr(const char *path, const char *val)
 {
-	FILE *f = fopen(path, "we");
-	int r;
+    FILE *f = fopen(path, "we");
+    int r;
 
-	if (!f)
-		return -1;
-	r = fputs(val, f) < 0 ? -1 : 0;
-	return fclose(f) || r ? -1 : 0;
+    if (!f)
+        return -1;
+    r = fputs(val, f) < 0 ? -1 : 0;
+    return fclose(f) || r ? -1 : 0;
 }
 
 static void emit_port_changed(struct manager *m, const char *port, const char *state)
 {
-	sd_bus_emit_signal(m->bus, "/com/example/UsbManager1", "com.example.UsbManager1",
-			   "PortChanged", "ss", port, state);
+    sd_bus_emit_signal(m->bus, "/com/example/UsbManager1", "com.example.UsbManager1",
+               "PortChanged", "ss", port, state);
 }
 
 static int on_uevent(sd_device_monitor *mon, sd_device *dev, void *userdata)
 {
-	struct manager *m = userdata;
-	const char *subsystem = NULL, *sysname = NULL;
-	sd_device_action_t action;
+    struct manager *m = userdata;
+    const char *subsystem = NULL, *sysname = NULL;
+    sd_device_action_t action;
 
-	sd_device_get_subsystem(dev, &subsystem);
-	sd_device_get_sysname(dev, &sysname);
-	if (sd_device_get_action(dev, &action) < 0)
-		return 0;
+    sd_device_get_subsystem(dev, &subsystem);
+    sd_device_get_sysname(dev, &sysname);
+    if (sd_device_get_action(dev, &action) < 0)
+        return 0;
 
-	if (subsystem && strcmp(subsystem, "usb_role") == 0 && action == SD_DEVICE_CHANGE) {
-		const char *role = NULL;
+    if (subsystem && strcmp(subsystem, "usb_role") == 0 && action == SD_DEVICE_CHANGE) {
+        const char *role = NULL;
 
-		if (sd_device_get_sysattr_value(dev, "role", &role) >= 0 && role) {
-			snprintf(m->role, sizeof(m->role), "%s", role);
-			/* state machine: device role → bind gadget; host role → unbind */
-			if (strcmp(role, "device") == 0)
-				write_attr("/sys/kernel/config/usb_gadget/projection/UDC", "38100000.usb");
-			emit_port_changed(m, "port0", role);
-		}
-	} else if (subsystem && strcmp(subsystem, "typec") == 0) {
-		/* port0-partner add/remove, data_role changes → feed port state machine */
-		emit_port_changed(m, sysname ? sysname : "?", action == SD_DEVICE_REMOVE ? "detached" : "changed");
-	}
-	return 0;
+        if (sd_device_get_sysattr_value(dev, "role", &role) >= 0 && role) {
+            snprintf(m->role, sizeof(m->role), "%s", role);
+            /* state machine: device role → bind gadget; host role → unbind */
+            if (strcmp(role, "device") == 0)
+                write_attr("/sys/kernel/config/usb_gadget/projection/UDC", "38100000.usb");
+            emit_port_changed(m, "port0", role);
+        }
+    } else if (subsystem && strcmp(subsystem, "typec") == 0) {
+        /* port0-partner add/remove, data_role changes → feed port state machine */
+        emit_port_changed(m, sysname ? sysname : "?", action == SD_DEVICE_REMOVE ? "detached" : "changed");
+    }
+    return 0;
 }
 
 static int method_set_role(sd_bus_message *msg, void *userdata, sd_bus_error *err)
 {
-	const char *port, *role;
-	char path[128];
-	int r = sd_bus_message_read(msg, "ss", &port, &role);
+    const char *port, *role;
+    char path[128];
+    int r = sd_bus_message_read(msg, "ss", &port, &role);
 
-	if (r < 0)
-		return r;
-	if (strcmp(role, "host") && strcmp(role, "device"))
-		return sd_bus_error_set(err, SD_BUS_ERROR_INVALID_ARGS, "role must be host or device");
-	snprintf(path, sizeof(path), "/sys/class/typec/%s/data_role", port);
-	if (write_attr(path, role) < 0)                    /* triggers PD DR_Swap */
-		return sd_bus_error_set_errno(err, -EIO);
-	return sd_bus_reply_method_return(msg, "");
+    if (r < 0)
+        return r;
+    if (strcmp(role, "host") && strcmp(role, "device"))
+        return sd_bus_error_set(err, SD_BUS_ERROR_INVALID_ARGS, "role must be host or device");
+    snprintf(path, sizeof(path), "/sys/class/typec/%s/data_role", port);
+    if (write_attr(path, role) < 0)                    /* triggers PD DR_Swap */
+        return sd_bus_error_set_errno(err, -EIO);
+    return sd_bus_reply_method_return(msg, "");
 }
 
 static int prop_version(sd_bus *bus, const char *path, const char *iface, const char *prop,
-			sd_bus_message *reply, void *userdata, sd_bus_error *err)
+            sd_bus_message *reply, void *userdata, sd_bus_error *err)
 {
-	return sd_bus_message_append(reply, "s", "1.0");
+    return sd_bus_message_append(reply, "s", "1.0");
 }
 
 static const sd_bus_vtable manager_vtable[] = {
-	SD_BUS_VTABLE_START(0),
-	SD_BUS_METHOD("SetRole", "ss", "", method_set_role, 0),
-	SD_BUS_SIGNAL("PortChanged", "ss", 0),
-	SD_BUS_PROPERTY("Version", "s", prop_version, 0, SD_BUS_VTABLE_PROPERTY_CONST),
-	SD_BUS_VTABLE_END
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("SetRole", "ss", "", method_set_role, 0),
+    SD_BUS_SIGNAL("PortChanged", "ss", 0),
+    SD_BUS_PROPERTY("Version", "s", prop_version, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_VTABLE_END
 };
 
 int main(void)
 {
-	struct manager m = { .role = "none" };
-	int r;
+    struct manager m = { .role = "none" };
+    int r;
 
-	sd_event_default(&m.event);
+    sd_event_default(&m.event);
 
-	r = sd_bus_open_system(&m.bus);
-	if (r < 0)
-		return 1;
-	sd_bus_add_object_vtable(m.bus, NULL, "/com/example/UsbManager1",
-				 "com.example.UsbManager1", manager_vtable, &m);
-	sd_bus_request_name(m.bus, "com.example.UsbManager1", 0);
-	sd_bus_attach_event(m.bus, m.event, SD_EVENT_PRIORITY_NORMAL);
+    r = sd_bus_open_system(&m.bus);
+    if (r < 0)
+        return 1;
+    sd_bus_add_object_vtable(m.bus, NULL, "/com/example/UsbManager1",
+                 "com.example.UsbManager1", manager_vtable, &m);
+    sd_bus_request_name(m.bus, "com.example.UsbManager1", 0);
+    sd_bus_attach_event(m.bus, m.event, SD_EVENT_PRIORITY_NORMAL);
 
-	sd_device_monitor_new(&m.monitor);
-	sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "usb_role", NULL);
-	sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "typec", NULL);
-	sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "udc", NULL);
-	sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "usb", "usb_device");
-	sd_device_monitor_attach_event(m.monitor, m.event);
-	sd_device_monitor_start(m.monitor, on_uevent, &m);
+    sd_device_monitor_new(&m.monitor);
+    sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "usb_role", NULL);
+    sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "typec", NULL);
+    sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "udc", NULL);
+    sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "usb", "usb_device");
+    sd_device_monitor_attach_event(m.monitor, m.event);
+    sd_device_monitor_start(m.monitor, on_uevent, &m);
 
-	/* In a real daemon, also enumerate current state at start-up (sd_device_enumerator),
-	 * because events that happened before start are not replayed. */
-	r = sd_event_loop(m.event);
+    /* In a real daemon, also enumerate current state at start-up (sd_device_enumerator),
+     * because events that happened before start are not replayed. */
+    r = sd_event_loop(m.event);
 
-	sd_device_monitor_unref(m.monitor);
-	sd_bus_unref(m.bus);
-	sd_event_unref(m.event);
-	return r < 0 ? 1 : 0;
+    sd_device_monitor_unref(m.monitor);
+    sd_bus_unref(m.bus);
+    sd_event_unref(m.event);
+    return r < 0 ? 1 : 0;
 }
 ```
 

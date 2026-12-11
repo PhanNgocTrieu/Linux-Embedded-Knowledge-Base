@@ -66,23 +66,23 @@ sequenceDiagram
 
 int main(int argc, char **argv)
 {
-	if (argc < 2) return 2;
-	int fd = open(argv[1], O_RDONLY | O_CLOEXEC);
-	struct stat st;
-	if (fd < 0 || fstat(fd, &st) < 0) { perror(argv[1]); return 1; }
-	if (st.st_size == 0) { puts("0"); return 0; }     /* mmap of length 0 fails */
+    if (argc < 2) return 2;
+    int fd = open(argv[1], O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) < 0) { perror(argv[1]); return 1; }
+    if (st.st_size == 0) { puts("0"); return 0; }     /* mmap of length 0 fails */
 
-	const char *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-	if (p == MAP_FAILED) { perror("mmap"); return 1; }
-	close(fd);                                         /* mapping keeps the file referenced */
+    const char *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) { perror("mmap"); return 1; }
+    close(fd);                                         /* mapping keeps the file referenced */
 
-	madvise((void *)p, st.st_size, MADV_SEQUENTIAL);   /* hint: aggressive read-ahead */
-	long lines = 0;
-	for (off_t i = 0; i < st.st_size; i++)
-		lines += p[i] == '\n';
-	munmap((void *)p, st.st_size);
-	printf("%ld\n", lines);
-	return 0;
+    madvise((void *)p, st.st_size, MADV_SEQUENTIAL);   /* hint: aggressive read-ahead */
+    long lines = 0;
+    for (off_t i = 0; i < st.st_size; i++)
+        lines += p[i] == '\n';
+    munmap((void *)p, st.st_size);
+    printf("%ld\n", lines);
+    return 0;
 }
 ```
 

@@ -50,21 +50,21 @@ struct event { int type; int port; char info[56]; };   /* 64 bytes */
 
 int main(void)
 {
-	struct mq_attr attr = { .mq_maxmsg = 10, .mq_msgsize = sizeof(struct event) };
-	mqd_t q = mq_open(QNAME, O_CREAT | O_RDONLY | O_CLOEXEC, 0660, &attr);
-	if (q == (mqd_t)-1) { perror("mq_open"); return 1; }
+    struct mq_attr attr = { .mq_maxmsg = 10, .mq_msgsize = sizeof(struct event) };
+    mqd_t q = mq_open(QNAME, O_CREAT | O_RDONLY | O_CLOEXEC, 0660, &attr);
+    if (q == (mqd_t)-1) { perror("mq_open"); return 1; }
 
-	for (;;) {
-		struct event ev;
-		unsigned prio;
-		/* buffer must be >= mq_msgsize, otherwise EMSGSIZE */
-		ssize_t n = mq_receive(q, (char *)&ev, sizeof(ev), &prio);
-		if (n < 0) { perror("mq_receive"); break; }
-		printf("prio=%u type=%d port=%d info=%s\n", prio, ev.type, ev.port, ev.info);
-	}
-	mq_close(q);
-	mq_unlink(QNAME);
-	return 0;
+    for (;;) {
+        struct event ev;
+        unsigned prio;
+        /* buffer must be >= mq_msgsize, otherwise EMSGSIZE */
+        ssize_t n = mq_receive(q, (char *)&ev, sizeof(ev), &prio);
+        if (n < 0) { perror("mq_receive"); break; }
+        printf("prio=%u type=%d port=%d info=%s\n", prio, ev.type, ev.port, ev.info);
+    }
+    mq_close(q);
+    mq_unlink(QNAME);
+    return 0;
 }
 ```
 
@@ -79,19 +79,19 @@ struct event { int type; int port; char info[56]; };
 
 int main(void)
 {
-	mqd_t q = mq_open("/usb-events", O_WRONLY | O_CLOEXEC);
-	if (q == (mqd_t)-1) { perror("mq_open"); return 1; }
+    mqd_t q = mq_open("/usb-events", O_WRONLY | O_CLOEXEC);
+    if (q == (mqd_t)-1) { perror("mq_open"); return 1; }
 
-	struct event ev = { .type = 1, .port = 0 };
-	strncpy(ev.info, "overcurrent", sizeof(ev.info) - 1);
+    struct event ev = { .type = 1, .port = 0 };
+    strncpy(ev.info, "overcurrent", sizeof(ev.info) - 1);
 
-	struct timespec ts;                          /* give up after 1 s if queue is full */
-	clock_gettime(CLOCK_REALTIME, &ts);
-	ts.tv_sec += 1;
-	if (mq_timedsend(q, (const char *)&ev, sizeof(ev), 10 /* high prio */, &ts) < 0)
-		perror("mq_timedsend");
-	mq_close(q);
-	return 0;
+    struct timespec ts;                          /* give up after 1 s if queue is full */
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 1;
+    if (mq_timedsend(q, (const char *)&ev, sizeof(ev), 10 /* high prio */, &ts) < 0)
+        perror("mq_timedsend");
+    mq_close(q);
+    return 0;
 }
 ```
 

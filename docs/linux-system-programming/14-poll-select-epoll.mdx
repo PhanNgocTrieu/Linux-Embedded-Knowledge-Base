@@ -79,57 +79,57 @@ Every pollable file implements `f_op->poll()`, which (1) registers the caller on
 
 static void add(int ep, int fd, uint32_t events)
 {
-	struct epoll_event ev = { .events = events, .data.fd = fd };
-	epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+    struct epoll_event ev = { .events = events, .data.fd = fd };
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
 }
 
 int main(void)
 {
-	int ep = epoll_create1(EPOLL_CLOEXEC);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
 
-	/* 1. UDP socket */
-	int s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(6000) };
-	bind(s, (struct sockaddr *)&a, sizeof(a));
-	add(ep, s, EPOLLIN);
+    /* 1. UDP socket */
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(6000) };
+    bind(s, (struct sockaddr *)&a, sizeof(a));
+    add(ep, s, EPOLLIN);
 
-	/* 2. Periodic 1 s timer */
-	int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-	struct itimerspec its = { .it_interval = { 1, 0 }, .it_value = { 1, 0 } };
-	timerfd_settime(t, 0, &its, NULL);
-	add(ep, t, EPOLLIN);
+    /* 2. Periodic 1 s timer */
+    int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    struct itimerspec its = { .it_interval = { 1, 0 }, .it_value = { 1, 0 } };
+    timerfd_settime(t, 0, &its, NULL);
+    add(ep, t, EPOLLIN);
 
-	/* 3. Signals as a file descriptor */
-	sigset_t m;
-	sigemptyset(&m); sigaddset(&m, SIGINT); sigaddset(&m, SIGTERM);
-	sigprocmask(SIG_BLOCK, &m, NULL);
-	int sf = signalfd(-1, &m, SFD_NONBLOCK | SFD_CLOEXEC);
-	add(ep, sf, EPOLLIN);
+    /* 3. Signals as a file descriptor */
+    sigset_t m;
+    sigemptyset(&m); sigaddset(&m, SIGINT); sigaddset(&m, SIGTERM);
+    sigprocmask(SIG_BLOCK, &m, NULL);
+    int sf = signalfd(-1, &m, SFD_NONBLOCK | SFD_CLOEXEC);
+    add(ep, sf, EPOLLIN);
 
-	for (int running = 1; running;) {
-		struct epoll_event evs[8];
-		int n = epoll_wait(ep, evs, 8, -1);
-		for (int i = 0; i < n; i++) {
-			int fd = evs[i].data.fd;
-			if (fd == s) {
-				char buf[1500];
-				ssize_t len;
-				while ((len = recv(s, buf, sizeof(buf), 0)) > 0)   /* drain */
-					printf("udp: %zd bytes\n", len);
-			} else if (fd == t) {
-				uint64_t expirations;
-				read(t, &expirations, sizeof(expirations));
-				printf("tick (%llu)\n", (unsigned long long)expirations);
-			} else if (fd == sf) {
-				struct signalfd_siginfo si;
-				read(sf, &si, sizeof(si));
-				printf("signal %u → exit\n", si.ssi_signo);
-				running = 0;
-			}
-		}
-	}
-	close(ep);
-	return 0;
+    for (int running = 1; running;) {
+        struct epoll_event evs[8];
+        int n = epoll_wait(ep, evs, 8, -1);
+        for (int i = 0; i < n; i++) {
+            int fd = evs[i].data.fd;
+            if (fd == s) {
+                char buf[1500];
+                ssize_t len;
+                while ((len = recv(s, buf, sizeof(buf), 0)) > 0)   /* drain */
+                    printf("udp: %zd bytes\n", len);
+            } else if (fd == t) {
+                uint64_t expirations;
+                read(t, &expirations, sizeof(expirations));
+                printf("tick (%llu)\n", (unsigned long long)expirations);
+            } else if (fd == sf) {
+                struct signalfd_siginfo si;
+                read(sf, &si, sizeof(si));
+                printf("signal %u → exit\n", si.ssi_signo);
+                running = 0;
+            }
+        }
+    }
+    close(ep);
+    return 0;
 }
 ```
 

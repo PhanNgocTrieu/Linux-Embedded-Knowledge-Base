@@ -95,37 +95,37 @@ flowchart TB
 #include <linux/spi/spi.h>
 
 struct demo_adc {
-	struct spi_device *spi;
-	struct mutex lock;
-	u8 tx[3] __aligned(ARCH_DMA_MINALIGN);   /* DMA-safe buffers: separate cache lines */
-	u8 rx[3];
+    struct spi_device *spi;
+    struct mutex lock;
+    u8 tx[3] __aligned(ARCH_DMA_MINALIGN);   /* DMA-safe buffers: separate cache lines */
+    u8 rx[3];
 };
 
 static int demo_adc_read_channel(struct demo_adc *adc, unsigned int ch)
 {
-	struct spi_transfer xfer = {
-		.tx_buf = adc->tx,
-		.rx_buf = adc->rx,
-		.len = 3,                          /* full duplex: 1 cmd byte + 2 data bytes */
-	};
-	int ret;
+    struct spi_transfer xfer = {
+        .tx_buf = adc->tx,
+        .rx_buf = adc->rx,
+        .len = 3,                          /* full duplex: 1 cmd byte + 2 data bytes */
+    };
+    int ret;
 
-	mutex_lock(&adc->lock);                /* buffers are shared per device */
-	adc->tx[0] = 0x80 | (ch << 4);
-	adc->tx[1] = adc->tx[2] = 0;
-	ret = spi_sync_transfer(adc->spi, &xfer, 1);
-	if (!ret)
-		ret = ((adc->rx[1] << 8) | adc->rx[2]) & 0x0fff;
-	mutex_unlock(&adc->lock);
-	return ret;
+    mutex_lock(&adc->lock);                /* buffers are shared per device */
+    adc->tx[0] = 0x80 | (ch << 4);
+    adc->tx[1] = adc->tx[2] = 0;
+    ret = spi_sync_transfer(adc->spi, &xfer, 1);
+    if (!ret)
+        ret = ((adc->rx[1] << 8) | adc->rx[2]) & 0x0fff;
+    mutex_unlock(&adc->lock);
+    return ret;
 }
 
 static ssize_t in_voltage0_raw_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct demo_adc *adc = spi_get_drvdata(to_spi_device(dev));
-	int val = demo_adc_read_channel(adc, 0);
+    struct demo_adc *adc = spi_get_drvdata(to_spi_device(dev));
+    int val = demo_adc_read_channel(adc, 0);
 
-	return val < 0 ? val : sysfs_emit(buf, "%d\n", val);
+    return val < 0 ? val : sysfs_emit(buf, "%d\n", val);
 }
 static DEVICE_ATTR_RO(in_voltage0_raw);
 
@@ -134,49 +134,49 @@ ATTRIBUTE_GROUPS(demo_adc);
 
 static int demo_adc_probe(struct spi_device *spi)
 {
-	struct demo_adc *adc;
-	int ret;
+    struct demo_adc *adc;
+    int ret;
 
-	spi->bits_per_word = 8;
-	ret = spi_setup(spi);                  /* apply mode/speed from DT */
-	if (ret)
-		return ret;
+    spi->bits_per_word = 8;
+    ret = spi_setup(spi);                  /* apply mode/speed from DT */
+    if (ret)
+        return ret;
 
-	adc = devm_kzalloc(&spi->dev, sizeof(*adc), GFP_KERNEL);
-	if (!adc)
-		return -ENOMEM;
-	adc->spi = spi;
-	mutex_init(&adc->lock);
-	spi_set_drvdata(spi, adc);
+    adc = devm_kzalloc(&spi->dev, sizeof(*adc), GFP_KERNEL);
+    if (!adc)
+        return -ENOMEM;
+    adc->spi = spi;
+    mutex_init(&adc->lock);
+    spi_set_drvdata(spi, adc);
 
-	ret = demo_adc_read_channel(adc, 0);   /* sanity check */
-	if (ret < 0)
-		return dev_err_probe(&spi->dev, ret, "ADC not responding\n");
-	dev_info(&spi->dev, "mode %u, %u Hz, ch0=%d\n", (u32)(spi->mode & SPI_MODE_X_MASK),
-		 spi->max_speed_hz, ret);
-	return 0;
+    ret = demo_adc_read_channel(adc, 0);   /* sanity check */
+    if (ret < 0)
+        return dev_err_probe(&spi->dev, ret, "ADC not responding\n");
+    dev_info(&spi->dev, "mode %u, %u Hz, ch0=%d\n", (u32)(spi->mode & SPI_MODE_X_MASK),
+         spi->max_speed_hz, ret);
+    return 0;
 }
 
 static const struct of_device_id demo_adc_of_match[] = {
-	{ .compatible = "demo,adc12" },
-	{ }
+    { .compatible = "demo,adc12" },
+    { }
 };
 MODULE_DEVICE_TABLE(of, demo_adc_of_match);
 
 static const struct spi_device_id demo_adc_ids[] = {
-	{ "adc12" },
-	{ }
+    { "adc12" },
+    { }
 };
 MODULE_DEVICE_TABLE(spi, demo_adc_ids);
 
 static struct spi_driver demo_adc_driver = {
-	.driver = {
-		.name = "demo-adc",
-		.of_match_table = demo_adc_of_match,
-		.dev_groups = demo_adc_groups,
-	},
-	.probe = demo_adc_probe,
-	.id_table = demo_adc_ids,
+    .driver = {
+        .name = "demo-adc",
+        .of_match_table = demo_adc_of_match,
+        .dev_groups = demo_adc_groups,
+    },
+    .probe = demo_adc_probe,
+    .id_table = demo_adc_ids,
 };
 module_spi_driver(demo_adc_driver);
 MODULE_LICENSE("GPL");

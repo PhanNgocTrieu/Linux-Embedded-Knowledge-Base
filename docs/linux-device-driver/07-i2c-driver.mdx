@@ -95,99 +95,99 @@ The I2C core creates an `i2c_client` for each child node at boot (when the adapt
 #define REG_CONF 0x01
 
 struct demo_tmp {
-	struct regmap *map;
+    struct regmap *map;
 };
 
 static const struct regmap_config demo_tmp_regmap = {
-	.reg_bits = 8,
-	.val_bits = 16,                 /* 16-bit registers, big-endian by default for I2C */
-	.max_register = REG_CONF,
+    .reg_bits = 8,
+    .val_bits = 16,                 /* 16-bit registers, big-endian by default for I2C */
+    .max_register = REG_CONF,
 };
 
 static int demo_tmp_read(struct device *dev, enum hwmon_sensor_types type,
-			 u32 attr, int channel, long *val)
+             u32 attr, int channel, long *val)
 {
-	struct demo_tmp *t = dev_get_drvdata(dev);
-	unsigned int raw;
-	int ret;
+    struct demo_tmp *t = dev_get_drvdata(dev);
+    unsigned int raw;
+    int ret;
 
-	if (type != hwmon_temp || attr != hwmon_temp_input)
-		return -EOPNOTSUPP;
-	ret = regmap_read(t->map, REG_TEMP, &raw);        /* sleeps: process context */
-	if (ret)
-		return ret;
-	*val = ((s16)raw >> 4) * 625 / 10;                 /* → millidegrees Celsius */
-	return 0;
+    if (type != hwmon_temp || attr != hwmon_temp_input)
+        return -EOPNOTSUPP;
+    ret = regmap_read(t->map, REG_TEMP, &raw);        /* sleeps: process context */
+    if (ret)
+        return ret;
+    *val = ((s16)raw >> 4) * 625 / 10;                 /* → millidegrees Celsius */
+    return 0;
 }
 
 static umode_t demo_tmp_is_visible(const void *data, enum hwmon_sensor_types type,
-				   u32 attr, int channel)
+                   u32 attr, int channel)
 {
-	return (type == hwmon_temp && attr == hwmon_temp_input) ? 0444 : 0;
+    return (type == hwmon_temp && attr == hwmon_temp_input) ? 0444 : 0;
 }
 
 static const struct hwmon_ops demo_tmp_hwmon_ops = {
-	.is_visible = demo_tmp_is_visible,
-	.read = demo_tmp_read,
+    .is_visible = demo_tmp_is_visible,
+    .read = demo_tmp_read,
 };
 
 static const struct hwmon_channel_info * const demo_tmp_info[] = {
-	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
-	NULL
+    HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
+    NULL
 };
 
 static const struct hwmon_chip_info demo_tmp_chip = {
-	.ops = &demo_tmp_hwmon_ops,
-	.info = demo_tmp_info,
+    .ops = &demo_tmp_hwmon_ops,
+    .info = demo_tmp_info,
 };
 
 static int demo_tmp_probe(struct i2c_client *client)
 {
-	struct device *dev = &client->dev;
-	struct device *hwmon;
-	struct demo_tmp *t;
-	unsigned int conf;
-	int ret;
+    struct device *dev = &client->dev;
+    struct device *hwmon;
+    struct demo_tmp *t;
+    unsigned int conf;
+    int ret;
 
-	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_WORD_DATA))
-		return -EOPNOTSUPP;
+    if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_WORD_DATA))
+        return -EOPNOTSUPP;
 
-	t = devm_kzalloc(dev, sizeof(*t), GFP_KERNEL);
-	if (!t)
-		return -ENOMEM;
+    t = devm_kzalloc(dev, sizeof(*t), GFP_KERNEL);
+    if (!t)
+        return -ENOMEM;
 
-	t->map = devm_regmap_init_i2c(client, &demo_tmp_regmap);
-	if (IS_ERR(t->map))
-		return dev_err_probe(dev, PTR_ERR(t->map), "regmap init failed\n");
+    t->map = devm_regmap_init_i2c(client, &demo_tmp_regmap);
+    if (IS_ERR(t->map))
+        return dev_err_probe(dev, PTR_ERR(t->map), "regmap init failed\n");
 
-	/* verify the chip answers before registering anything */
-	ret = regmap_read(t->map, REG_CONF, &conf);
-	if (ret)
-		return dev_err_probe(dev, ret, "no response at 0x%02x\n", client->addr);
+    /* verify the chip answers before registering anything */
+    ret = regmap_read(t->map, REG_CONF, &conf);
+    if (ret)
+        return dev_err_probe(dev, ret, "no response at 0x%02x\n", client->addr);
 
-	hwmon = devm_hwmon_device_register_with_info(dev, "demo_tmp", t, &demo_tmp_chip, NULL);
-	return PTR_ERR_OR_ZERO(hwmon);
+    hwmon = devm_hwmon_device_register_with_info(dev, "demo_tmp", t, &demo_tmp_chip, NULL);
+    return PTR_ERR_OR_ZERO(hwmon);
 }
 
 static const struct of_device_id demo_tmp_of_match[] = {
-	{ .compatible = "demo,tmp-sensor" },
-	{ }
+    { .compatible = "demo,tmp-sensor" },
+    { }
 };
 MODULE_DEVICE_TABLE(of, demo_tmp_of_match);
 
 static const struct i2c_device_id demo_tmp_id[] = {   /* for non-DT instantiation */
-	{ "demo-tmp" },
-	{ }
+    { "demo-tmp" },
+    { }
 };
 MODULE_DEVICE_TABLE(i2c, demo_tmp_id);
 
 static struct i2c_driver demo_tmp_driver = {
-	.driver = {
-		.name = "demo-tmp",
-		.of_match_table = demo_tmp_of_match,
-	},
-	.probe = demo_tmp_probe,
-	.id_table = demo_tmp_id,
+    .driver = {
+        .name = "demo-tmp",
+        .of_match_table = demo_tmp_of_match,
+    },
+    .probe = demo_tmp_probe,
+    .id_table = demo_tmp_id,
 };
 module_i2c_driver(demo_tmp_driver);
 MODULE_LICENSE("GPL");
@@ -203,19 +203,19 @@ MODULE_LICENSE("GPL");
 ```c
 s32 raw = i2c_smbus_read_word_swapped(client, REG_TEMP);   /* big-endian word */
 if (raw < 0)
-	return raw;
+    return raw;
 ```
 
 ### Raw transfers with repeated start
 ```c
 u8 reg = REG_TEMP, buf[2];
 struct i2c_msg msgs[] = {
-	{ .addr = client->addr, .flags = 0,        .len = 1, .buf = &reg },  /* write pointer */
-	{ .addr = client->addr, .flags = I2C_M_RD, .len = 2, .buf = buf },   /* repeated start, read */
+    { .addr = client->addr, .flags = 0,        .len = 1, .buf = &reg },  /* write pointer */
+    { .addr = client->addr, .flags = I2C_M_RD, .len = 2, .buf = buf },   /* repeated start, read */
 };
 int ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
 if (ret != ARRAY_SIZE(msgs))
-	return ret < 0 ? ret : -EIO;
+    return ret < 0 ? ret : -EIO;
 ```
 
 ## Execution flow of a read

@@ -102,34 +102,34 @@ static void die(const char *m) { perror(m); exit(1); }
 
 int main(void)
 {
-	int p[2];
-	if (pipe2(p, O_CLOEXEC) < 0) die("pipe2");
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) die("pipe2");
 
-	pid_t a = fork();
-	if (a < 0) die("fork");
-	if (a == 0) {                              /* writer: dmesg */
-		dup2(p[1], STDOUT_FILENO);             /* dup2 clears CLOEXEC on the new fd */
-		execlp("dmesg", "dmesg", (char *)NULL);
-		_exit(127);
-	}
+    pid_t a = fork();
+    if (a < 0) die("fork");
+    if (a == 0) {                              /* writer: dmesg */
+        dup2(p[1], STDOUT_FILENO);             /* dup2 clears CLOEXEC on the new fd */
+        execlp("dmesg", "dmesg", (char *)NULL);
+        _exit(127);
+    }
 
-	pid_t b = fork();
-	if (b < 0) die("fork");
-	if (b == 0) {                              /* reader: grep > file */
-		int out = open("usb.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-		if (out < 0) _exit(126);
-		dup2(p[0], STDIN_FILENO);
-		dup2(out, STDOUT_FILENO);
-		execlp("grep", "grep", "-i", "usb", (char *)NULL);
-		_exit(127);
-	}
+    pid_t b = fork();
+    if (b < 0) die("fork");
+    if (b == 0) {                              /* reader: grep > file */
+        int out = open("usb.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (out < 0) _exit(126);
+        dup2(p[0], STDIN_FILENO);
+        dup2(out, STDOUT_FILENO);
+        execlp("grep", "grep", "-i", "usb", (char *)NULL);
+        _exit(127);
+    }
 
-	close(p[0]);                               /* parent must close both ends, */
-	close(p[1]);                               /* otherwise grep never sees EOF */
-	int st;
-	waitpid(a, &st, 0);
-	waitpid(b, &st, 0);
-	return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    close(p[0]);                               /* parent must close both ends, */
+    close(p[1]);                               /* otherwise grep never sees EOF */
+    int st;
+    waitpid(a, &st, 0);
+    waitpid(b, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
 ```
 

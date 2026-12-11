@@ -60,7 +60,7 @@ ret = devm_request_irq(dev, irq, demo_isr, 0, dev_name(dev), priv);
 ```c
 /* level-low line from a PMIC/touch/Type-C controller */
 ret = devm_request_threaded_irq(dev, client->irq, NULL, demo_thread_fn,
-				IRQF_ONESHOT, dev_name(dev), priv);
+                IRQF_ONESHOT, dev_name(dev), priv);
 /* trigger type comes from DT: interrupts = <19 IRQ_TYPE_LEVEL_LOW>; */
 ```
 `IRQF_ONESHOT` keeps the line masked until the thread has read the chip's status register over I2C, which de-asserts the line. Without it, a level-triggered interrupt would fire again immediately (storm).
@@ -69,13 +69,13 @@ ret = devm_request_threaded_irq(dev, client->irq, NULL, demo_thread_fn,
 ```c
 static irqreturn_t demo_isr(int irq, void *data)
 {
-	struct demo *d = data;
-	u32 st = readl(d->base + STATUS);
+    struct demo *d = data;
+    u32 st = readl(d->base + STATUS);
 
-	if (!(st & DEMO_IRQ_MASK))
-		return IRQ_NONE;          /* another device on this line */
-	writel(st, d->base + STATUS);
-	return IRQ_HANDLED;
+    if (!(st & DEMO_IRQ_MASK))
+        return IRQ_NONE;          /* another device on this line */
+    writel(st, d->base + STATUS);
+    return IRQ_HANDLED;
 }
 devm_request_irq(dev, irq, demo_isr, IRQF_SHARED, "demo", d);
 ```
@@ -86,8 +86,8 @@ priv->gpio = devm_gpiod_get(dev, "detect", GPIOD_IN);
 gpiod_set_debounce(priv->gpio, 5000);          /* hardware debounce if supported (µs) */
 irq = gpiod_to_irq(priv->gpio);
 devm_request_threaded_irq(dev, irq, NULL, detect_fn,
-			  IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-			  "cable-detect", priv);
+              IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+              "cable-detect", priv);
 ```
 If the controller has no hardware debounce, use a delayed work (see [Workqueue](/docs/linux-kernel/workqueue)).
 
@@ -100,24 +100,24 @@ device_init_wakeup(dev, true);                 /* device can wake the system */
 
 static int demo_suspend(struct device *dev)
 {
-	struct demo *d = dev_get_drvdata(dev);
+    struct demo *d = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
-		enable_irq_wake(d->irq);               /* keep it armed during suspend */
-	else
-		disable_irq(d->irq);
-	return 0;
+    if (device_may_wakeup(dev))
+        enable_irq_wake(d->irq);               /* keep it armed during suspend */
+    else
+        disable_irq(d->irq);
+    return 0;
 }
 
 static int demo_resume(struct device *dev)
 {
-	struct demo *d = dev_get_drvdata(dev);
+    struct demo *d = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
-		disable_irq_wake(d->irq);
-	else
-		enable_irq(d->irq);
-	return 0;
+    if (device_may_wakeup(dev))
+        disable_irq_wake(d->irq);
+    else
+        enable_irq(d->irq);
+    return 0;
 }
 ```
 User space controls it via `/sys/devices/.../power/wakeup` (`enabled`/`disabled`). Example: a USB VBUS-detect or Type-C interrupt waking an automotive head unit when a phone is plugged in.

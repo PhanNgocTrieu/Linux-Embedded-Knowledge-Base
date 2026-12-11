@@ -52,22 +52,22 @@ Details per controller: [EHCI](/docs/usb-development/ehci), [OHCI](/docs/usb-dev
 
 ```c title="include/linux/usb/hcd.h (selected hc_driver operations)"
 struct hc_driver {
-	const char *description;
-	size_t hcd_priv_size;
-	irqreturn_t (*irq)(struct usb_hcd *hcd);
-	int flags;                           /* HCD_USB2, HCD_USB3, HCD_SHARED, HCD_BH ... */
-	int (*reset)(struct usb_hcd *hcd);
-	int (*start)(struct usb_hcd *hcd);
-	void (*stop)(struct usb_hcd *hcd);
-	int (*urb_enqueue)(struct usb_hcd *hcd, struct urb *urb, gfp_t mem_flags);
-	int (*urb_dequeue)(struct usb_hcd *hcd, struct urb *urb, int status);
-	void (*endpoint_disable)(struct usb_hcd *hcd, struct usb_host_endpoint *ep);
-	int (*hub_status_data)(struct usb_hcd *hcd, char *buf);       /* root hub */
-	int (*hub_control)(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
-			   u16 wIndex, char *buf, u16 wLength);
-	int (*bus_suspend)(struct usb_hcd *);
-	int (*bus_resume)(struct usb_hcd *);
-	/* xHCI-specific: alloc_dev, address_device, check_bandwidth, add_endpoint ... */
+    const char *description;
+    size_t hcd_priv_size;
+    irqreturn_t (*irq)(struct usb_hcd *hcd);
+    int flags;                           /* HCD_USB2, HCD_USB3, HCD_SHARED, HCD_BH ... */
+    int (*reset)(struct usb_hcd *hcd);
+    int (*start)(struct usb_hcd *hcd);
+    void (*stop)(struct usb_hcd *hcd);
+    int (*urb_enqueue)(struct usb_hcd *hcd, struct urb *urb, gfp_t mem_flags);
+    int (*urb_dequeue)(struct usb_hcd *hcd, struct urb *urb, int status);
+    void (*endpoint_disable)(struct usb_hcd *hcd, struct usb_host_endpoint *ep);
+    int (*hub_status_data)(struct usb_hcd *hcd, char *buf);       /* root hub */
+    int (*hub_control)(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
+               u16 wIndex, char *buf, u16 wLength);
+    int (*bus_suspend)(struct usb_hcd *);
+    int (*bus_resume)(struct usb_hcd *);
+    /* xHCI-specific: alloc_dev, address_device, check_bandwidth, add_endpoint ... */
 };
 ```
 

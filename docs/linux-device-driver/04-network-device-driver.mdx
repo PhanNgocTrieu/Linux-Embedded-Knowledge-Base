@@ -79,99 +79,99 @@ flowchart LR
 #include <linux/netdevice.h>
 
 struct demo_priv {
-	struct net_device *ndev;
-	struct napi_struct napi;
-	/* rings, registers, lock... */
+    struct net_device *ndev;
+    struct napi_struct napi;
+    /* rings, registers, lock... */
 };
 
 static int demo_open(struct net_device *ndev)
 {
-	struct demo_priv *p = netdev_priv(ndev);
+    struct demo_priv *p = netdev_priv(ndev);
 
-	/* power up PHY/MAC, fill RX ring, request IRQ */
-	napi_enable(&p->napi);
-	netif_carrier_on(ndev);            /* real HW: from PHY link-change callback */
-	netif_start_queue(ndev);
-	return 0;
+    /* power up PHY/MAC, fill RX ring, request IRQ */
+    napi_enable(&p->napi);
+    netif_carrier_on(ndev);            /* real HW: from PHY link-change callback */
+    netif_start_queue(ndev);
+    return 0;
 }
 
 static int demo_stop(struct net_device *ndev)
 {
-	struct demo_priv *p = netdev_priv(ndev);
+    struct demo_priv *p = netdev_priv(ndev);
 
-	netif_stop_queue(ndev);
-	napi_disable(&p->napi);
-	netif_carrier_off(ndev);
-	/* stop DMA, free rings */
-	return 0;
+    netif_stop_queue(ndev);
+    napi_disable(&p->napi);
+    netif_carrier_off(ndev);
+    /* stop DMA, free rings */
+    return 0;
 }
 
 static netdev_tx_t demo_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
-	/* Real HW: map skb for DMA, write TX descriptor, ring doorbell.
-	 * If the ring becomes full: netif_stop_queue(ndev) and wake it from TX-complete IRQ. */
-	ndev->stats.tx_packets++;
-	ndev->stats.tx_bytes += skb->len;
-	dev_kfree_skb_any(skb);            /* free after HW is done (here: immediately) */
-	return NETDEV_TX_OK;
+    /* Real HW: map skb for DMA, write TX descriptor, ring doorbell.
+     * If the ring becomes full: netif_stop_queue(ndev) and wake it from TX-complete IRQ. */
+    ndev->stats.tx_packets++;
+    ndev->stats.tx_bytes += skb->len;
+    dev_kfree_skb_any(skb);            /* free after HW is done (here: immediately) */
+    return NETDEV_TX_OK;
 }
 
 static int demo_poll(struct napi_struct *napi, int budget)
 {
-	struct demo_priv *p = container_of(napi, struct demo_priv, napi);
-	int done = 0;
+    struct demo_priv *p = container_of(napi, struct demo_priv, napi);
+    int done = 0;
 
-	while (done < budget /* && rx descriptor ready */) {
-		struct sk_buff *skb = napi_alloc_skb(napi, 1514);
-		if (!skb)
-			break;
-		/* copy or attach received frame, then: */
-		skb->protocol = eth_type_trans(skb, p->ndev);
-		napi_gro_receive(napi, skb);
-		done++;
-		break;                         /* demo: no real hardware */
-	}
-	if (done < budget)
-		napi_complete_done(napi, done);   /* re-enable RX IRQ here */
-	return done;
+    while (done < budget /* && rx descriptor ready */) {
+        struct sk_buff *skb = napi_alloc_skb(napi, 1514);
+        if (!skb)
+            break;
+        /* copy or attach received frame, then: */
+        skb->protocol = eth_type_trans(skb, p->ndev);
+        napi_gro_receive(napi, skb);
+        done++;
+        break;                         /* demo: no real hardware */
+    }
+    if (done < budget)
+        napi_complete_done(napi, done);   /* re-enable RX IRQ here */
+    return done;
 }
 
 static const struct net_device_ops demo_netdev_ops = {
-	.ndo_open            = demo_open,
-	.ndo_stop            = demo_stop,
-	.ndo_start_xmit      = demo_start_xmit,
-	.ndo_set_mac_address = eth_mac_addr,
-	.ndo_validate_addr   = eth_validate_addr,
+    .ndo_open            = demo_open,
+    .ndo_stop            = demo_stop,
+    .ndo_start_xmit      = demo_start_xmit,
+    .ndo_set_mac_address = eth_mac_addr,
+    .ndo_validate_addr   = eth_validate_addr,
 };
 
 static struct net_device *demo_ndev;
 
 static int __init demo_net_init(void)
 {
-	struct demo_priv *p;
-	int ret;
+    struct demo_priv *p;
+    int ret;
 
-	demo_ndev = alloc_etherdev(sizeof(struct demo_priv));   /* ether_setup defaults */
-	if (!demo_ndev)
-		return -ENOMEM;
-	p = netdev_priv(demo_ndev);
-	p->ndev = demo_ndev;
-	demo_ndev->netdev_ops = &demo_netdev_ops;
-	eth_hw_addr_random(demo_ndev);                          /* locally administered MAC */
-	netif_napi_add(demo_ndev, &p->napi, demo_poll);         /* 6.1+: no weight argument */
+    demo_ndev = alloc_etherdev(sizeof(struct demo_priv));   /* ether_setup defaults */
+    if (!demo_ndev)
+        return -ENOMEM;
+    p = netdev_priv(demo_ndev);
+    p->ndev = demo_ndev;
+    demo_ndev->netdev_ops = &demo_netdev_ops;
+    eth_hw_addr_random(demo_ndev);                          /* locally administered MAC */
+    netif_napi_add(demo_ndev, &p->napi, demo_poll);         /* 6.1+: no weight argument */
 
-	ret = register_netdev(demo_ndev);                       /* interface 'eth%d' appears */
-	if (ret) {
-		free_netdev(demo_ndev);
-		return ret;
-	}
-	return 0;
+    ret = register_netdev(demo_ndev);                       /* interface 'eth%d' appears */
+    if (ret) {
+        free_netdev(demo_ndev);
+        return ret;
+    }
+    return 0;
 }
 
 static void __exit demo_net_exit(void)
 {
-	unregister_netdev(demo_ndev);
-	free_netdev(demo_ndev);
+    unregister_netdev(demo_ndev);
+    free_netdev(demo_ndev);
 }
 
 module_init(demo_net_init);

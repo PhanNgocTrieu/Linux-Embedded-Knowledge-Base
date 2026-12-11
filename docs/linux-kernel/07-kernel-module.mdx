@@ -97,37 +97,37 @@ module_param(period_ms, uint, 0644);            /* writable at runtime by root *
 MODULE_PARM_DESC(period_ms, "Heartbeat period in milliseconds");
 
 struct hello_ctx {
-	struct timer_list timer;
-	unsigned long count;
+    struct timer_list timer;
+    unsigned long count;
 };
 static struct hello_ctx *ctx;
 
 static void hello_tick(struct timer_list *t)
 {
-	struct hello_ctx *c = from_timer(c, t, timer);   /* container_of for timers */
+    struct hello_ctx *c = from_timer(c, t, timer);   /* container_of for timers */
 
-	c->count++;
-	pr_info("tick %lu\n", c->count);
-	mod_timer(&c->timer, jiffies + msecs_to_jiffies(READ_ONCE(period_ms)));
+    c->count++;
+    pr_info("tick %lu\n", c->count);
+    mod_timer(&c->timer, jiffies + msecs_to_jiffies(READ_ONCE(period_ms)));
 }
 
 static int __init hello_init(void)
 {
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
-		return -ENOMEM;                         /* failure: module is not loaded */
+    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx)
+        return -ENOMEM;                         /* failure: module is not loaded */
 
-	timer_setup(&ctx->timer, hello_tick, 0);
-	mod_timer(&ctx->timer, jiffies + msecs_to_jiffies(period_ms));
-	pr_info("hello, %s (period %u ms)\n", who, period_ms);
-	return 0;
+    timer_setup(&ctx->timer, hello_tick, 0);
+    mod_timer(&ctx->timer, jiffies + msecs_to_jiffies(period_ms));
+    pr_info("hello, %s (period %u ms)\n", who, period_ms);
+    return 0;
 }
 
 static void __exit hello_exit(void)
 {
-	timer_delete_sync(&ctx->timer);             /* wait for a running callback to finish */
-	pr_info("goodbye after %lu ticks\n", ctx->count);
-	kfree(ctx);
+    timer_delete_sync(&ctx->timer);             /* wait for a running callback to finish */
+    pr_info("goodbye after %lu ticks\n", ctx->count);
+    kfree(ctx);
 }
 
 module_init(hello_init);
@@ -168,24 +168,24 @@ Real init functions acquire several resources. Use the `goto` unwind pattern so 
 ```c
 static int __init demo_init(void)
 {
-	int ret;
+    int ret;
 
-	ret = alloc_chrdev_region(&devt, 0, 1, "demo");
-	if (ret)
-		return ret;
-	ret = register_something();
-	if (ret)
-		goto err_unregister_chrdev;
-	ret = start_hardware();
-	if (ret)
-		goto err_unregister_something;
-	return 0;
+    ret = alloc_chrdev_region(&devt, 0, 1, "demo");
+    if (ret)
+        return ret;
+    ret = register_something();
+    if (ret)
+        goto err_unregister_chrdev;
+    ret = start_hardware();
+    if (ret)
+        goto err_unregister_something;
+    return 0;
 
 err_unregister_something:
-	unregister_something();
+    unregister_something();
 err_unregister_chrdev:
-	unregister_chrdev_region(devt, 1);
-	return ret;
+    unregister_chrdev_region(devt, 1);
+    return ret;
 }
 ```
 

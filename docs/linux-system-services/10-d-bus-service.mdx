@@ -55,91 +55,91 @@ flowchart TB
 #define IFACE "com.example.Demo1"
 
 struct demo {
-	sd_bus *bus;
-	char mode[16];
-	uint32_t counter;
+    sd_bus *bus;
+    char mode[16];
+    uint32_t counter;
 };
 
 /* method: SetMode(s) */
 static int method_set_mode(sd_bus_message *m, void *userdata, sd_bus_error *err)
 {
-	struct demo *d = userdata;
-	const char *mode;
-	int r = sd_bus_message_read(m, "s", &mode);
+    struct demo *d = userdata;
+    const char *mode;
+    int r = sd_bus_message_read(m, "s", &mode);
 
-	if (r < 0)
-		return r;
-	if (strcmp(mode, "normal") && strcmp(mode, "service"))
-		return sd_bus_error_setf(err, SD_BUS_ERROR_INVALID_ARGS, "unknown mode '%s'", mode);
+    if (r < 0)
+        return r;
+    if (strcmp(mode, "normal") && strcmp(mode, "service"))
+        return sd_bus_error_setf(err, SD_BUS_ERROR_INVALID_ARGS, "unknown mode '%s'", mode);
 
-	/* authorization example: only root (uid 0) may enter service mode */
-	if (!strcmp(mode, "service")) {
-		sd_bus_creds *creds = NULL;
-		uid_t uid;
+    /* authorization example: only root (uid 0) may enter service mode */
+    if (!strcmp(mode, "service")) {
+        sd_bus_creds *creds = NULL;
+        uid_t uid;
 
-		r = sd_bus_query_sender_creds(m, SD_BUS_CREDS_EUID, &creds);
-		if (r < 0)
-			return r;
-		r = sd_bus_creds_get_euid(creds, &uid);
-		sd_bus_creds_unref(creds);
-		if (r < 0 || uid != 0)
-			return sd_bus_error_set(err, SD_BUS_ERROR_ACCESS_DENIED, "service mode requires root");
-	}
+        r = sd_bus_query_sender_creds(m, SD_BUS_CREDS_EUID, &creds);
+        if (r < 0)
+            return r;
+        r = sd_bus_creds_get_euid(creds, &uid);
+        sd_bus_creds_unref(creds);
+        if (r < 0 || uid != 0)
+            return sd_bus_error_set(err, SD_BUS_ERROR_ACCESS_DENIED, "service mode requires root");
+    }
 
-	snprintf(d->mode, sizeof(d->mode), "%s", mode);
-	d->counter++;
-	sd_bus_emit_properties_changed(d->bus, OBJ, IFACE, "Mode", "Changes", NULL);
-	sd_bus_emit_signal(d->bus, OBJ, IFACE, "ModeSwitched", "s", d->mode);
-	return sd_bus_reply_method_return(m, "");
+    snprintf(d->mode, sizeof(d->mode), "%s", mode);
+    d->counter++;
+    sd_bus_emit_properties_changed(d->bus, OBJ, IFACE, "Mode", "Changes", NULL);
+    sd_bus_emit_signal(d->bus, OBJ, IFACE, "ModeSwitched", "s", d->mode);
+    return sd_bus_reply_method_return(m, "");
 }
 
 /* property getter for Mode */
 static int get_mode(sd_bus *bus, const char *path, const char *iface, const char *prop,
-		    sd_bus_message *reply, void *userdata, sd_bus_error *err)
+            sd_bus_message *reply, void *userdata, sd_bus_error *err)
 {
-	struct demo *d = userdata;
+    struct demo *d = userdata;
 
-	return sd_bus_message_append(reply, "s", d->mode);
+    return sd_bus_message_append(reply, "s", d->mode);
 }
 
 static const sd_bus_vtable demo_vtable[] = {
-	SD_BUS_VTABLE_START(0),
-	SD_BUS_METHOD_WITH_ARGS("SetMode", SD_BUS_ARGS("s", mode), SD_BUS_NO_RESULT,
-				method_set_mode, SD_BUS_VTABLE_UNPRIVILEGED),
-	SD_BUS_PROPERTY("Mode", "s", get_mode, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
-	SD_BUS_PROPERTY("Changes", "u", NULL, offsetof(struct demo, counter),
-			SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
-	SD_BUS_SIGNAL_WITH_ARGS("ModeSwitched", SD_BUS_ARGS("s", mode), 0),
-	SD_BUS_VTABLE_END
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD_WITH_ARGS("SetMode", SD_BUS_ARGS("s", mode), SD_BUS_NO_RESULT,
+                method_set_mode, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_PROPERTY("Mode", "s", get_mode, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("Changes", "u", NULL, offsetof(struct demo, counter),
+            SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_SIGNAL_WITH_ARGS("ModeSwitched", SD_BUS_ARGS("s", mode), 0),
+    SD_BUS_VTABLE_END
 };
 
 int main(void)
 {
-	struct demo d = { .mode = "normal" };
-	sd_bus_slot *slot = NULL;
-	sd_event *ev = NULL;
-	int r;
+    struct demo d = { .mode = "normal" };
+    sd_bus_slot *slot = NULL;
+    sd_event *ev = NULL;
+    int r;
 
-	r = sd_event_default(&ev);
-	if (r < 0)
-		return 1;
-	r = sd_bus_open_system(&d.bus);
-	if (r < 0)
-		return 1;
-	r = sd_bus_add_object_vtable(d.bus, &slot, OBJ, IFACE, demo_vtable, &d);
-	if (r < 0)
-		return 1;
-	r = sd_bus_request_name(d.bus, "com.example.Demo1", 0);
-	if (r < 0)
-		return 1;
-	sd_bus_attach_event(d.bus, ev, SD_EVENT_PRIORITY_NORMAL);
-	sd_notify(0, "READY=1");
-	r = sd_event_loop(ev);
+    r = sd_event_default(&ev);
+    if (r < 0)
+        return 1;
+    r = sd_bus_open_system(&d.bus);
+    if (r < 0)
+        return 1;
+    r = sd_bus_add_object_vtable(d.bus, &slot, OBJ, IFACE, demo_vtable, &d);
+    if (r < 0)
+        return 1;
+    r = sd_bus_request_name(d.bus, "com.example.Demo1", 0);
+    if (r < 0)
+        return 1;
+    sd_bus_attach_event(d.bus, ev, SD_EVENT_PRIORITY_NORMAL);
+    sd_notify(0, "READY=1");
+    r = sd_event_loop(ev);
 
-	sd_bus_slot_unref(slot);
-	sd_bus_flush_close_unref(d.bus);
-	sd_event_unref(ev);
-	return r < 0 ? 1 : 0;
+    sd_bus_slot_unref(slot);
+    sd_bus_flush_close_unref(d.bus);
+    sd_event_unref(ev);
+    return r < 0 ? 1 : 0;
 }
 ```
 

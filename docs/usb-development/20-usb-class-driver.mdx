@@ -71,28 +71,28 @@ Many USB network drivers share `drivers/net/usb/usbnet.c`, which implements netd
 
 ```c title="Shape of a usbnet minidriver"
 static const struct driver_info demo_info = {
-	.description = "Demo USB Ethernet",
-	.flags       = FLAG_ETHER | FLAG_LINK_INTR,
-	.bind        = demo_bind,        /* find endpoints, read MAC, set dev->hard_mtu */
-	.unbind      = demo_unbind,
-	.rx_fixup    = demo_rx_fixup,    /* strip headers / split aggregated frames */
-	.tx_fixup    = demo_tx_fixup,    /* add headers / aggregate */
-	.status      = demo_status,      /* interrupt-endpoint notifications (link) */
+    .description = "Demo USB Ethernet",
+    .flags       = FLAG_ETHER | FLAG_LINK_INTR,
+    .bind        = demo_bind,        /* find endpoints, read MAC, set dev->hard_mtu */
+    .unbind      = demo_unbind,
+    .rx_fixup    = demo_rx_fixup,    /* strip headers / split aggregated frames */
+    .tx_fixup    = demo_tx_fixup,    /* add headers / aggregate */
+    .status      = demo_status,      /* interrupt-endpoint notifications (link) */
 };
 
 static const struct usb_device_id demo_ids[] = {
-	{ USB_DEVICE(0x1234, 0x5678), .driver_info = (unsigned long)&demo_info },
-	{ }
+    { USB_DEVICE(0x1234, 0x5678), .driver_info = (unsigned long)&demo_info },
+    { }
 };
 
 static struct usb_driver demo_net_driver = {
-	.name = "demo_net",
-	.id_table = demo_ids,
-	.probe = usbnet_probe,
-	.disconnect = usbnet_disconnect,
-	.suspend = usbnet_suspend,
-	.resume = usbnet_resume,
-	.supports_autosuspend = 1,
+    .name = "demo_net",
+    .id_table = demo_ids,
+    .probe = usbnet_probe,
+    .disconnect = usbnet_disconnect,
+    .suspend = usbnet_suspend,
+    .resume = usbnet_resume,
+    .supports_autosuspend = 1,
 };
 ```
 

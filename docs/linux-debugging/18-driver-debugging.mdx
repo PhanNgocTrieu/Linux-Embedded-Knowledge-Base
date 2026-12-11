@@ -213,20 +213,20 @@ A small module showing the three instrumentation styles a driver should have: **
 #include <linux/tracepoint.h>
 
 TRACE_EVENT(demo_xfer,
-	TP_PROTO(unsigned int ep, int len, int status),
-	TP_ARGS(ep, len, status),
-	TP_STRUCT__entry(
-		__field(unsigned int, ep)
-		__field(int, len)
-		__field(int, status)
-	),
-	TP_fast_assign(
-		__entry->ep = ep;
-		__entry->len = len;
-		__entry->status = status;
-	),
-	TP_printk("ep=%u len=%d status=%d",
-		  __entry->ep, __entry->len, __entry->status)
+    TP_PROTO(unsigned int ep, int len, int status),
+    TP_ARGS(ep, len, status),
+    TP_STRUCT__entry(
+        __field(unsigned int, ep)
+        __field(int, len)
+        __field(int, status)
+    ),
+    TP_fast_assign(
+        __entry->ep = ep;
+        __entry->len = len;
+        __entry->status = status;
+    ),
+    TP_printk("ep=%u len=%d status=%d",
+          __entry->ep, __entry->len, __entry->status)
 );
 
 #endif /* _DEMO_TRACE_H */
@@ -255,41 +255,41 @@ static int last_status;
 
 static void xfer_complete(struct timer_list *t)
 {
-	int len = get_random_u32_below(512);
-	int status = (get_random_u32_below(20) == 0) ? -EPROTO : 0;
+    int len = get_random_u32_below(512);
+    int status = (get_random_u32_below(20) == 0) ? -EPROTO : 0;
 
-	trace_demo_xfer(1, len, status);              /* cheap, for every event */
-	if (status) {
-		n_err++;
-		pr_debug("xfer failed: %d\n", status);    /* off unless enabled */
-	} else {
-		n_ok++;
-	}
-	last_status = status;
-	mod_timer(&xfer_timer, jiffies + msecs_to_jiffies(10));
+    trace_demo_xfer(1, len, status);              /* cheap, for every event */
+    if (status) {
+        n_err++;
+        pr_debug("xfer failed: %d\n", status);    /* off unless enabled */
+    } else {
+        n_ok++;
+    }
+    last_status = status;
+    mod_timer(&xfer_timer, jiffies + msecs_to_jiffies(10));
 }
 
 static int state_show(struct seq_file *m, void *unused)
 {
-	seq_printf(m, "ok=%u err=%u last_status=%d\n", n_ok, n_err, last_status);
-	return 0;
+    seq_printf(m, "ok=%u err=%u last_status=%d\n", n_ok, n_err, last_status);
+    return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(state);
 
 static int __init demo_dbg_init(void)
 {
-	dbg_dir = debugfs_create_dir("demo_dbg", NULL);
-	debugfs_create_file("state", 0444, dbg_dir, NULL, &state_fops);
-	debugfs_create_u32("errors", 0644, dbg_dir, &n_err);   /* writable: reset counter */
-	timer_setup(&xfer_timer, xfer_complete, 0);
-	mod_timer(&xfer_timer, jiffies + msecs_to_jiffies(10));
-	return 0;
+    dbg_dir = debugfs_create_dir("demo_dbg", NULL);
+    debugfs_create_file("state", 0444, dbg_dir, NULL, &state_fops);
+    debugfs_create_u32("errors", 0644, dbg_dir, &n_err);   /* writable: reset counter */
+    timer_setup(&xfer_timer, xfer_complete, 0);
+    mod_timer(&xfer_timer, jiffies + msecs_to_jiffies(10));
+    return 0;
 }
 
 static void __exit demo_dbg_exit(void)
 {
-	timer_delete_sync(&xfer_timer);
-	debugfs_remove(dbg_dir);                     /* removes the directory recursively */
+    timer_delete_sync(&xfer_timer);
+    debugfs_remove(dbg_dir);                     /* removes the directory recursively */
 }
 
 module_init(demo_dbg_init);

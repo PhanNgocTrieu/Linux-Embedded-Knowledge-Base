@@ -76,29 +76,29 @@ static DEFINE_MUTEX(cfg_lock);              /* serializes writers */
 
 int get_max_ma(void)                        /* reader: any context, never blocks */
 {
-	int ma;
+    int ma;
 
-	rcu_read_lock();
-	ma = rcu_dereference(cur_cfg)->max_ma;
-	rcu_read_unlock();
-	return ma;
+    rcu_read_lock();
+    ma = rcu_dereference(cur_cfg)->max_ma;
+    rcu_read_unlock();
+    return ma;
 }
 
 int set_cfg(int role, int max_ma)           /* writer: process context */
 {
-	struct port_cfg *new = kmalloc(sizeof(*new), GFP_KERNEL), *old;
+    struct port_cfg *new = kmalloc(sizeof(*new), GFP_KERNEL), *old;
 
-	if (!new)
-		return -ENOMEM;
-	new->role = role;
-	new->max_ma = max_ma;
-	mutex_lock(&cfg_lock);
-	old = rcu_dereference_protected(cur_cfg, lockdep_is_held(&cfg_lock));
-	rcu_assign_pointer(cur_cfg, new);       /* publish (release semantics) */
-	mutex_unlock(&cfg_lock);
-	if (old)
-		kfree_rcu(old, rcu);                /* freed after a grace period */
-	return 0;
+    if (!new)
+        return -ENOMEM;
+    new->role = role;
+    new->max_ma = max_ma;
+    mutex_lock(&cfg_lock);
+    old = rcu_dereference_protected(cur_cfg, lockdep_is_held(&cfg_lock));
+    rcu_assign_pointer(cur_cfg, new);       /* publish (release semantics) */
+    mutex_unlock(&cfg_lock);
+    if (old)
+        kfree_rcu(old, rcu);                /* freed after a grace period */
+    return 0;
 }
 ```
 

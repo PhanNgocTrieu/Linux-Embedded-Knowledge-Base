@@ -73,194 +73,194 @@ sequenceDiagram
 #define DEMO_BUFLEN 512
 
 struct f_demo {
-	struct usb_function func;
-	struct usb_ep *in_ep, *out_ep;
-	struct usb_request *in_req, *out_req;
+    struct usb_function func;
+    struct usb_ep *in_ep, *out_ep;
+    struct usb_request *in_req, *out_req;
 };
 static inline struct f_demo *to_demo(struct usb_function *f)
 {
-	return container_of(f, struct f_demo, func);
+    return container_of(f, struct f_demo, func);
 }
 
 static struct usb_interface_descriptor demo_intf = {
-	.bLength = USB_DT_INTERFACE_SIZE, .bDescriptorType = USB_DT_INTERFACE,
-	.bNumEndpoints = 2, .bInterfaceClass = USB_CLASS_VENDOR_SPEC,
+    .bLength = USB_DT_INTERFACE_SIZE, .bDescriptorType = USB_DT_INTERFACE,
+    .bNumEndpoints = 2, .bInterfaceClass = USB_CLASS_VENDOR_SPEC,
 };
 /* full speed */
 static struct usb_endpoint_descriptor fs_in = {
-	.bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
-	.bEndpointAddress = USB_DIR_IN, .bmAttributes = USB_ENDPOINT_XFER_BULK,
+    .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+    .bEndpointAddress = USB_DIR_IN, .bmAttributes = USB_ENDPOINT_XFER_BULK,
 };
 static struct usb_endpoint_descriptor fs_out = {
-	.bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
-	.bEndpointAddress = USB_DIR_OUT, .bmAttributes = USB_ENDPOINT_XFER_BULK,
+    .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+    .bEndpointAddress = USB_DIR_OUT, .bmAttributes = USB_ENDPOINT_XFER_BULK,
 };
 /* high speed: 512-byte bulk; address filled in from fs_* after autoconfig */
 static struct usb_endpoint_descriptor hs_in = {
-	.bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
-	.bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = cpu_to_le16(512),
+    .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+    .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = cpu_to_le16(512),
 };
 static struct usb_endpoint_descriptor hs_out = {
-	.bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
-	.bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = cpu_to_le16(512),
+    .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+    .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = cpu_to_le16(512),
 };
 static struct usb_descriptor_header *fs_descs[] = {
-	(void *)&demo_intf, (void *)&fs_in, (void *)&fs_out, NULL };
+    (void *)&demo_intf, (void *)&fs_in, (void *)&fs_out, NULL };
 static struct usb_descriptor_header *hs_descs[] = {
-	(void *)&demo_intf, (void *)&hs_in, (void *)&hs_out, NULL };
+    (void *)&demo_intf, (void *)&hs_in, (void *)&hs_out, NULL };
 /* SuperSpeed descriptors (1024 + companion) omitted for brevity */
 
 /* One request per endpoint, sharing one buffer: OUT receives, IN echoes it back.
  * A usb_request must only be queued on the endpoint it was allocated for. */
 static void demo_free_reqs(struct f_demo *d)
 {
-	if (d->out_req) {
-		kfree(d->out_req->buf);
-		usb_ep_free_request(d->out_ep, d->out_req);
-		d->out_req = NULL;
-	}
-	if (d->in_req) {
-		usb_ep_free_request(d->in_ep, d->in_req);
-		d->in_req = NULL;
-	}
+    if (d->out_req) {
+        kfree(d->out_req->buf);
+        usb_ep_free_request(d->out_ep, d->out_req);
+        d->out_req = NULL;
+    }
+    if (d->in_req) {
+        usb_ep_free_request(d->in_ep, d->in_req);
+        d->in_req = NULL;
+    }
 }
 
 static void demo_in_complete(struct usb_ep *ep, struct usb_request *req)
 {
-	struct f_demo *d = ep->driver_data;
+    struct f_demo *d = ep->driver_data;
 
-	if (req->status)                      /* -ESHUTDOWN/-ECONNRESET: endpoint disabled */
-		return;
-	d->out_req->length = DEMO_BUFLEN;     /* echo sent: receive the next packet */
-	usb_ep_queue(d->out_ep, d->out_req, GFP_ATOMIC);
+    if (req->status)                      /* -ESHUTDOWN/-ECONNRESET: endpoint disabled */
+        return;
+    d->out_req->length = DEMO_BUFLEN;     /* echo sent: receive the next packet */
+    usb_ep_queue(d->out_ep, d->out_req, GFP_ATOMIC);
 }
 
 static void demo_out_complete(struct usb_ep *ep, struct usb_request *req)
 {
-	struct f_demo *d = ep->driver_data;
+    struct f_demo *d = ep->driver_data;
 
-	if (req->status)
-		return;
-	d->in_req->buf = req->buf;            /* share the received buffer */
-	d->in_req->length = req->actual;
-	d->in_req->zero = req->actual &&
-			  !(req->actual % usb_endpoint_maxp(d->in_ep->desc));
-	usb_ep_queue(d->in_ep, d->in_req, GFP_ATOMIC);
+    if (req->status)
+        return;
+    d->in_req->buf = req->buf;            /* share the received buffer */
+    d->in_req->length = req->actual;
+    d->in_req->zero = req->actual &&
+              !(req->actual % usb_endpoint_maxp(d->in_ep->desc));
+    usb_ep_queue(d->in_ep, d->in_req, GFP_ATOMIC);
 }
 
 static int demo_alloc_reqs(struct f_demo *d)
 {
-	d->out_req = usb_ep_alloc_request(d->out_ep, GFP_ATOMIC);
-	d->in_req = usb_ep_alloc_request(d->in_ep, GFP_ATOMIC);
-	if (!d->out_req || !d->in_req)
-		goto fail;
-	d->out_req->buf = kmalloc(DEMO_BUFLEN, GFP_ATOMIC);
-	if (!d->out_req->buf)
-		goto fail;
-	d->out_req->length = DEMO_BUFLEN;
-	d->out_req->complete = demo_out_complete;
-	d->in_req->complete = demo_in_complete;
-	return 0;
+    d->out_req = usb_ep_alloc_request(d->out_ep, GFP_ATOMIC);
+    d->in_req = usb_ep_alloc_request(d->in_ep, GFP_ATOMIC);
+    if (!d->out_req || !d->in_req)
+        goto fail;
+    d->out_req->buf = kmalloc(DEMO_BUFLEN, GFP_ATOMIC);
+    if (!d->out_req->buf)
+        goto fail;
+    d->out_req->length = DEMO_BUFLEN;
+    d->out_req->complete = demo_out_complete;
+    d->in_req->complete = demo_in_complete;
+    return 0;
 fail:
-	demo_free_reqs(d);
-	return -ENOMEM;
+    demo_free_reqs(d);
+    return -ENOMEM;
 }
 
 static void demo_disable(struct usb_function *f)
 {
-	struct f_demo *d = to_demo(f);
+    struct f_demo *d = to_demo(f);
 
-	usb_ep_disable(d->in_ep);      /* queued requests complete with -ESHUTDOWN first */
-	usb_ep_disable(d->out_ep);
-	demo_free_reqs(d);
+    usb_ep_disable(d->in_ep);      /* queued requests complete with -ESHUTDOWN first */
+    usb_ep_disable(d->out_ep);
+    demo_free_reqs(d);
 }
 
 static int demo_set_alt(struct usb_function *f, unsigned int intf, unsigned int alt)
 {
-	struct f_demo *d = to_demo(f);
-	struct usb_composite_dev *cdev = f->config->cdev;
-	int ret;
+    struct f_demo *d = to_demo(f);
+    struct usb_composite_dev *cdev = f->config->cdev;
+    int ret;
 
-	demo_disable(f);
-	ret = config_ep_by_speed(cdev->gadget, f, d->in_ep) ?:
-	      config_ep_by_speed(cdev->gadget, f, d->out_ep);
-	if (ret)
-		return ret;
-	ret = usb_ep_enable(d->in_ep);
-	if (ret)
-		return ret;
-	ret = usb_ep_enable(d->out_ep);
-	if (ret) {
-		usb_ep_disable(d->in_ep);
-		return ret;
-	}
-	ret = demo_alloc_reqs(d);
-	if (ret)
-		return ret;
-	return usb_ep_queue(d->out_ep, d->out_req, GFP_ATOMIC);
+    demo_disable(f);
+    ret = config_ep_by_speed(cdev->gadget, f, d->in_ep) ?:
+          config_ep_by_speed(cdev->gadget, f, d->out_ep);
+    if (ret)
+        return ret;
+    ret = usb_ep_enable(d->in_ep);
+    if (ret)
+        return ret;
+    ret = usb_ep_enable(d->out_ep);
+    if (ret) {
+        usb_ep_disable(d->in_ep);
+        return ret;
+    }
+    ret = demo_alloc_reqs(d);
+    if (ret)
+        return ret;
+    return usb_ep_queue(d->out_ep, d->out_req, GFP_ATOMIC);
 }
 
 static int demo_bind(struct usb_configuration *c, struct usb_function *f)
 {
-	struct f_demo *d = to_demo(f);
-	int id = usb_interface_id(c, f);
+    struct f_demo *d = to_demo(f);
+    int id = usb_interface_id(c, f);
 
-	if (id < 0)
-		return id;
-	demo_intf.bInterfaceNumber = id;
+    if (id < 0)
+        return id;
+    demo_intf.bInterfaceNumber = id;
 
-	d->in_ep = usb_ep_autoconfig(c->cdev->gadget, &fs_in);
-	d->out_ep = usb_ep_autoconfig(c->cdev->gadget, &fs_out);
-	if (!d->in_ep || !d->out_ep)
-		return -ENODEV;
-	d->in_ep->driver_data = d;
-	d->out_ep->driver_data = d;
-	hs_in.bEndpointAddress = fs_in.bEndpointAddress;
-	hs_out.bEndpointAddress = fs_out.bEndpointAddress;
-	return usb_assign_descriptors(f, fs_descs, hs_descs, NULL, NULL);
+    d->in_ep = usb_ep_autoconfig(c->cdev->gadget, &fs_in);
+    d->out_ep = usb_ep_autoconfig(c->cdev->gadget, &fs_out);
+    if (!d->in_ep || !d->out_ep)
+        return -ENODEV;
+    d->in_ep->driver_data = d;
+    d->out_ep->driver_data = d;
+    hs_in.bEndpointAddress = fs_in.bEndpointAddress;
+    hs_out.bEndpointAddress = fs_out.bEndpointAddress;
+    return usb_assign_descriptors(f, fs_descs, hs_descs, NULL, NULL);
 }
 
 static void demo_unbind(struct usb_configuration *c, struct usb_function *f)
 {
-	usb_free_all_descriptors(f);
+    usb_free_all_descriptors(f);
 }
 
 static void demo_free_func(struct usb_function *f)
 {
-	kfree(to_demo(f));
+    kfree(to_demo(f));
 }
 
 static struct usb_function *demo_alloc_func(struct usb_function_instance *fi)
 {
-	struct f_demo *d = kzalloc(sizeof(*d), GFP_KERNEL);
+    struct f_demo *d = kzalloc(sizeof(*d), GFP_KERNEL);
 
-	if (!d)
-		return ERR_PTR(-ENOMEM);
-	d->func.name = "demo";
-	d->func.bind = demo_bind;
-	d->func.unbind = demo_unbind;
-	d->func.set_alt = demo_set_alt;
-	d->func.disable = demo_disable;
-	d->func.free_func = demo_free_func;
-	return &d->func;
+    if (!d)
+        return ERR_PTR(-ENOMEM);
+    d->func.name = "demo";
+    d->func.bind = demo_bind;
+    d->func.unbind = demo_unbind;
+    d->func.set_alt = demo_set_alt;
+    d->func.disable = demo_disable;
+    d->func.free_func = demo_free_func;
+    return &d->func;
 }
 
 static void demo_free_inst(struct usb_function_instance *fi)
 {
-	kfree(fi);
+    kfree(fi);
 }
 
 static const struct config_item_type demo_inst_type = { .ct_owner = THIS_MODULE };
 
 static struct usb_function_instance *demo_alloc_inst(void)
 {
-	struct usb_function_instance *fi = kzalloc(sizeof(*fi), GFP_KERNEL);
+    struct usb_function_instance *fi = kzalloc(sizeof(*fi), GFP_KERNEL);
 
-	if (!fi)
-		return ERR_PTR(-ENOMEM);
-	fi->free_func_inst = demo_free_inst;
-	config_group_init_type_name(&fi->group, "", &demo_inst_type);
-	return fi;
+    if (!fi)
+        return ERR_PTR(-ENOMEM);
+    fi->free_func_inst = demo_free_inst;
+    config_group_init_type_name(&fi->group, "", &demo_inst_type);
+    return fi;
 }
 
 DECLARE_USB_FUNCTION_INIT(demo, demo_alloc_inst, demo_alloc_func);

@@ -80,11 +80,11 @@ The driver keeps a small kernel FIFO. `write()` appends data, `read()` blocks un
 #define DEMO_FIFO_SIZE 1024
 
 struct demo_dev {
-	struct cdev cdev;
-	struct mutex lock;                 /* protects fifo against concurrent readers/writers */
-	DECLARE_KFIFO(fifo, u8, DEMO_FIFO_SIZE);
-	wait_queue_head_t readq;
-	wait_queue_head_t writeq;
+    struct cdev cdev;
+    struct mutex lock;                 /* protects fifo against concurrent readers/writers */
+    DECLARE_KFIFO(fifo, u8, DEMO_FIFO_SIZE);
+    wait_queue_head_t readq;
+    wait_queue_head_t writeq;
 };
 
 static dev_t demo_devt;
@@ -93,150 +93,150 @@ static struct demo_dev *demo;
 
 static int demo_open(struct inode *inode, struct file *file)
 {
-	file->private_data = container_of(inode->i_cdev, struct demo_dev, cdev);
-	return nonseekable_open(inode, file);     /* stream device: no lseek */
+    file->private_data = container_of(inode->i_cdev, struct demo_dev, cdev);
+    return nonseekable_open(inode, file);     /* stream device: no lseek */
 }
 
 static ssize_t demo_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
-	struct demo_dev *d = file->private_data;
-	unsigned int copied;
-	int ret;
+    struct demo_dev *d = file->private_data;
+    unsigned int copied;
+    int ret;
 
-	if (mutex_lock_interruptible(&d->lock))
-		return -ERESTARTSYS;
+    if (mutex_lock_interruptible(&d->lock))
+        return -ERESTARTSYS;
 
-	while (kfifo_is_empty(&d->fifo)) {
-		mutex_unlock(&d->lock);
-		if (file->f_flags & O_NONBLOCK)
-			return -EAGAIN;
-		/* sleep until a writer adds data (or a signal arrives) */
-		if (wait_event_interruptible(d->readq, !kfifo_is_empty(&d->fifo)))
-			return -ERESTARTSYS;
-		if (mutex_lock_interruptible(&d->lock))
-			return -ERESTARTSYS;
-	}
+    while (kfifo_is_empty(&d->fifo)) {
+        mutex_unlock(&d->lock);
+        if (file->f_flags & O_NONBLOCK)
+            return -EAGAIN;
+        /* sleep until a writer adds data (or a signal arrives) */
+        if (wait_event_interruptible(d->readq, !kfifo_is_empty(&d->fifo)))
+            return -ERESTARTSYS;
+        if (mutex_lock_interruptible(&d->lock))
+            return -ERESTARTSYS;
+    }
 
-	/* kfifo_to_user copies directly to user memory; may fault → sleeping is OK under a mutex */
-	ret = kfifo_to_user(&d->fifo, buf, count, &copied);
-	mutex_unlock(&d->lock);
-	if (ret)
-		return ret;
-	wake_up_interruptible(&d->writeq);        /* space available for writers */
-	return copied;
+    /* kfifo_to_user copies directly to user memory; may fault → sleeping is OK under a mutex */
+    ret = kfifo_to_user(&d->fifo, buf, count, &copied);
+    mutex_unlock(&d->lock);
+    if (ret)
+        return ret;
+    wake_up_interruptible(&d->writeq);        /* space available for writers */
+    return copied;
 }
 
 static ssize_t demo_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
 {
-	struct demo_dev *d = file->private_data;
-	unsigned int copied;
-	int ret;
+    struct demo_dev *d = file->private_data;
+    unsigned int copied;
+    int ret;
 
-	if (mutex_lock_interruptible(&d->lock))
-		return -ERESTARTSYS;
+    if (mutex_lock_interruptible(&d->lock))
+        return -ERESTARTSYS;
 
-	while (kfifo_is_full(&d->fifo)) {
-		mutex_unlock(&d->lock);
-		if (file->f_flags & O_NONBLOCK)
-			return -EAGAIN;
-		if (wait_event_interruptible(d->writeq, !kfifo_is_full(&d->fifo)))
-			return -ERESTARTSYS;
-		if (mutex_lock_interruptible(&d->lock))
-			return -ERESTARTSYS;
-	}
+    while (kfifo_is_full(&d->fifo)) {
+        mutex_unlock(&d->lock);
+        if (file->f_flags & O_NONBLOCK)
+            return -EAGAIN;
+        if (wait_event_interruptible(d->writeq, !kfifo_is_full(&d->fifo)))
+            return -ERESTARTSYS;
+        if (mutex_lock_interruptible(&d->lock))
+            return -ERESTARTSYS;
+    }
 
-	ret = kfifo_from_user(&d->fifo, buf, count, &copied);
-	mutex_unlock(&d->lock);
-	if (ret)
-		return ret;
-	wake_up_interruptible(&d->readq);         /* data available for readers */
-	return copied;
+    ret = kfifo_from_user(&d->fifo, buf, count, &copied);
+    mutex_unlock(&d->lock);
+    if (ret)
+        return ret;
+    wake_up_interruptible(&d->readq);         /* data available for readers */
+    return copied;
 }
 
 static __poll_t demo_poll(struct file *file, struct poll_table_struct *wait)
 {
-	struct demo_dev *d = file->private_data;
-	__poll_t mask = 0;
+    struct demo_dev *d = file->private_data;
+    __poll_t mask = 0;
 
-	poll_wait(file, &d->readq, wait);          /* register on both queues */
-	poll_wait(file, &d->writeq, wait);
-	mutex_lock(&d->lock);
-	if (!kfifo_is_empty(&d->fifo))
-		mask |= EPOLLIN | EPOLLRDNORM;
-	if (!kfifo_is_full(&d->fifo))
-		mask |= EPOLLOUT | EPOLLWRNORM;
-	mutex_unlock(&d->lock);
-	return mask;
+    poll_wait(file, &d->readq, wait);          /* register on both queues */
+    poll_wait(file, &d->writeq, wait);
+    mutex_lock(&d->lock);
+    if (!kfifo_is_empty(&d->fifo))
+        mask |= EPOLLIN | EPOLLRDNORM;
+    if (!kfifo_is_full(&d->fifo))
+        mask |= EPOLLOUT | EPOLLWRNORM;
+    mutex_unlock(&d->lock);
+    return mask;
 }
 
 static int demo_release(struct inode *inode, struct file *file)
 {
-	return 0;                                  /* nothing per-open to free */
+    return 0;                                  /* nothing per-open to free */
 }
 
 static const struct file_operations demo_fops = {
-	.owner   = THIS_MODULE,                    /* pins module while file is open */
-	.open    = demo_open,
-	.read    = demo_read,
-	.write   = demo_write,
-	.poll    = demo_poll,
-	.release = demo_release,
+    .owner   = THIS_MODULE,                    /* pins module while file is open */
+    .open    = demo_open,
+    .read    = demo_read,
+    .write   = demo_write,
+    .poll    = demo_poll,
+    .release = demo_release,
 };
 
 static int __init demo_init(void)
 {
-	struct device *dev;
-	int ret;
+    struct device *dev;
+    int ret;
 
-	demo = kzalloc(sizeof(*demo), GFP_KERNEL);
-	if (!demo)
-		return -ENOMEM;
-	mutex_init(&demo->lock);
-	INIT_KFIFO(demo->fifo);
-	init_waitqueue_head(&demo->readq);
-	init_waitqueue_head(&demo->writeq);
+    demo = kzalloc(sizeof(*demo), GFP_KERNEL);
+    if (!demo)
+        return -ENOMEM;
+    mutex_init(&demo->lock);
+    INIT_KFIFO(demo->fifo);
+    init_waitqueue_head(&demo->readq);
+    init_waitqueue_head(&demo->writeq);
 
-	ret = alloc_chrdev_region(&demo_devt, 0, 1, "demo");   /* dynamic major */
-	if (ret)
-		goto err_free;
+    ret = alloc_chrdev_region(&demo_devt, 0, 1, "demo");   /* dynamic major */
+    if (ret)
+        goto err_free;
 
-	cdev_init(&demo->cdev, &demo_fops);
-	ret = cdev_add(&demo->cdev, demo_devt, 1);             /* live from now on! */
-	if (ret)
-		goto err_region;
+    cdev_init(&demo->cdev, &demo_fops);
+    ret = cdev_add(&demo->cdev, demo_devt, 1);             /* live from now on! */
+    if (ret)
+        goto err_region;
 
-	demo_class = class_create("demo");                     /* 6.4+: no THIS_MODULE arg */
-	if (IS_ERR(demo_class)) {
-		ret = PTR_ERR(demo_class);
-		goto err_cdev;
-	}
+    demo_class = class_create("demo");                     /* 6.4+: no THIS_MODULE arg */
+    if (IS_ERR(demo_class)) {
+        ret = PTR_ERR(demo_class);
+        goto err_cdev;
+    }
 
-	dev = device_create(demo_class, NULL, demo_devt, NULL, "demo%d", 0);
-	if (IS_ERR(dev)) {
-		ret = PTR_ERR(dev);
-		goto err_class;
-	}
-	pr_info("registered /dev/demo0 (major %d)\n", MAJOR(demo_devt));
-	return 0;
+    dev = device_create(demo_class, NULL, demo_devt, NULL, "demo%d", 0);
+    if (IS_ERR(dev)) {
+        ret = PTR_ERR(dev);
+        goto err_class;
+    }
+    pr_info("registered /dev/demo0 (major %d)\n", MAJOR(demo_devt));
+    return 0;
 
 err_class:
-	class_destroy(demo_class);
+    class_destroy(demo_class);
 err_cdev:
-	cdev_del(&demo->cdev);
+    cdev_del(&demo->cdev);
 err_region:
-	unregister_chrdev_region(demo_devt, 1);
+    unregister_chrdev_region(demo_devt, 1);
 err_free:
-	kfree(demo);
-	return ret;
+    kfree(demo);
+    return ret;
 }
 
 static void __exit demo_exit(void)
 {
-	device_destroy(demo_class, demo_devt);
-	class_destroy(demo_class);
-	cdev_del(&demo->cdev);
-	unregister_chrdev_region(demo_devt, 1);
-	kfree(demo);
+    device_destroy(demo_class, demo_devt);
+    class_destroy(demo_class);
+    cdev_del(&demo->cdev);
+    unregister_chrdev_region(demo_devt, 1);
+    kfree(demo);
 }
 
 module_init(demo_init);
@@ -276,10 +276,10 @@ If you need a single node and do not care about the major number, `misc_register
 
 ```c
 static struct miscdevice demo_misc = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name  = "demo",
-	.fops  = &demo_fops,
-	.mode  = 0666,
+    .minor = MISC_DYNAMIC_MINOR,
+    .name  = "demo",
+    .fops  = &demo_fops,
+    .mode  = 0666,
 };
 /* init: misc_register(&demo_misc); exit: misc_deregister(&demo_misc); */
 ```
@@ -317,19 +317,19 @@ A small C test using `poll()`:
 
 int main(void)
 {
-	int fd = open("/dev/demo0", O_RDONLY | O_NONBLOCK);
-	struct pollfd p = { .fd = fd, .events = POLLIN };
-	char buf[64];
+    int fd = open("/dev/demo0", O_RDONLY | O_NONBLOCK);
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    char buf[64];
 
-	printf("waiting up to 5 s for data...\n");
-	if (poll(&p, 1, 5000) > 0 && (p.revents & POLLIN)) {
-		ssize_t n = read(fd, buf, sizeof(buf) - 1);
-		buf[n > 0 ? n : 0] = 0;
-		printf("got: %s", buf);
-	} else {
-		printf("timeout\n");
-	}
-	return 0;
+    printf("waiting up to 5 s for data...\n");
+    if (poll(&p, 1, 5000) > 0 && (p.revents & POLLIN)) {
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        buf[n > 0 ? n : 0] = 0;
+        printf("got: %s", buf);
+    } else {
+        printf("timeout\n");
+    }
+    return 0;
 }
 ```
 
