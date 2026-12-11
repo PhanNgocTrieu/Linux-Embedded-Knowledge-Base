@@ -1,0 +1,199 @@
+---
+title: IOCTL
+description: Designing and implementing ioctl interfaces — command number encoding with _IO/_IOR/_IOW/_IOWR, the unlocked_ioctl handler, safe argument copying, 32-bit compatibility, uapi headers, and alternatives.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Encode ioctl commands correctly and publish them in a uapi header.
+  - Implement unlocked_ioctl with validation, locking and copy_from_user/copy_to_user.
+  - Make structures 32/64-bit safe and support compat_ioctl.
+  - Decide when an ioctl is the right interface versus sysfs, netlink or configfs.
+related:
+  - linux-device-driver/character-device-driver
+  - linux-device-driver/file-operations
+  - linux-fundamentals/kernel-vs-user-space
+  - linux-device-driver/sysfs
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 6 "ioctl"
+  - Linux kernel documentation, "ioctl based interfaces" — https://docs.kernel.org/driver-api/ioctl.html
+  - Linux kernel documentation, "Ioctl Numbers" — https://docs.kernel.org/userspace-api/ioctl/ioctl-number.html
+  - include/uapi/asm-generic/ioctl.h in the kernel source tree
+---
+
+## Overview
+
+`ioctl()` ("I/O control") is the catch-all system call for device-specific operations that do not fit `read`/`write`: configure a serial port's baud rate, query a USB device, start a capture, set a GPIO line's direction. A driver receives `(file, cmd, arg)` and interprets `arg` according to `cmd`.
+
+## Command encoding
+
+```mermaid
+flowchart LR
+  CMD["32-bit command"] --> DIR["bits 31..30<br/>direction<br/>(none/write/read/rw)"]
+  CMD --> SIZE["bits 29..16<br/>argument size"]
+  CMD --> TYPE["bits 15..8<br/>'magic' type<br/>(e.g. 'D')"]
+  CMD --> NR["bits 7..0<br/>sequence number"]
+```
+
+| Macro | Meaning (from user space's perspective) |
+|---|---|
+| `_IO(type, nr)` | No argument |
+| `_IOR(type, nr, T)` | Kernel writes a `T` back to user (user **reads**) |
+| `_IOW(type, nr, T)` | User passes a `T` to the kernel (user **writes**) |
+| `_IOWR(type, nr, T)` | Both |
+
+Encoding size and direction lets tools like `strace` decode commands and lets the kernel detect mismatched structure sizes. Choose a type letter not used by others (see `ioctl-number.rst`).
+
+## uapi header (shared with user space)
+
+```c title="include/uapi/linux/demo_ioctl.h"
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+#ifndef _UAPI_DEMO_IOCTL_H
+#define _UAPI_DEMO_IOCTL_H
+
+#include <linux/ioctl.h>
+#include <linux/types.h>
+
+struct demo_config {
+	__u32 mode;          /* fixed-size types: same layout on 32- and 64-bit */
+	__u32 period_ms;
+	__u64 flags;         /* 64-bit fields naturally aligned; no pointers, no 'long' */
+};
+
+struct demo_stats {
+	__u64 rx_bytes;
+	__u64 tx_bytes;
+	__u32 errors;
+	__u32 reserved;      /* explicit padding, must be zero */
+};
+
+#define DEMO_IOC_MAGIC 'D'
+#define DEMO_IOC_RESET      _IO(DEMO_IOC_MAGIC, 0)
+#define DEMO_IOC_SET_CONFIG _IOW(DEMO_IOC_MAGIC, 1, struct demo_config)
+#define DEMO_IOC_GET_CONFIG _IOR(DEMO_IOC_MAGIC, 2, struct demo_config)
+#define DEMO_IOC_GET_STATS  _IOR(DEMO_IOC_MAGIC, 3, struct demo_stats)
+
+#endif
+```
+
+## Implementation
+
+```c title="unlocked_ioctl handler"
+static long demo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct demo_dev *d = file->private_data;
+	void __user *uarg = (void __user *)arg;
+	struct demo_config cfg;
+	struct demo_stats st = {};       /* zero-init: never leak kernel stack bytes */
+	long ret = 0;
+
+	switch (cmd) {
+	case DEMO_IOC_RESET:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		mutex_lock(&d->lock);
+		demo_hw_reset(d);
+		mutex_unlock(&d->lock);
+		return 0;
+
+	case DEMO_IOC_SET_CONFIG:
+		if (copy_from_user(&cfg, uarg, sizeof(cfg)))
+			return -EFAULT;
+		if (cfg.mode > 2 || cfg.period_ms < 10 || cfg.flags)   /* validate everything */
+			return -EINVAL;
+		mutex_lock(&d->lock);
+		d->cfg = cfg;
+		ret = demo_hw_apply(d);
+		mutex_unlock(&d->lock);
+		return ret;
+
+	case DEMO_IOC_GET_CONFIG:
+		mutex_lock(&d->lock);
+		cfg = d->cfg;
+		mutex_unlock(&d->lock);
+		return copy_to_user(uarg, &cfg, sizeof(cfg)) ? -EFAULT : 0;
+
+	case DEMO_IOC_GET_STATS:
+		mutex_lock(&d->lock);
+		st.rx_bytes = d->rx_bytes;
+		st.tx_bytes = d->tx_bytes;
+		st.errors = d->errors;
+		mutex_unlock(&d->lock);
+		return copy_to_user(uarg, &st, sizeof(st)) ? -EFAULT : 0;
+
+	default:
+		return -ENOTTY;              /* the standard "unknown ioctl" error */
+	}
+}
+
+static const struct file_operations demo_fops = {
+	.owner          = THIS_MODULE,
+	.unlocked_ioctl = demo_ioctl,
+	.compat_ioctl   = compat_ptr_ioctl,   /* 32-bit user space on 64-bit kernel */
+	/* ... open, release, read ... */
+};
+```
+
+### Execution flow
+
+```mermaid
+sequenceDiagram
+  participant App as Application
+  participant K as Kernel (fs/ioctl.c)
+  participant D as demo_ioctl
+  App->>K: ioctl(fd, DEMO_IOC_SET_CONFIG, &cfg)
+  K->>K: generic cmds (FIONBIO, FIOCLEX...) handled first
+  K->>D: f_op->unlocked_ioctl(file, cmd, arg) — no global lock held
+  D->>D: copy_from_user, validate, mutex, apply to HW
+  D-->>App: 0 or -errno (errno set by libc)
+```
+
+### Design rules
+- Use only fixed-size types (`__u32`, `__u64`) and explicit padding; avoid `long`, pointers and enums in structs — they change size between 32-bit and 64-bit user space. If you must pass a pointer, use `__u64` and `u64_to_user_ptr()` in the kernel.
+- Validate **all** inputs, including reserved fields (require zero so they can be used later).
+- Zero-initialize output structures to avoid information leaks.
+- Return `-ENOTTY` for unknown commands.
+- `unlocked_ioctl` runs without the old Big Kernel Lock — provide your own locking.
+- With compatible layouts, `compat_ptr_ioctl` suffices for 32-bit processes on 64-bit kernels.
+
+## User space test
+
+```c title="demo_ctl.c"
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include "demo_ioctl.h"
+
+int main(void)
+{
+	int fd = open("/dev/demo0", O_RDWR);
+	struct demo_config c = { .mode = 1, .period_ms = 100 };
+	struct demo_stats s;
+
+	if (ioctl(fd, DEMO_IOC_SET_CONFIG, &c) < 0) perror("SET_CONFIG");
+	if (ioctl(fd, DEMO_IOC_GET_STATS, &s) == 0)
+		printf("rx=%llu tx=%llu err=%u\n", s.rx_bytes, s.tx_bytes, s.errors);
+	return 0;
+}
+```
+
+```bash
+strace -e trace=ioctl ./demo_ctl     # shows decoded _IOC(_IOC_WRITE, 0x44, 0x1, 0x10)
+```
+
+## Alternatives to new ioctls
+
+| Need | Better interface |
+|---|---|
+| A few device attributes/knobs | sysfs |
+| Creating/configuring kernel objects from user space | configfs (USB gadget uses this) |
+| Networking configuration, async events | netlink (generic netlink) |
+| Existing framework covers the device | Use its interface (V4L2, ALSA, input, GPIO cdev, IIO) — they define ioctls already |
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `ENOTTY` (Inappropriate ioctl for device) | Command number mismatch (header out of sync, wrong size) |
+| Works on 64-bit app, fails on 32-bit app | Struct layout differs; missing `compat_ioctl` |
+| Kernel info leak reported by syzbot/KMSAN | Output struct padding not zeroed |

@@ -1,0 +1,142 @@
+---
+title: udev Rules
+description: Writing udev rules — rule file processing order, match keys (KERNEL, SUBSYSTEM, ATTR, ATTRS, ENV, TAG), assignment keys (SYMLINK, MODE, GROUP, ENV, RUN, TAG, SYSTEMD_WANTS), parent device matching, testing with udevadm, and practical rules for USB devices and gadgets.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Understand how udev processes uevents through ordered rule files.
+  - Write rules matching USB devices by attributes of the device and its parents.
+  - Create stable symlinks, set permissions and start systemd units from rules.
+  - Test and debug rules with udevadm.
+related:
+  - linux-fundamentals/udev
+  - linux-system-services/device-management
+  - linux-debugging/udevadm
+  - usb-development/usb-manager-architecture
+references:
+  - udev(7) manual page — https://www.freedesktop.org/software/systemd/man/latest/udev.html
+  - udevadm(8) manual page — https://www.freedesktop.org/software/systemd/man/latest/udevadm.html
+  - systemd.device(5) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd.device.html
+---
+
+## Overview
+
+When the kernel adds, changes or removes a device it emits a **uevent**. `systemd-udevd` receives it, runs it through **rules**, and as a result sets device node permissions and symlinks, loads modules, sets properties, notifies systemd and finally re-broadcasts the enriched event to listeners (libudev/sd-device monitors). [udev](/docs/linux-fundamentals/udev) was introduced in Module 01; this page focuses on writing rules.
+
+## Processing
+
+```mermaid
+flowchart LR
+  K["Kernel uevent<br/>ACTION, DEVPATH, SUBSYSTEM,<br/>MODALIAS, ..."] --> U["systemd-udevd worker"]
+  R1["/usr/lib/udev/rules.d/*.rules (vendor)"] --> U
+  R2["/etc/udev/rules.d/*.rules (admin, overrides same name)"] --> U
+  R3["/run/udev/rules.d (runtime)"] --> U
+  U --> A["Apply: permissions, symlinks,<br/>ENV properties, tags, RUN"]
+  A --> DB["udev database /run/udev/data"]
+  A --> SD["systemd: .device units (TAG systemd)"]
+  A --> MON["Event to listeners<br/>(libudev / sd-device monitors)"]
+```
+
+All rule files are sorted **by file name** across directories (a file in `/etc` overrides one with the same name in `/usr/lib`) and processed in that order; later rules can override earlier assignments unless `:=` locks them. Use numbers: `60-` before default persistent naming, `70-` for permissions/uaccess, `99-` for late actions.
+
+## Syntax
+
+```text
+# comment
+MATCH_KEY=="value", MATCH_KEY!="value", ASSIGN_KEY="value", ASSIGN_KEY+="value"
+```
+
+| Match key | Matches |
+|---|---|
+| `ACTION` | `add`, `remove`, `change`, `bind`, `unbind` |
+| `KERNEL`, `SUBSYSTEM`, `DRIVER` | The event device's name, subsystem, driver |
+| `ATTR{file}` | sysfs attribute of the event device |
+| `KERNELS`, `SUBSYSTEMS`, `DRIVERS`, `ATTRS{file}` | Search **up the parent chain**: all in one rule must match the **same** parent |
+| `ENV{key}` | Device property |
+| `TAG` | Device tag |
+| `PROGRAM` / `RESULT` | Run a program and match its output |
+
+| Assignment key | Effect |
+|---|---|
+| `SYMLINK+=` | Additional `/dev` symlink |
+| `MODE`, `OWNER`, `GROUP` | Node permissions |
+| `TAG+="uaccess"` | ACL for the active local user (logind) |
+| `ENV{key}=` | Set property (visible to listeners) |
+| `RUN+=` | Run a **short** program after processing |
+| `TAG+="systemd"`, `ENV{SYSTEMD_WANTS}+=` | Create a `.device` unit and pull in a service |
+| `ATTR{file}=` | Write a sysfs attribute |
+| `GOTO`, `LABEL` | Flow control |
+
+## Practical rules for USB
+
+```text title="/etc/udev/rules.d/70-usb-devices.rules"
+# 1. Stable name + group access for a USB-serial adapter (match the USB device parent)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", ATTRS{serial}=="A10K1234", \
+  SYMLINK+="ttyDiag", GROUP="dialout", MODE="0660"
+
+# 2. libusb access for a custom device without root
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1d6b", ATTR{idProduct}=="0104", \
+  MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# 3. Keep ModemManager away from a CDC ACM gadget/console
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d6b", ATTR{idProduct}=="0104", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# 4. Disable autosuspend for a device with broken resume
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8153", ATTR{power/control}="on"
+
+# 5. Start a target when a UDC appears (gadget-capable controller in device role)
+SUBSYSTEM=="udc", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}+="usb-gadget.target"
+
+# 6. Start a per-partition importer for USB storage (service template)
+SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{DEVTYPE}=="partition", ACTION=="add", \
+  TAG+="systemd", ENV{SYSTEMD_WANTS}+="usb-import@%k.service"
+```
+
+<Callout type="warning">
+`RUN+=` programs run with a timeout and in a restricted environment; they **must not** do long work, mount filesystems or wait for other devices. Start a systemd service (`SYSTEMD_WANTS`) for anything non-trivial.
+</Callout>
+
+## Finding attributes to match
+
+```bash
+udevadm info -a -n /dev/ttyUSB0          # walk the parent chain, print ATTR/ATTRS
+udevadm info -q property -n /dev/ttyUSB0 # properties (ID_VENDOR_ID, ID_SERIAL, ID_PATH ...)
+udevadm info /sys/class/udc/38100000.usb
+```
+
+Only attributes from **one** parent block in the `udevadm info -a` output can be combined in a single rule.
+
+## Testing and applying
+
+```bash
+sudo udevadm control --reload                      # reload rules
+sudo udevadm trigger --action=change --subsystem-match=usb   # re-run for existing devices
+sudo udevadm test /sys/class/tty/ttyUSB0 2>&1 | less   # dry-run: which rules apply
+udevadm monitor --udev --property                   # observe processed events
+udevadm settle                                       # wait for queue to empty (scripts)
+```
+
+## Rule evaluation example
+
+```mermaid
+sequenceDiagram
+  participant K as Kernel
+  participant U as udevd
+  participant S as systemd
+  K->>U: add .../1-1/1-1:1.0/ttyUSB0/tty/ttyUSB0
+  U->>U: 60-serial.rules: ID_PATH, by-id symlinks
+  U->>U: 70-usb-devices.rules: ATTRS match parent 1-1, SYMLINK ttyDiag, GROUP dialout
+  U->>U: 99-systemd.rules: TAG systemd
+  U->>S: device unit dev-ttyDiag.device active
+  U-->>U: broadcast to libudev listeners
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Rule never matches | Mixing `ATTRS` from different parents; typo in attribute; wrong `SUBSYSTEM` (usb vs tty) |
+| Works after `trigger` but not at boot | Rule depends on something not yet available; rule file missing from initramfs (early devices) |
+| `RUN` script killed | Long-running work — use a service |
+| Permission set but app still denied | App opens a different node (e.g. `/dev/bus/usb/...` vs `/dev/hidraw*`) |

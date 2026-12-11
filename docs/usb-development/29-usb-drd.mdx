@@ -1,0 +1,125 @@
+---
+title: USB DRD
+description: Dual-Role Data controllers in Linux — DWC3, CDNS3, ChipIdea and MUSB dual-role architectures, dr_mode, how a DRD driver tears down xHCI and starts the gadget (and vice versa), the debugfs mode interface, and designing reliable role transitions in products.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain how one controller provides both host and device roles.
+  - Follow DWC3's role switching path through its drd code.
+  - Configure dr_mode and role sources in DT for common topologies.
+  - Test and debug role transitions on a running system.
+related:
+  - usb-development/usb-role-switch
+  - usb-development/usb-otg
+  - usb-development/type-c
+  - usb-development/usb-gadget
+  - usb-development/xhci
+  - usb-development/usb-manager-architecture
+references:
+  - Linux kernel documentation, "DWC3 driver" — https://docs.kernel.org/driver-api/usb/dwc3.html
+  - drivers/usb/dwc3/drd.c and core.c in the kernel source tree
+  - Linux kernel documentation, "USB Role Switch" (devicetree bindings usb/usb-drd.yaml) — https://docs.kernel.org/devicetree/bindings/usb/usb-drd.html
+---
+
+## Overview
+
+A **Dual-Role Data (DRD)** controller can operate as a USB **host** or a USB **device**, one at a time. It is the hardware basis of every phone, tablet and automotive head unit that can both accept a USB stick (host) and connect to a PC or phone as a peripheral (device). In Linux, the controller driver owns both personalities and switches between them on request from a **role source**.
+
+## Common DRD controllers
+
+| Controller IP | Linux driver | Host part | Device part |
+|---|---|---|---|
+| Synopsys DWC3 (USB 3.x) | `dwc3` | xHCI (`xhci-plat`) | `dwc3` gadget |
+| Cadence USBSS/CDNS3 | `cdns3` / `cdnsp` | xHCI | `cdns3` gadget |
+| ChipIdea / Synopsys HS OTG (USB 2.0) | `ci_hdrc` | EHCI (`ehci-hcd`) | `chipidea` udc |
+| Synopsys DWC2 | `dwc2` | DWC2 host | DWC2 gadget |
+| Mentor MUSB | `musb_hdrc` | MUSB host | MUSB gadget |
+| Renesas USB3.0 DRD | `renesas_usb3` + xHCI | xHCI | `renesas_usb3` |
+
+## Architecture (DWC3 example)
+
+```mermaid
+flowchart TB
+  RS["Role source<br/>(Type-C TCPM / usb-conn-gpio / extcon /<br/>user space via sysfs / debugfs)"] -->|"usb_role_switch_set_role()"| DRD["dwc3 drd.c<br/>dwc3_usb_role_switch_set()"]
+  DRD --> WQ["__dwc3_set_mode (work item)"]
+  WQ -->|"HOST"| H["dwc3_host_init():<br/>create xhci-hcd platform device<br/>→ xhci-plat probe → root hubs"]
+  WQ -->|"DEVICE"| G["dwc3_gadget_init():<br/>register UDC → configfs gadget can bind"]
+  WQ -->|"NONE (on some configs)"| N["both torn down, low power"]
+  H --> PHY["phy_set_mode(HOST), VBUS on"]
+  G --> PHY2["phy_set_mode(DEVICE)"]
+```
+
+Switching tears down one personality completely and builds the other: in host mode all attached devices disappear; in device mode the UDC is registered and a gadget can bind (or rebinds automatically if configfs already has the UDC name written and the UDC re-appears — behavior differs between kernels and controllers, so a USB manager usually re-binds explicitly).
+
+## Device tree
+
+```dts title="Fixed roles"
+&usb_dwc3_1 { dr_mode = "host"; };          /* rear USB-A port */
+&usb_dwc3_0 { dr_mode = "peripheral"; };    /* service/debug port */
+```
+
+```dts title="Dual role controlled by a role switch (Type-C or GPIO connector)"
+&usb_dwc3_0 {
+	dr_mode = "otg";
+	usb-role-switch;                          /* dwc3 registers a role switch */
+	role-switch-default-mode = "peripheral";  /* role until the source reports otherwise */
+	port {
+		usb_role_ep: endpoint { remote-endpoint = <&typec_role_ep>; };
+	};
+};
+```
+
+Without `usb-role-switch`, DWC3 in `otg` mode may use its internal OTG block or an `extcon` phandle, depending on the platform.
+
+## Observing and forcing roles
+
+```bash
+cat /sys/class/usb_role/*/role                  # host / device / none
+echo device > /sys/class/usb_role/38100000.usb-role-switch/role   # if user-controllable
+# DWC3 debugfs (development only)
+cat /sys/kernel/debug/usb/38100000.usb/mode     # host / device / otg
+echo device > /sys/kernel/debug/usb/38100000.usb/mode
+dmesg | grep -iE 'dwc3|xhci|role'
+```
+
+<Callout type="note">
+Writing the `role` sysfs attribute works only when the role switch allows user control (`allow_userspace_control`), which depends on the driver (e.g. DWC3 enables it; Type-C-managed setups usually leave control to the Type-C stack).
+</Callout>
+
+## Transition sequence (host → device)
+
+```mermaid
+sequenceDiagram
+  participant S as Role source (TCPM)
+  participant R as usb_role_switch
+  participant D as dwc3 drd
+  participant X as xhci-hcd
+  participant U as UDC/gadget
+  participant M as USB manager (user space)
+  S->>R: set_role(DEVICE) after cable/PD data-role change
+  R->>D: dwc3_usb_role_switch_set
+  D->>X: dwc3_host_exit: remove xhci platform device (devices disconnect)
+  D->>D: core soft reset, set PRTCAP to device, phy_set_mode(DEVICE)
+  D->>U: dwc3_gadget_init: UDC registered
+  U-->>M: uevent (udc add) / role sysfs change
+  M->>U: bind gadget (write UDC name)
+  U->>U: pull-up when VBUS valid, host enumerates us
+```
+
+## Designing reliable role transitions
+
+- **Single owner**: exactly one component (Type-C stack, or a USB manager) decides the role; others observe.
+- **Debounce** connection events; avoid role flapping on noisy ID/VBUS lines.
+- **Order**: stop gadget users (network, FunctionFS daemons) before leaving device role; stop host-side consumers (mounted storage) before leaving host role.
+- **Timeouts and recovery**: if enumeration does not complete within N seconds, retry or fall back to a default role.
+- **Power**: VBUS must be off before entering device role (never drive VBUS against a host).
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Role changes but gadget never appears to host | Gadget not re-bound after UDC re-registration |
+| Kernel warnings during rapid plug/unplug | Races in switching — update kernel, debounce source |
+| Host mode works once, then xHCI dies | PHY/clock not re-initialized on re-entry (driver/glue bug) |
+| `/sys/class/usb_role` empty | `usb-role-switch` property missing, `CONFIG_USB_ROLE_SWITCH` off |

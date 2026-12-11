@@ -1,0 +1,322 @@
+---
+title: USB Core
+description: The Linux USB core in depth — source layout, key data structures (usb_device, usb_interface, usb_driver, urb, usb_hcd), the URB lifecycle, driver binding and disconnect, synchronization rules, and a complete skeleton of a host-side USB interface driver.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Navigate drivers/usb/core and know what each file does.
+  - Explain the URB lifecycle including cancellation and completion context.
+  - Write a host-side USB interface driver with probe, disconnect and safe I/O.
+  - Handle suspend/resume, reset and disconnect races correctly.
+related:
+  - usb-development/usb-host
+  - usb-development/usb-host-controller
+  - usb-development/usb-transfer-types
+  - usb-development/usb-class-driver
+  - usb-development/usb-enumeration
+references:
+  - Linux kernel documentation, "The Linux-USB Host Side API" — https://docs.kernel.org/driver-api/usb/usb.html
+  - Linux kernel documentation, "Writing USB Device Drivers" — https://docs.kernel.org/driver-api/usb/writing_usb_driver.html
+  - drivers/usb/usb-skeleton.c in the kernel source tree
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 13 "USB Drivers"
+---
+
+## Overview
+
+The **USB core** (`drivers/usb/core/`, module `usbcore`) sits between host controller drivers and class/interface drivers. It provides enumeration via the hub driver, the device model (bus type `usb`), the URB API, usbfs for user space, power management and error recovery. Every host-side USB driver talks to the hardware only through it.
+
+## Position in the stack
+
+```mermaid
+flowchart TB
+  subgraph Clients["Interface drivers"]
+    D1["usb-storage / uas"]
+    D2["cdc_ncm (usbnet)"]
+    D3["usbhid"]
+    D4["usbfs (libusb)"]
+  end
+  subgraph Core["USB core (usbcore)"]
+    DRV["driver.c: matching, probe/disconnect"]
+    URB["urb.c / message.c: URB submit, sync helpers"]
+    HUB["hub.c: ports, enumeration, reset"]
+    HCDC["hcd.c: HCD glue, root hub, DMA mapping"]
+    PM["driver.c / hub.c: suspend/resume, autosuspend"]
+    CFG["config.c: descriptor parsing"]
+  end
+  subgraph HCDs["Host controller drivers"]
+    X["xhci-hcd"]
+    E["ehci-hcd / ohci-hcd"]
+  end
+  Clients --> Core --> HCDs
+```
+
+| File | Responsibility |
+|---|---|
+| `usb.c` | Core init, `usb_device` allocation, misc helpers |
+| `hub.c` | Hub driver: port events, enumeration, reset, port power |
+| `hcd.c` | `usb_hcd` lifecycle, URB → HCD hand-off, root hub emulation, DMA mapping |
+| `urb.c` | `usb_alloc_urb`, `usb_submit_urb`, `usb_kill_urb`, anchors |
+| `message.c` | Synchronous helpers (`usb_control_msg`, `usb_set_interface`, `usb_set_configuration`) |
+| `driver.c` | Bus matching, `usb_register_driver`, interface claiming, PM callbacks |
+| `generic.c` | Generic device driver: configuration choice |
+| `devio.c` | usbfs (`/dev/bus/usb/...`) ioctls |
+| `config.c` | Parse descriptors into `usb_host_config` |
+| `quirks.c` | Device quirk table |
+
+## Key data structures
+
+| Structure | Represents |
+|---|---|
+| `struct usb_device` | An attached device: descriptor, speed, state, parent, `actconfig`, endpoints `ep_in[]/ep_out[]` |
+| `struct usb_interface` | An interface: `altsetting[]`, `cur_altsetting`, `dev` (driver binds here) |
+| `struct usb_host_interface` / `usb_host_endpoint` | Parsed descriptors per altsetting / endpoint |
+| `struct usb_driver` | An interface driver: `probe`, `disconnect`, `id_table`, `suspend`/`resume`, `pre_reset`/`post_reset` |
+| `struct urb` | An I/O request: pipe, buffer, length, flags, `complete` callback, `status`, `actual_length` |
+| `struct usb_hcd` / `hc_driver` | A host controller instance and its operations |
+| `struct usb_anchor` | A group of URBs to kill/wait for together |
+
+## URB lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> Allocated: usb_alloc_urb
+  Allocated --> Filled: usb_fill_bulk_urb / int / control / iso
+  Filled --> Submitted: usb_submit_urb (returns 0)
+  Submitted --> InHCD: HCD queues TRBs / qTDs
+  InHCD --> Completed: transfer done / error / unlinked
+  Completed --> Submitted: resubmit from completion
+  Completed --> Filled: reuse later
+  Filled --> [*]: usb_free_urb
+  Submitted --> Completed: usb_kill_urb (sync) / usb_unlink_urb (async)
+```
+
+Rules:
+- The **completion handler runs in atomic context** (softirq/BH, or IRQ for some HCDs): no sleeping, use `GFP_ATOMIC` when resubmitting.
+- `urb->status`: 0 success; `-ENOENT` killed (`usb_kill_urb`); `-ECONNRESET` unlinked; `-ESHUTDOWN` device/HC gone; `-EPIPE` stall; `-EPROTO`/`-EILSEQ`/`-ETIME` low-level errors; `-EOVERFLOW` babble.
+- Buffers must be **DMA-capable**: `kmalloc`'ed or allocated with `usb_alloc_coherent()` — never on the stack or in `vmalloc` memory.
+- `usb_kill_urb()` waits until the URB is no longer in use — call it (or `usb_kill_anchored_urbs()`) in `disconnect`, `suspend`, and before freeing buffers.
+
+## A complete interface driver skeleton
+
+```c title="demo_usb.c — bulk loopback-style driver exposing a char device"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/usb.h>
+#include <linux/slab.h>
+#include <linux/mutex.h>
+#include <linux/kref.h>
+#include <linux/uaccess.h>
+
+#define DEMO_VID 0x1d6b
+#define DEMO_PID 0x0104
+#define DEMO_MINOR_BASE 192
+
+struct demo {
+	struct usb_device *udev;
+	struct usb_interface *intf;
+	u8 ep_in, ep_out;
+	size_t in_size;
+	u8 *in_buf;
+	struct mutex io_mutex;       /* serializes I/O and protects 'disconnected' */
+	bool disconnected;
+	struct kref kref;
+};
+
+static struct usb_driver demo_driver;
+
+static void demo_delete(struct kref *kref)
+{
+	struct demo *d = container_of(kref, struct demo, kref);
+
+	usb_put_dev(d->udev);
+	kfree(d->in_buf);
+	kfree(d);
+}
+
+static int demo_open(struct inode *inode, struct file *file)
+{
+	struct usb_interface *intf = usb_find_interface(&demo_driver, iminor(inode));
+	struct demo *d;
+	int ret;
+
+	if (!intf)
+		return -ENODEV;
+	d = usb_get_intfdata(intf);
+	if (!d)
+		return -ENODEV;
+	ret = usb_autopm_get_interface(intf);    /* resume device, block autosuspend */
+	if (ret)
+		return ret;
+	kref_get(&d->kref);
+	file->private_data = d;
+	return 0;
+}
+
+static int demo_release(struct inode *inode, struct file *file)
+{
+	struct demo *d = file->private_data;
+
+	mutex_lock(&d->io_mutex);
+	if (!d->disconnected)
+		usb_autopm_put_interface(d->intf);
+	mutex_unlock(&d->io_mutex);
+	kref_put(&d->kref, demo_delete);
+	return 0;
+}
+
+static ssize_t demo_read(struct file *file, char __user *ubuf, size_t count, loff_t *ppos)
+{
+	struct demo *d = file->private_data;
+	int actual, ret;
+
+	mutex_lock(&d->io_mutex);
+	if (d->disconnected) {
+		ret = -ENODEV;
+		goto out;
+	}
+	ret = usb_bulk_msg(d->udev, usb_rcvbulkpipe(d->udev, d->ep_in), d->in_buf,
+			   min(d->in_size, count), &actual, 5000);
+	if (!ret)
+		ret = copy_to_user(ubuf, d->in_buf, actual) ? -EFAULT : actual;
+out:
+	mutex_unlock(&d->io_mutex);
+	return ret;
+}
+
+static ssize_t demo_write(struct file *file, const char __user *ubuf, size_t count, loff_t *ppos)
+{
+	struct demo *d = file->private_data;
+	size_t len = min_t(size_t, count, PAGE_SIZE);
+	int actual, ret;
+	u8 *buf = memdup_user(ubuf, len);        /* kmalloc'ed → DMA-safe */
+
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	mutex_lock(&d->io_mutex);
+	ret = d->disconnected ? -ENODEV :
+	      usb_bulk_msg(d->udev, usb_sndbulkpipe(d->udev, d->ep_out), buf, len, &actual, 5000);
+	mutex_unlock(&d->io_mutex);
+	kfree(buf);
+	return ret ? ret : actual;
+}
+
+static const struct file_operations demo_fops = {
+	.owner = THIS_MODULE,
+	.open = demo_open,
+	.release = demo_release,
+	.read = demo_read,
+	.write = demo_write,
+};
+
+static struct usb_class_driver demo_class = {
+	.name = "demo%d",                    /* /dev/demo0 ... */
+	.fops = &demo_fops,
+	.minor_base = DEMO_MINOR_BASE,
+};
+
+static int demo_probe(struct usb_interface *intf, const struct usb_device_id *id)
+{
+	struct usb_endpoint_descriptor *in, *out;
+	struct demo *d;
+	int ret;
+
+	ret = usb_find_common_endpoints(intf->cur_altsetting, &in, &out, NULL, NULL);
+	if (ret)
+		return ret;
+
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
+		return -ENOMEM;
+	kref_init(&d->kref);
+	mutex_init(&d->io_mutex);
+	d->udev = usb_get_dev(interface_to_usbdev(intf));
+	d->intf = intf;
+	d->ep_in = in->bEndpointAddress;
+	d->ep_out = out->bEndpointAddress;
+	d->in_size = usb_endpoint_maxp(in) * 8;
+	d->in_buf = kmalloc(d->in_size, GFP_KERNEL);
+	if (!d->in_buf) {
+		ret = -ENOMEM;
+		goto err;
+	}
+	usb_set_intfdata(intf, d);
+	ret = usb_register_dev(intf, &demo_class);   /* creates the char device */
+	if (ret)
+		goto err_intfdata;
+	dev_info(&intf->dev, "demo attached as minor %d\n", intf->minor);
+	return 0;
+
+err_intfdata:
+	usb_set_intfdata(intf, NULL);
+err:
+	kref_put(&d->kref, demo_delete);
+	return ret;
+}
+
+static void demo_disconnect(struct usb_interface *intf)
+{
+	struct demo *d = usb_get_intfdata(intf);
+
+	usb_deregister_dev(intf, &demo_class);       /* no new opens */
+	usb_set_intfdata(intf, NULL);
+	mutex_lock(&d->io_mutex);
+	d->disconnected = true;                      /* pending/future I/O fails with -ENODEV */
+	mutex_unlock(&d->io_mutex);
+	kref_put(&d->kref, demo_delete);             /* freed when the last open file closes */
+}
+
+static const struct usb_device_id demo_ids[] = {
+	{ USB_DEVICE_AND_INTERFACE_INFO(DEMO_VID, DEMO_PID, USB_CLASS_VENDOR_SPEC, 0, 0) },
+	{ }
+};
+MODULE_DEVICE_TABLE(usb, demo_ids);
+
+static struct usb_driver demo_driver = {
+	.name = "demo_usb",
+	.id_table = demo_ids,
+	.probe = demo_probe,
+	.disconnect = demo_disconnect,
+	.supports_autosuspend = 1,
+};
+module_usb_driver(demo_driver);
+
+MODULE_DESCRIPTION("Demo USB bulk driver");
+MODULE_LICENSE("GPL");
+```
+
+Points this skeleton demonstrates (and that `usb-skeleton.c` documents in more depth):
+- **Disconnect can happen at any time**, even during `read()`; reference counting (`kref`) plus a `disconnected` flag under a mutex prevents use-after-free.
+- `usb_bulk_msg` sleeps — fine in `read`/`write`, never in completion handlers.
+- Autosuspend integration through `usb_autopm_get/put_interface` — see [USB Power Management](/docs/usb-development/usb-power-management).
+
+## Disconnect and reset
+
+```mermaid
+sequenceDiagram
+  participant HUB as hub driver
+  participant CORE as USB core
+  participant DRV as your driver
+  HUB->>CORE: port disconnect detected
+  CORE->>CORE: usb_disconnect: mark NOTATTACHED, kill all URBs (status -ESHUTDOWN)
+  CORE->>DRV: disconnect(intf)
+  DRV->>DRV: stop I/O, unregister interfaces to subsystems, drop refs
+  Note over CORE,DRV: usb_reset_device(): pre_reset() → port reset → re-enumerate in place → post_reset()
+```
+
+## Debugging the core
+
+```bash
+echo 'module usbcore +p' | sudo tee /sys/kernel/debug/dynamic_debug/control
+cat /sys/kernel/debug/usb/devices
+ls /sys/bus/usb/drivers/
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `BUG: sleeping function called from invalid context` in completion | Sleeping call (`usb_control_msg`, mutex) in URB completion |
+| Oops after unplug | Accessing freed data — missing refcount/disconnected check |
+| `DMA-API: device driver maps memory from stack` | Buffer on stack passed to a USB transfer |
+| Driver never probes | `id_table` mismatch (interface class vs device class), another driver bound first |

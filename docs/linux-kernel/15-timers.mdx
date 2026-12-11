@@ -1,0 +1,150 @@
+---
+title: Timer
+description: Time in the kernel — jiffies and HZ, the timer wheel (timer_list), high-resolution timers (hrtimer), clocksources and clockevents, delays vs sleeps, and choosing the right timing API in drivers.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain jiffies, HZ, clocksources, clockevents and tickless operation.
+  - Use timer_list and hrtimer correctly, including teardown.
+  - Choose between udelay, usleep_range, msleep and fsleep.
+  - Read time correctly with ktime_get variants.
+related:
+  - linux-kernel/workqueue
+  - linux-kernel/softirq
+  - linux-kernel/kernel-module
+  - linux-kernel/process-scheduler
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 11 "Timers and Time Management"
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 7 "Time, Delays, and Deferred Work"
+  - Linux kernel documentation, "Delay and sleep mechanisms" — https://docs.kernel.org/timers/delay_sleep_functions.html
+  - Linux kernel documentation, "hrtimers" — https://docs.kernel.org/timers/hrtimers.html
+  - kernel/time/timer.c, kernel/time/hrtimer.c in the kernel source tree
+---
+
+## Overview
+
+Drivers constantly deal with time: timeouts waiting for hardware, periodic polling, debouncing, watchdogs, and delays required by datasheets ("wait 10 µs after reset"). The kernel provides several layers of timing infrastructure; choosing the wrong one wastes CPU, adds jitter or sleeps in atomic context.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  HW1["Hardware counter<br/>(Arm generic timer CNTVCT)"] --> CS["clocksource<br/>(monotonic read of time)"]
+  HW2["Per-CPU timer interrupt<br/>(Arm arch timer PPI)"] --> CE["clockevent device<br/>(programs next interrupt)"]
+  CS --> TK["timekeeping<br/>ktime_get(), CLOCK_MONOTONIC/REALTIME/BOOTTIME"]
+  CE --> TICK["tick layer<br/>(periodic or NO_HZ idle/full)"]
+  TICK --> JIF["jiffies++ (HZ per second)"]
+  TICK --> WHEEL["timer wheel<br/>timer_list → TIMER_SOFTIRQ"]
+  CE --> HRT["hrtimer core (rbtree per CPU)<br/>ns resolution"]
+  HRT --> SCHEDT["scheduler tick, nanosleep,<br/>POSIX timers, timerfd"]
+```
+
+| Concept | Description |
+|---|---|
+| **clocksource** | A free-running counter used to read time (`cat /sys/devices/system/clocksource/clocksource0/current_clocksource`) |
+| **clockevent** | A device that can raise an interrupt at a programmed time |
+| **HZ / jiffies** | Tick frequency (`CONFIG_HZ`, often 100, 250 or 1000) and the global tick counter `jiffies` |
+| **NO_HZ** | Tickless idle (`NO_HZ_IDLE`) or tickless running (`NO_HZ_FULL`) saves power and reduces jitter |
+| **ktime_t** | 64-bit nanoseconds value used by modern APIs |
+
+## Choosing an API
+
+| Need | API | Context |
+|---|---|---|
+| Run a callback after ~ms, low precision OK | `timer_list` (`timer_setup`, `mod_timer`) | Callback in softirq (atomic) |
+| Run a callback with µs/ns precision | `hrtimer` | Callback in hardirq (default) or softirq (`HRTIMER_MODE_*_SOFT`) |
+| Run something that may sleep after a delay | `delayed_work` | Process context — see [Workqueue](/docs/linux-kernel/workqueue) |
+| Busy-wait a few µs (atomic context) | `udelay()`, `ndelay()` | Any |
+| Sleep 10 µs – 20 ms | `usleep_range(min, max)` | Process context |
+| Sleep ≥ 10–20 ms | `msleep()`, `msleep_interruptible()` | Process context |
+| "Just sleep this long, pick the best method" | `fsleep(usecs)` | Process context |
+| Wait for a condition with timeout | `wait_event_timeout()`, `wait_for_completion_timeout()`, `readx_poll_timeout()` | Process context |
+
+## Implementation
+
+### timer_list
+```c
+struct demo { struct timer_list watchdog; };
+
+static void watchdog_fn(struct timer_list *t)
+{
+	struct demo *d = from_timer(d, t, watchdog);
+	/* softirq context: no sleeping */
+	pr_warn("device did not respond in time\n");
+}
+
+timer_setup(&d->watchdog, watchdog_fn, 0);
+mod_timer(&d->watchdog, jiffies + msecs_to_jiffies(500));   /* arm or re-arm */
+timer_delete_sync(&d->watchdog);                              /* teardown (6.2+ name; older: del_timer_sync) */
+```
+
+The timer wheel trades precision for efficiency: expiry may be delayed by a fraction of the timeout (batched to the wheel granularity), which is ideal for timeouts that are normally cancelled before they fire.
+
+### hrtimer
+```c
+#include <linux/hrtimer.h>
+
+struct pwm_sw { struct hrtimer t; bool level; ktime_t period; };
+
+static enum hrtimer_restart pwm_tick(struct hrtimer *t)
+{
+	struct pwm_sw *p = container_of(t, struct pwm_sw, t);
+
+	p->level = !p->level;
+	/* toggle a GPIO here with gpiod_set_value() (non-sleeping GPIO only) */
+	hrtimer_forward_now(t, p->period);      /* compute next expiry without drift */
+	return HRTIMER_RESTART;
+}
+
+hrtimer_init(&p->t, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+p->t.function = pwm_tick;
+p->period = ns_to_ktime(500 * NSEC_PER_USEC);
+hrtimer_start(&p->t, p->period, HRTIMER_MODE_REL);
+/* teardown */
+hrtimer_cancel(&p->t);                      /* waits for a running callback */
+```
+
+<Callout type="version">
+Linux 6.13+ introduces `hrtimer_setup(timer, function, clock, mode)` which initializes the timer and sets its callback in one call; `hrtimer_init()` is being removed in later releases. On 6.12 `hrtimer_init()` + assigning `.function` is the standard form.
+</Callout>
+
+### Polling a register with timeout
+```c
+#include <linux/iopoll.h>
+u32 val;
+/* poll every 10 µs, give up after 1 ms; sleeps between polls (process context) */
+ret = readl_poll_timeout(base + STATUS, val, val & READY_BIT, 10, 1000);
+if (ret)       /* -ETIMEDOUT */
+	dev_err(dev, "PHY not ready\n");
+/* atomic variant: readl_poll_timeout_atomic() busy-waits */
+```
+
+## Reading time
+
+| Function | Clock | Use |
+|---|---|---|
+| `ktime_get()` | MONOTONIC | Measuring intervals (does not jump) |
+| `ktime_get_ns()` | MONOTONIC in ns | Timestamps for logs/events |
+| `ktime_get_boottime()` | BOOTTIME | Includes suspend time |
+| `ktime_get_real()` | REALTIME | Wall clock (jumps with NTP/settimeofday) — avoid for intervals |
+| `jiffies` + `time_after(a, b)` | Tick counter | Coarse timeouts; always compare with `time_after()` to handle wraparound |
+
+## Linux commands
+
+```bash
+grep CONFIG_HZ= /boot/config-$(uname -r)
+cat /sys/devices/system/clocksource/clocksource0/{available,current}_clocksource
+cat /proc/timer_list | head -40          # hrtimers and clockevent devices per CPU
+grep -E 'LOC|arch_timer' /proc/interrupts
+cat /proc/sys/kernel/timer_migration
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `msleep(1)` actually sleeps 10–20 ms | `msleep` rounds up to jiffies (HZ=100 → 10 ms granularity) — use `usleep_range()` |
+| `BUG: scheduling while atomic` in timer callback | Sleeping call in `timer_list`/`hrtimer` callback — defer to workqueue |
+| Oops after module unload in timer softirq | Timer not cancelled synchronously before free |
+| Periodic timer drifts | Re-arming with `now + period` — use `hrtimer_forward_now()` or absolute expiries |

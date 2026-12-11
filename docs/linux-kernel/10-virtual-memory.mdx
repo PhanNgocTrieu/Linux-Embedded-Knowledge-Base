@@ -1,0 +1,147 @@
+---
+title: Virtual Memory
+description: Address spaces and paging — page tables and the MMU, the kernel's linear map, mm_struct and VMAs, page fault handling, copy-on-write, overcommit, swap and zram, and accessing memory safely from drivers.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain virtual-to-physical translation with multi-level page tables and the TLB.
+  - Describe the kernel virtual address layout on Arm64 (linear map, vmalloc, modules, I/O).
+  - Follow a page fault through the kernel for anonymous, file and COW cases.
+  - Understand overcommit, swap/zram and their impact on embedded systems.
+related:
+  - linux-kernel/memory-management
+  - linux-system-programming/memory-mapping
+  - linux-fundamentals/kernel-vs-user-space
+  - linux-kernel/dma
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 15 "The Process Address Space"
+  - Wolfgang Mauerer, Professional Linux Kernel Architecture — Ch. 3.3 "Page Tables", Ch. 4 "Virtual Process Memory"
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 6.4 "Virtual Memory Management"
+  - Linux kernel documentation, "Memory Layout on AArch64 Linux" — https://docs.kernel.org/arch/arm64/memory.html
+  - Linux kernel documentation, "Overcommit Accounting" — https://docs.kernel.org/mm/overcommit-accounting.html
+---
+
+## Overview
+
+Every address a program or the kernel uses is a **virtual address**. The CPU's **MMU** translates it to a physical address using **page tables** set up by the kernel. Virtual memory gives each process the illusion of a large private memory, enables sharing (libraries, shared memory), lazy allocation, copy-on-write, memory-mapped files and protection.
+
+## Address translation
+
+```mermaid
+flowchart LR
+  VA["Virtual address (48 bit, 4 KiB pages)<br/>[47:39] [38:30] [29:21] [20:12] [11:0]"] --> L0
+  TTBR["TTBR0_EL1 (user) /<br/>TTBR1_EL1 (kernel)"] --> L0["Level 0 table<br/>(PGD)"]
+  L0 --> L1["Level 1 (PUD)<br/>may map 1 GiB block"]
+  L1 --> L2["Level 2 (PMD)<br/>may map 2 MiB block"]
+  L2 --> L3["Level 3 (PTE)<br/>4 KiB page"]
+  L3 --> PA["Physical address =<br/>page frame + offset [11:0]"]
+  TLB["TLB caches recent<br/>VA→PA translations"] -.-> PA
+```
+
+- On Arm64 with 4 KiB pages and 48-bit addresses there are four levels. The kernel's generic names are PGD → P4D → PUD → PMD → PTE (unused levels are folded).
+- Each process has its own user page tables (`TTBR0_EL1`); the kernel half uses `TTBR1_EL1`, shared by all.
+- The **TLB** caches translations. A context switch changes `TTBR0`; **ASIDs** (address space IDs) avoid flushing the whole TLB each time.
+- PTE bits encode permissions (read/write/execute, user/kernel), memory type (normal cacheable vs device), accessed/dirty state.
+
+## The kernel's virtual address space (Arm64)
+
+| Region | Contents |
+|---|---|
+| Linear map | All RAM mapped 1:1 at a fixed offset → `__va()` / `__pa()`, `page_address()`; where `kmalloc` memory lives |
+| vmalloc area | `vmalloc()` buffers, `ioremap()` device registers, module code (modules use a nearby region) |
+| vmemmap | Array of `struct page` |
+| fixmap, PCI I/O | Special fixed mappings |
+
+Device registers are **never** accessed through the linear map: drivers map them with `ioremap()` / `devm_platform_ioremap_resource()` as *device memory* (uncached, strongly ordered) and access them with `readl()`/`writel()`.
+
+## Process address space: mm_struct and VMAs
+
+```mermaid
+flowchart TB
+  T["task_struct"] --> MM["mm_struct<br/>pgd, VMA tree (maple tree),<br/>mmap_lock, rss counters"]
+  MM --> V1["VMA: 0x5555..: r-x /usr/bin/app (text)"]
+  MM --> V2["VMA: rw- [heap] (anonymous)"]
+  MM --> V3["VMA: r-x libc.so (file, private)"]
+  MM --> V4["VMA: rw- /dev/shm/frames (shared)"]
+  MM --> V5["VMA: rw- [stack] (grows down)"]
+  V3 --> AS["address_space<br/>(page cache of libc.so)"]
+```
+
+A **VMA** (`struct vm_area_struct`) describes a contiguous range with the same permissions and backing. Since 6.1 VMAs are kept in a **maple tree**. `/proc/PID/maps` prints them.
+
+## Page fault handling
+
+```mermaid
+flowchart TB
+  F["MMU raises fault at address A"] --> E["do_page_fault / do_mem_abort (arch)"]
+  E --> K{"kernel address<br/>from user mode?"}
+  K -- yes --> SEGV["SIGSEGV"]
+  K -- no --> V{"VMA contains A<br/>with required permission?"}
+  V -- no --> X{"in kernel uaccess<br/>(copy_from_user)?"}
+  X -- yes --> FIX["exception table fixup<br/>→ return -EFAULT"]
+  X -- no --> SEGV
+  V -- yes --> H["handle_mm_fault()"]
+  H --> A1["Anonymous, first touch:<br/>allocate zeroed page"]
+  H --> A2["File-backed:<br/>find/read page in page cache"]
+  H --> A3["Write to COW page:<br/>copy page, update PTE"]
+  H --> A4["Swapped out:<br/>read from swap / zram"]
+  A1 & A2 & A3 & A4 --> R["install PTE, return,<br/>instruction retried"]
+```
+
+- **Minor fault**: page already in memory (page cache, zero page, COW copy) — cheap.
+- **Major fault**: requires I/O (reading a file, swapping in) — expensive; avoid on real-time paths (`mlockall`).
+
+## Overcommit
+
+`malloc()` of 1 GiB usually succeeds even on a 512 MiB board, because memory is only allocated on first touch. The policy is `vm.overcommit_memory`:
+
+| Value | Policy |
+|---|---|
+| 0 (default) | Heuristic: refuse obviously excessive requests |
+| 1 | Always allow (some scientific/database workloads) |
+| 2 | Strict: commit limit = swap + `overcommit_ratio`% of RAM; `malloc` fails instead of OOM-killing later |
+
+Embedded systems without swap sometimes use mode 2 for predictable failures, but then large processes calling `fork()` may fail (see [Process Creation](/docs/linux-system-programming/process-creation)).
+
+## Swap and zram
+
+Flash wears out with swap traffic, so embedded products usually run **without disk swap**. **zram** is a compressed RAM block device used as swap: it trades CPU for effective memory (typically 2–3× compression), common on Android and low-memory boards.
+
+```bash
+modprobe zram && echo lz4 > /sys/block/zram0/comp_algorithm
+echo 256M > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0
+```
+
+## Driver perspective: which address is which?
+
+| Address kind | Type | Obtained from | Used for |
+|---|---|---|---|
+| User virtual | `void __user *` | syscall arguments | `copy_to_user()` / `copy_from_user()` only |
+| Kernel virtual (linear) | `void *` | `kmalloc`, `page_address()` | Normal CPU access |
+| Kernel virtual (vmalloc) | `void *` | `vmalloc` | CPU access only; not physically contiguous |
+| I/O memory | `void __iomem *` | `ioremap()` | `readl()` / `writel()` only |
+| Physical | `phys_addr_t` | resources, `virt_to_phys()` | Rarely needed in drivers |
+| Bus/DMA | `dma_addr_t` | DMA API | Programmed into device registers — see [DMA](/docs/linux-kernel/dma) |
+
+Mixing these is a classic bug: never give a device a kernel virtual address, never dereference an `__iomem` pointer directly.
+
+## Linux commands
+
+```bash
+cat /proc/PID/maps; pmap -XX PID
+cat /proc/PID/status | grep -E 'VmPeak|VmSize|VmRSS|VmSwap'
+grep -E 'pgfault|pgmajfault' /proc/vmstat
+perf stat -e page-faults,major-faults ./app
+sysctl vm.overcommit_memory vm.swappiness
+cat /proc/swaps; zramctl
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `Unable to handle kernel paging request at virtual address ...` | Kernel dereferenced an invalid pointer (freed, uninitialized, or user/IO pointer) |
+| Application killed although `malloc` succeeded | Overcommit + OOM on first touch |
+| RT task latency spikes | Major page faults — lock memory and pre-fault |
+| Large `VmSize` but small `VmRSS` | Normal: reserved but untouched virtual memory (thread stacks, mmap) |

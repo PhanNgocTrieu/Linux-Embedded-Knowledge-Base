@@ -1,0 +1,115 @@
+---
+title: USB OTG
+description: USB On-The-Go — the ID pin and Micro-AB connectors, A-device and B-device roles, SRP and HNP, the OTG state machine, what Linux actually implements (otg-fsm, extcon, simple ID/VBUS based switching), and how Type-C replaced classic OTG.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain OTG roles, the ID pin and the A/B-device concepts.
+  - Describe SRP and HNP and why they are rarely used today.
+  - Understand how Linux detects ID/VBUS (extcon, GPIO, PHY) and switches roles.
+  - Relate classic OTG to DRD and Type-C role handling.
+related:
+  - usb-development/usb-drd
+  - usb-development/usb-role-switch
+  - usb-development/type-c
+  - usb-development/usb-phy
+references:
+  - USB-IF, On-The-Go and Embedded Host Supplement to the USB Revision 2.0 Specification, Revision 2.0
+  - Linux kernel documentation, "USB OTG FSM" — https://docs.kernel.org/usb/chipidea.html
+  - drivers/usb/common/usb-otg-fsm.c and drivers/usb/chipidea/otg.c in the kernel source tree
+---
+
+## Overview
+
+**USB On-The-Go (OTG)**, introduced in 2001, let portable devices such as phones and cameras act as a **host** to other devices — e.g. a phone reading a USB stick — while still being a **device** to a PC. It defined a special connector (**Micro-AB**), an **ID pin** to decide the initial role, and protocols to swap roles without swapping cables.
+
+## A-device and B-device
+
+```mermaid
+flowchart LR
+  subgraph Cable["OTG cable"]
+    MA["Micro-A plug<br/>(ID pin grounded)"] --- MB["Micro-B plug<br/>(ID pin floating)"]
+  end
+  MA --> AD["A-device:<br/>supplies VBUS,<br/>default host"]
+  MB --> BD["B-device:<br/>default peripheral"]
+```
+
+| Concept | Meaning |
+|---|---|
+| **ID pin** | Grounded in a Micro-A plug → this side is the A-device; floating (Micro-B plug) → B-device |
+| **A-device** | Provides VBUS; starts as host |
+| **B-device** | Starts as peripheral |
+| **SRP** (Session Request Protocol) | B-device asks A-device to turn VBUS on (battery saving when A turns VBUS off) |
+| **HNP** (Host Negotiation Protocol) | A-device and B-device swap host/peripheral roles without unplugging |
+| **ADP** (Attach Detection Protocol, OTG 2.0) | Detect attachment without VBUS |
+
+## OTG state machine (simplified)
+
+```mermaid
+stateDiagram-v2
+  [*] --> b_idle: ID floating
+  [*] --> a_idle: ID grounded
+  a_idle --> a_wait_vrise: drive VBUS
+  a_wait_vrise --> a_wait_bcon: VBUS valid
+  a_wait_bcon --> a_host: B-device connects
+  a_host --> a_suspend: bus suspended
+  a_suspend --> a_peripheral: HNP, B takes host role
+  a_peripheral --> a_wait_bcon: B disconnects
+  b_idle --> b_peripheral: VBUS valid (session)
+  b_peripheral --> b_wait_acon: HNP enabled, bus suspended
+  b_wait_acon --> b_host: A connects as peripheral
+  b_host --> b_peripheral: done
+  b_peripheral --> b_idle: VBUS removed
+```
+
+## What Linux implements
+
+- **Full OTG FSM** (`CONFIG_USB_OTG_FSM`, `drivers/usb/common/usb-otg-fsm.c`) — SRP/HNP — used by very few controllers (ChipIdea) and mainly for OTG compliance testing.
+- **Practical dual-role by ID/VBUS**: most systems simply switch between host and gadget based on the ID pin and VBUS level — no HNP. This is "OTG" in everyday language.
+
+ID/VBUS sources in Linux:
+
+| Source | Mechanism |
+|---|---|
+| GPIO lines | `usb-conn-gpio` driver (`gnd-usb-b-connector` / `usb-b-connector` binding with `id-gpios`, `vbus-gpios`) → USB role switch |
+| extcon | Older drivers report `EXTCON_USB` / `EXTCON_USB_HOST` events; controllers subscribe (`extcon = <&extcon_usb>;`) |
+| PHY / controller internal | ChipIdea and MUSB read ID and VBUS comparators themselves |
+| Type-C controller | Role from CC negotiation (replaces ID pin) — see [Type-C](/docs/usb-development/type-c) |
+
+```dts title="ID/VBUS GPIOs driving a role switch"
+connector {
+	compatible = "gpio-usb-b-connector", "usb-b-connector";
+	label = "micro-USB";
+	type = "micro";
+	id-gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>;
+	vbus-gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
+	vbus-supply = <&reg_otg_vbus>;          /* enabled when ID is grounded (host role) */
+
+	port {
+		conn_ep: endpoint { remote-endpoint = <&usb_role_ep>; };
+	};
+};
+```
+
+## OTG descriptor and dr_mode
+
+Controllers in OTG mode add an **OTG descriptor** to configurations (attributes SRP/HNP support). In DT, `dr_mode = "otg"` tells drivers (DWC3, ChipIdea, MUSB, DWC2) to support both roles; `"host"` or `"peripheral"` fixes the role.
+
+## From OTG to DRD and Type-C
+
+```mermaid
+flowchart LR
+  OTG["Classic OTG (Micro-AB)<br/>ID pin + SRP/HNP"] --> DRD["Dual-Role Device<br/>(role chosen by ID/VBUS or software)"]
+  DRD --> TC["Type-C<br/>(CC pins: power role, data role,<br/>role swap via USB PD DR_Swap)"]
+```
+
+Type-C's **DR_Swap** (via USB Power Delivery) is the modern equivalent of HNP; Linux handles it in the Type-C/TCPM subsystem and applies the result through the **USB role switch** — see [USB DRD](/docs/usb-development/usb-drd) and [USB Role Switch](/docs/usb-development/usb-role-switch).
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| OTG cable connected, no host mode | ID GPIO not configured/inverted, extcon not linked, `dr_mode` not `otg` |
+| Host mode but devices unpowered | VBUS regulator not switched on for A-device role |
+| Role flaps on plug | ID/VBUS signals bouncing — debounce in DT or driver |

@@ -1,0 +1,171 @@
+---
+title: PCI Driver
+description: PCI and PCI Express drivers — configuration space, BARs, enumeration, pci_driver matching, enabling devices, mapping BARs, MSI/MSI-X interrupts, bus mastering for DMA, and PCIe on embedded SoCs.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Understand PCI configuration space, BARs and enumeration.
+  - Write a pci_driver with ID table, probe and remove using managed APIs.
+  - Map BARs, allocate MSI/MSI-X vectors and enable bus mastering for DMA.
+  - Inspect devices with lspci and sysfs.
+related:
+  - linux-device-driver/introduction-to-device-drivers
+  - linux-kernel/dma
+  - linux-kernel/interrupt-handling
+  - usb-development/xhci
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 12 "PCI Drivers"
+  - Sreekrishnan Venkateswaran, Essential Linux Device Drivers — Ch. 10 "Peripheral Component Interconnect"
+  - Linux kernel documentation, "How To Write Linux PCI Drivers" — https://docs.kernel.org/PCI/pci.html
+  - Linux kernel documentation, "The MSI Driver Guide HOWTO" — https://docs.kernel.org/PCI/msi-howto.html
+---
+
+## Overview
+
+**PCI Express** is the standard high-speed interconnect for NVMe SSDs, Wi-Fi/5G modules, GPUs, FPGAs and many USB 3 host controllers (discrete xHCI chips). Unlike platform devices, PCI devices are **discoverable**: the kernel scans the bus, reads each device's **configuration space** and matches drivers by vendor/device ID. Embedded SoCs (i.MX8, RK3588, TI AM6x) include PCIe root complex controllers, so PCI drivers are increasingly common in embedded work.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  RC["Root Complex<br/>(SoC PCIe controller driver,<br/>drivers/pci/controller/dwc/)"] --> SW["PCIe switch (optional)"]
+  RC --> EP1["Endpoint 01:00.0<br/>Wi-Fi module"]
+  SW --> EP2["Endpoint 03:00.0<br/>xHCI USB controller"]
+  subgraph CFG["Config space of a function (4 KiB on PCIe)"]
+    H["Vendor ID · Device ID · Class code<br/>Command/Status · Revision"]
+    B["BAR0..BAR5 (memory/IO windows)"]
+    C["Capabilities: MSI, MSI-X, PM, PCIe, AER"]
+  end
+  EP2 --- CFG
+```
+
+- **BDF address**: bus:device.function, e.g. `0000:03:00.0`.
+- **BARs** (Base Address Registers) describe memory windows the device exposes; the kernel assigns addresses during enumeration.
+- **MSI/MSI-X**: interrupts delivered as memory writes, one vector per queue — no shared lines.
+- **Bus mastering**: the device can initiate DMA once enabled.
+
+## Implementation
+
+```c title="demo_pci.c"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/pci.h>
+
+#define DEMO_VENDOR 0x1234        /* QEMU "edu" device: vendor 0x1234, device 0x11e8 */
+#define DEMO_DEVICE 0x11e8
+
+struct demo_pci {
+	void __iomem *bar0;
+	int nvec;
+};
+
+static irqreturn_t demo_pci_irq(int irq, void *data)
+{
+	struct demo_pci *d = data;
+	u32 status = ioread32(d->bar0 + 0x24);   /* edu: interrupt status */
+
+	if (!status)
+		return IRQ_NONE;
+	iowrite32(status, d->bar0 + 0x64);       /* edu: interrupt acknowledge */
+	return IRQ_HANDLED;
+}
+
+static int demo_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct demo_pci *d;
+	int ret;
+
+	d = devm_kzalloc(&pdev->dev, sizeof(*d), GFP_KERNEL);
+	if (!d)
+		return -ENOMEM;
+
+	ret = pcim_enable_device(pdev);                    /* managed: disabled on remove */
+	if (ret)
+		return ret;
+
+	ret = pcim_iomap_regions(pdev, BIT(0), KBUILD_MODNAME);   /* request + map BAR0 */
+	if (ret)
+		return ret;
+	d->bar0 = pcim_iomap_table(pdev)[0];
+
+	pci_set_master(pdev);                              /* allow device-initiated DMA */
+	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+	if (ret)
+		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	d->nvec = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSIX | PCI_IRQ_MSI | PCI_IRQ_INTX);
+	if (d->nvec < 0)
+		return d->nvec;
+	ret = devm_request_irq(&pdev->dev, pci_irq_vector(pdev, 0), demo_pci_irq, 0,
+			       KBUILD_MODNAME, d);
+	if (ret) {
+		pci_free_irq_vectors(pdev);
+		return ret;
+	}
+
+	pci_set_drvdata(pdev, d);
+	dev_info(&pdev->dev, "edu device id 0x%08x\n", ioread32(d->bar0 + 0x00));
+	return 0;
+}
+
+static void demo_pci_remove(struct pci_dev *pdev)
+{
+	struct demo_pci *d = pci_get_drvdata(pdev);
+
+	devm_free_irq(&pdev->dev, pci_irq_vector(pdev, 0), d);
+	pci_free_irq_vectors(pdev);
+}
+
+static const struct pci_device_id demo_pci_ids[] = {
+	{ PCI_DEVICE(DEMO_VENDOR, DEMO_DEVICE) },
+	{ }
+};
+MODULE_DEVICE_TABLE(pci, demo_pci_ids);
+
+static struct pci_driver demo_pci_driver = {
+	.name     = KBUILD_MODNAME,
+	.id_table = demo_pci_ids,
+	.probe    = demo_pci_probe,
+	.remove   = demo_pci_remove,
+};
+module_pci_driver(demo_pci_driver);
+MODULE_LICENSE("GPL");
+```
+
+<Callout type="version">
+`PCI_IRQ_INTX` replaced `PCI_IRQ_LEGACY` in Linux 6.8. The `pcim_iomap_regions()`/`pcim_iomap_table()` pair is being deprecated after 6.12 in favour of `pcim_iomap_region()`; both work on 6.12.
+</Callout>
+
+The QEMU **edu** device (`-device edu`) is a convenient target for experimenting with this code without hardware.
+
+### Execution sequence
+1. Enumeration finds `1234:11e8` and the PCI core calls `probe` with the matching ID entry.
+2. `pcim_enable_device()` powers the device and enables memory decoding.
+3. BAR0 is requested and mapped; bus mastering and the DMA mask are set.
+4. One interrupt vector is allocated, preferring MSI-X, then MSI, then legacy INTx.
+5. On `remove`, the IRQ and vectors are freed; managed resources undo the rest.
+
+## Linux commands
+
+```bash
+lspci -nn                                 # devices with [vendor:device] IDs
+lspci -vvv -s 01:00.0                     # BARs, capabilities, link speed/width, driver in use
+lspci -t                                  # topology tree
+cat /sys/bus/pci/devices/0000:01:00.0/{vendor,device,class}
+echo 1 > /sys/bus/pci/rescan              # rescan bus
+echo 1 > /sys/bus/pci/devices/0000:01:00.0/remove
+setpci -s 01:00.0 COMMAND                 # read config register
+dmesg | grep -iE 'pci|pcie|aer'
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Device missing from `lspci` | Link not trained: PERST#/clock/power sequencing, controller driver or DT issue |
+| `BAR 0: no space for [mem ...]` | Root complex window too small in DT `ranges` |
+| AER errors in dmesg | Signal integrity, ASPM issues; try `pcie_aspm=off` for diagnosis |
+| IRQ never arrives | MSI not supported by the SoC's MSI controller config; try INTx |

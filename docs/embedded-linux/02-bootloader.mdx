@@ -1,0 +1,104 @@
+---
+title: Bootloader
+description: What a bootloader must do on an embedded SoC — boot ROM, multi-stage loading (SPL/TPL), DRAM initialization, Arm Trusted Firmware and secure world, passing the device tree and command line, and secure/verified boot.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe the boot chain from reset vector to the kernel's entry point.
+  - Explain why bootloaders are split into stages and what each stage does.
+  - Understand the role of TF-A, OP-TEE and PSCI on Armv8 systems.
+  - Know what the kernel expects from the bootloader on arm64.
+related:
+  - embedded-linux/u-boot
+  - embedded-linux/kernel-boot-process
+  - linux-fundamentals/linux-boot-process
+  - embedded-linux/board-bring-up
+references:
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 3 "All About Bootloaders"
+  - Linux kernel documentation, "Booting AArch64 Linux" — https://docs.kernel.org/arch/arm64/booting.html
+  - Trusted Firmware-A documentation, "Firmware Design" — https://trustedfirmware-a.readthedocs.io/en/latest/design/firmware-design.html
+  - Karim Yaghmour et al., Building Embedded Linux Systems, 2nd ed. — Ch. 9 "Setting Up the Bootloader"
+---
+
+## Overview
+
+After reset, the CPU executes code from a fixed address in the SoC's **boot ROM**. DRAM is not yet working, clocks run at defaults, and only a few kilobytes of on-chip SRAM are available. The **bootloader**'s job is to bring the hardware to a state where the Linux kernel can run, load the kernel and its device tree into memory, and jump to it.
+
+## Why multiple stages?
+
+The boot ROM can only load a small image into SRAM (often 64–256 KiB). A full bootloader with drivers for USB, networking and filesystems does not fit. So boot happens in stages:
+
+```mermaid
+flowchart LR
+  ROM["Boot ROM<br/>(mask ROM in SoC)<br/>reads boot pins/fuses"] -->|"loads to SRAM"| SPL["SPL / first stage<br/>init clocks, PMIC,<br/>DRAM training"]
+  SPL -->|"loads to DRAM"| ATF["TF-A BL31<br/>(EL3 secure monitor,<br/>PSCI)"]
+  SPL -->|"loads"| TEE["OP-TEE BL32<br/>(optional, secure OS)"]
+  ATF --> UB["U-Boot proper (BL33, EL2)<br/>storage, network, USB, scripts"]
+  UB -->|"loads Image + DTB + initrd"| K["Linux kernel"]
+```
+
+| Stage | Runs from | Responsibilities |
+|---|---|---|
+| Boot ROM | ROM | Select boot device, load and (optionally) authenticate first stage |
+| SPL (Secondary Program Loader) | SRAM | Minimal init: clocks, PMIC voltages, UART, **DRAM controller and training** |
+| TF-A BL31 | DRAM/SRAM, EL3 | Secure monitor: PSCI (CPU on/off, system suspend/reset), SMC handling |
+| OP-TEE (BL32) | Secure DRAM, S-EL1 | Trusted applications (keys, DRM) — optional |
+| U-Boot proper (BL33) | DRAM, EL2 | Rich environment: load kernel from eMMC/SD/network/USB, boot scripts, update, recovery |
+
+## What the kernel needs from the bootloader (arm64)
+
+From the kernel's "Booting AArch64 Linux" document:
+1. Initialize RAM.
+2. Load the device tree blob (DTB) at an 8-byte aligned address and pass its physical address in register `x0`.
+3. Decompress (if needed) and place the kernel `Image` at a 2 MiB-aligned base.
+4. Call the kernel image with MMU off, data cache off for the image region, and `x1`–`x3` zero, at EL2 (preferred, for KVM) or EL1.
+5. Interrupts masked; architected timer frequency (CNTFRQ) programmed.
+
+The **kernel command line** and the location of the **initramfs** are passed inside the DTB's `/chosen` node (`bootargs`, `linux,initrd-start`, `linux,initrd-end`) — U-Boot fills these in before jumping.
+
+## Secure and verified boot
+
+```mermaid
+flowchart LR
+  F["SoC fuses<br/>(public key hash)"] --> ROM["Boot ROM verifies SPL<br/>(HAB / AHAB / secure boot)"]
+  ROM --> SPL["SPL verifies TF-A/U-Boot FIT"]
+  SPL --> UB["U-Boot verifies kernel FIT<br/>(signature in FIT, key in U-Boot DTB)"]
+  UB --> K["Kernel: dm-verity on rootfs,<br/>module signing, IMA"]
+```
+
+Each stage verifies the next before running it — a **chain of trust** anchored in a key hash burned into one-time-programmable fuses. Products in automotive and industrial markets typically require it.
+
+## Alternatives to U-Boot
+
+| Bootloader | Typical use |
+|---|---|
+| [U-Boot](/docs/embedded-linux/u-boot) | De-facto standard for Arm/RISC-V embedded |
+| barebox | U-Boot alternative with a Linux-like driver model and shell |
+| UEFI (EDK2) + GRUB/systemd-boot | Arm servers, SystemReady devices, x86 |
+| Vendor proprietary (Qualcomm XBL/ABL, Android bootloaders) | Phones, some automotive SoCs |
+
+## Practical: observing the boot chain on the console
+
+```text
+U-Boot SPL 2024.04 (...)
+DDRINFO: start DRAM init
+DDRINFO: DRAM rate 4000MTS
+Normal Boot
+Trying to boot from BOOTROM
+NOTICE:  BL31: v2.10.0 ...
+U-Boot 2024.04 (...)
+CPU:   i.MX8MP[8] rev1.1 at 1800 MHz
+DRAM:  4 GiB
+...
+Starting kernel ...
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| No output at all | Boot ROM cannot find/validate SPL: wrong boot mode, wrong offset on media, image not signed in secure mode |
+| SPL prints, hangs at DRAM init | Wrong DDR timing/training data for this memory part |
+| Hangs after "Starting kernel ..." | Wrong DTB, `console=` missing, kernel load address overlap with DTB/initrd |
+| `Bad Linux ARM64 Image magic!` | Loaded a compressed `Image.gz` without `booti` decompression support, or wrong file |

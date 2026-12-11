@@ -1,0 +1,124 @@
+---
+title: D-Bus Message
+description: The D-Bus wire protocol — the four message types, header fields, serials and reply serials, the type system and signatures (basic, arrays, structs, dicts, variants), marshalling and alignment, Unix fd passing, size limits, and inspecting messages with busctl and dbus-monitor.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Identify the four message types and their required header fields.
+  - Read and write D-Bus type signatures, including containers and variants.
+  - Understand marshalling, alignment and endianness at a high level.
+  - Inspect live messages to debug D-Bus interactions.
+related:
+  - linux-system-services/d-bus-architecture
+  - linux-system-services/d-bus-method
+  - linux-system-services/d-bus-signal
+  - linux-system-services/d-bus-interface
+references:
+  - D-Bus Specification, "Message Protocol" and "Type System" — https://dbus.freedesktop.org/doc/dbus-specification.html
+  - sd_bus_message_append(3), sd_bus_message_read(3) manual pages — https://www.freedesktop.org/software/systemd/man/latest/sd_bus_message_append.html
+---
+
+## Overview
+
+Everything on D-Bus is a **message**: a header describing routing and type, followed by a body of typed values encoded according to a **signature**. Bindings (sd-bus, GDBus, QtDBus, dbus-python) hide the encoding, but understanding signatures is necessary to design interfaces and to read `busctl`/`dbus-monitor` output.
+
+## Message types
+
+| Type | Purpose | Required header fields |
+|---|---|---|
+| `METHOD_CALL` | Invoke a method | PATH, MEMBER (+ DESTINATION on a bus, INTERFACE recommended) |
+| `METHOD_RETURN` | Successful reply | REPLY_SERIAL |
+| `ERROR` | Failed reply | ERROR_NAME, REPLY_SERIAL |
+| `SIGNAL` | Broadcast event | PATH, INTERFACE, MEMBER |
+
+```mermaid
+flowchart LR
+  subgraph Msg["D-Bus message"]
+    H1["Fixed header:<br/>endianness l/B, type, flags,<br/>version, body length, serial"] --> H2["Header fields array:<br/>PATH, INTERFACE, MEMBER,<br/>DESTINATION, SENDER, SIGNATURE,<br/>REPLY_SERIAL, ERROR_NAME, UNIX_FDS"]
+    H2 --> PAD["padding to 8 bytes"] --> BODY["Body: values marshalled<br/>according to SIGNATURE"]
+  end
+```
+
+Each sender numbers its messages with a **serial**; replies carry `REPLY_SERIAL` so the caller can match them. Flags include `NO_REPLY_EXPECTED`, `NO_AUTO_START`, `ALLOW_INTERACTIVE_AUTHORIZATION`.
+
+## Type system
+
+| Code | Type | Code | Type |
+|---|---|---|---|
+| `y` | byte (uint8) | `d` | double |
+| `b` | boolean (32-bit on the wire) | `s` | UTF-8 string |
+| `n` / `q` | int16 / uint16 | `o` | object path |
+| `i` / `u` | int32 / uint32 | `g` | signature |
+| `x` / `t` | int64 / uint64 | `h` | Unix file descriptor index |
+| `a` | array of next type | `(...)` | struct |
+| `a{kv}` | dictionary (array of dict entries, key basic type) | `v` | variant (value carries its own signature) |
+
+Examples:
+
+| Signature | Meaning |
+|---|---|
+| `s` | One string |
+| `ss` | Two strings (two arguments) |
+| `as` | Array of strings |
+| `a{sv}` | Dictionary string → variant (common for extensible "options"/property maps) |
+| `a(ssss)` | Array of 4-string structs (e.g. list of ports) |
+| `a{oa{sa{sv}}}` | ObjectManager's GetManagedObjects result: path → interface → properties |
+
+## Marshalling
+
+Values are aligned to their natural size (int32 to 4, int64/struct/dict entry to 8), strings are length-prefixed and NUL-terminated, arrays carry their byte length. The message's first byte (`l` or `B`) states the endianness; receivers convert as needed. Maximum message size is 128 MiB by spec, but brokers commonly limit it further — D-Bus is not for bulk data.
+
+## Building and reading messages (sd-bus)
+
+```c title="Appending a dictionary a{sv} and reading it back"
+sd_bus_message *m;
+
+sd_bus_message_new_method_call(bus, &m, "com.example.UsbManager1",
+			       "/com/example/UsbManager1", "com.example.UsbManager1",
+			       "SetGadgetOptions");
+sd_bus_message_append(m, "s", "port0");
+sd_bus_message_open_container(m, 'a', "{sv}");
+sd_bus_message_append(m, "{sv}", "profile", "s", "projection");
+sd_bus_message_append(m, "{sv}", "max_power_ma", "u", 500);
+sd_bus_message_close_container(m);
+sd_bus_call(bus, m, 0, &error, &reply);
+
+/* receiving side */
+const char *port;
+sd_bus_message_read(msg, "s", &port);
+sd_bus_message_enter_container(msg, 'a', "{sv}");
+while (sd_bus_message_enter_container(msg, 'e', "sv") > 0) {
+	const char *key;
+	sd_bus_message_read(msg, "s", &key);
+	/* inspect variant type with sd_bus_message_peek_type(), then read it */
+	sd_bus_message_skip(msg, "v");          /* or read the variant */
+	sd_bus_message_exit_container(msg);
+}
+sd_bus_message_exit_container(msg);
+```
+
+## File descriptor passing
+
+The `h` type sends an fd index; the actual descriptors travel as `SCM_RIGHTS` ancillary data on the Unix socket. Services use it to hand clients an fd for bulk data (a pipe, memfd, or device node), combining D-Bus control with efficient data paths — e.g. logind's `TakeDevice` or BlueZ's audio transports.
+
+## Inspecting messages
+
+```bash
+sudo busctl monitor com.example.UsbManager1
+# ‣ Type=method_call  Endian=l  Flags=0  Version=1 Cookie=7
+#   Sender=:1.57  Destination=com.example.UsbManager1  Path=/com/example/UsbManager1
+#   Interface=com.example.UsbManager1  Member=SetRole
+#   MESSAGE "ss" { STRING "port0"; STRING "device"; };
+sudo busctl capture > dbus.pcap        # open with Wireshark (D-Bus dissector)
+dbus-monitor --system "interface='com.example.UsbManager1'"
+busctl call com.example.UsbManager1 /com/example/UsbManager1 com.example.UsbManager1 GetPorts --json=pretty
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `InvalidArgs` / `Invalid signature` | Argument types don't match the method signature (e.g. `i` vs `u`) |
+| Variant unpacking fails | Reading a variant with the wrong inner type — peek first |
+| Large replies slow or rejected | Payload too big — page results or use fd passing |

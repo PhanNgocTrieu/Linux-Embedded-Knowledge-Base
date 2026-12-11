@@ -1,0 +1,103 @@
+---
+title: Using debugfs for Debugging
+description: A field guide to the most useful debugfs files when debugging embedded Linux — clocks, regulators, pinctrl, GPIO, power domains, deferred probes, wakeup sources, USB controllers, DMA, regmap and dynamic debug — and safe practices for using debugfs on devices.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Mount debugfs and locate subsystem debugging information.
+  - Check clocks, regulators, pins, GPIOs and power domains during bring-up.
+  - Inspect USB controller internals through debugfs.
+  - Use debugfs safely and understand its security implications.
+related:
+  - linux-device-driver/debugfs
+  - linux-debugging/sysfs
+  - linux-debugging/driver-debugging
+  - embedded-linux/board-bring-up
+references:
+  - Linux kernel documentation, "DebugFS" — https://docs.kernel.org/filesystems/debugfs.html
+  - Linux kernel documentation, "The Common Clk Framework" — https://docs.kernel.org/driver-api/clk.html
+  - Linux kernel documentation, "Voltage and current regulator API" — https://docs.kernel.org/driver-api/regulator.html
+---
+
+## Overview
+
+The [debugfs driver API](/docs/linux-device-driver/debugfs) lets kernel code export arbitrary debugging data. This page is the **user's** perspective: which debugfs files help most when something on an embedded board does not work. debugfs has no ABI guarantees — file names and formats may change between kernel versions.
+
+## Mounting
+
+```bash
+mount | grep debugfs || sudo mount -t debugfs none /sys/kernel/debug
+ls /sys/kernel/debug
+```
+
+## Bring-up map
+
+```mermaid
+flowchart TB
+  P["Device not working"] --> D1["devices_deferred<br/>waiting for a supplier?"]
+  D1 --> C["clk/clk_summary<br/>clock enabled, right rate?"]
+  C --> R["regulator/regulator_summary<br/>supply on, right voltage?"]
+  R --> PD["pm_genpd/pm_genpd_summary<br/>power domain on?"]
+  PD --> PIN["pinctrl/*/pinmux-pins<br/>pins muxed to this device?"]
+  PIN --> G["gpio<br/>GPIO lines, direction, value"]
+  G --> SUB["subsystem dirs: usb/, dma/, regmap/"]
+```
+
+## Key files
+
+| File | What it tells you |
+|---|---|
+| `devices_deferred` | Devices whose probe is deferred and (newer kernels) the reason |
+| `clk/clk_summary` | Clock tree: enable/prepare counts, rate, parents |
+| `regulator/regulator_summary` | Regulators, users, voltages, enable state |
+| `pm_genpd/pm_genpd_summary` | Generic power domains and attached devices' states |
+| `pinctrl/<ctrl>/pinmux-pins`, `pinconf-pins` | Which function owns each pin; pull/drive configuration |
+| `gpio` | GPIO chips, requested lines with consumer names, direction, value |
+| `wakeup_sources` | Wakeup sources and counts (also `/sys/class/wakeup`) |
+| `dynamic_debug/control` | Enable `dev_dbg`/`pr_debug` call sites |
+| `regmap/<dev>/registers` | Cached/actual register values of regmap-based drivers |
+| `dmaengine/summary` | DMA channels and their users |
+| `usb/` | USB controller internals (below) |
+| `tracing/` | Legacy path to tracefs |
+
+```bash
+cat /sys/kernel/debug/devices_deferred
+grep -iE 'usb|phy' /sys/kernel/debug/clk/clk_summary
+cat /sys/kernel/debug/regulator/regulator_summary
+cat /sys/kernel/debug/gpio | grep -iE 'vbus|id|reset'
+grep -i usb /sys/kernel/debug/pinctrl/*/pinmux-pins
+cat /sys/kernel/debug/regmap/0-0050/registers | head     # e.g. a TCPC on I2C bus 0 address 0x50
+```
+
+## USB in debugfs
+
+| Path | Content |
+|---|---|
+| `usb/devices` | Summary of all USB devices (legacy format) |
+| `usb/usbmon/` | usbmon text interface |
+| `usb/xhci/<dev>/` | xHCI registers, rings, ports, per-device contexts |
+| `usb/<dwc3 dev>/` | DWC3: `mode`, `link_state`, `regdump`, `lsp_dump`, `ep*/trb_ring`, `testmode` |
+| `usb/tcpm-<i2c>/log` | TCPM state machine log (Type-C) |
+| `usb/ehci/`, `usb/ohci/` | Schedules and registers |
+| `usb/ci_hdrc.0/` | ChipIdea: role, registers, OTG state |
+
+```bash
+cat /sys/kernel/debug/usb/38100000.usb/mode
+cat /sys/kernel/debug/usb/38100000.usb/link_state
+cat /sys/kernel/debug/usb/38100000.usb/ep0out/trb_ring 2>/dev/null | head
+```
+
+## Safety
+
+- debugfs files can write registers, inject faults or crash the system. Use them on development systems.
+- Production kernels should disable debugfs (`CONFIG_DEBUG_FS=n`) or restrict it (`debugfs=off` / `debugfs=no-mount` boot parameter, kernel lockdown) — it exposes kernel internals.
+- Do not build product functionality on debugfs files; use sysfs/configfs ABIs.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Directory empty | Not mounted, or the subsystem's debugfs option not enabled |
+| `Permission denied` even as root | Kernel lockdown restricts debugfs |
+| File from a tutorial does not exist | Name changed in your kernel version — search with `find /sys/kernel/debug -name '*usb*'` |

@@ -1,0 +1,146 @@
+---
+title: Tasklet
+description: Tasklets — the dynamically created bottom halves built on softirqs — their API and serialization guarantees, why they are deprecated for new code, and how to migrate to threaded IRQs, workqueues or BH workqueues.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Use the tasklet API correctly (tasklet_setup, tasklet_schedule, tasklet_kill).
+  - Explain the serialization guarantees of tasklets compared to softirqs.
+  - Understand why tasklets are deprecated and which alternatives to use.
+  - Convert a tasklet-based driver to a BH workqueue or threaded IRQ.
+related:
+  - linux-kernel/softirq
+  - linux-kernel/workqueue
+  - linux-kernel/interrupt-handling
+  - linux-device-driver/interrupt-handling
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 8 "Tasklets"
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 7.5 "Tasklets"
+  - Linux kernel documentation, "Workqueue — Affinity Scopes / BH workqueues" — https://docs.kernel.org/core-api/workqueue.html
+  - include/linux/interrupt.h and kernel/softirq.c in the kernel source tree
+---
+
+## Overview
+
+A **tasklet** is a deferred function that runs in softirq context (`TASKLET_SOFTIRQ` or `HI_SOFTIRQ`). Unlike raw softirqs, tasklets can be created dynamically by drivers, and a given tasklet **never runs on two CPUs at the same time**, which simplifies locking. For decades they were the standard "bottom half" in drivers — you will see them in many older and vendor drivers.
+
+<Callout type="version">
+Tasklets are **deprecated for new code**. Since Linux 6.9 the workqueue subsystem offers **BH workqueues** (`system_bh_wq`, `WQ_BH`), which run work items in the same softirq context and are the intended replacement. Existing tasklet users are being converted gradually; the API still exists in 6.12.
+</Callout>
+
+## API (Linux 5.9+)
+
+```c
+#include <linux/interrupt.h>
+
+struct demo {
+	struct tasklet_struct tl;
+	void __iomem *base;
+	u32 status;
+};
+
+static void demo_tasklet_fn(struct tasklet_struct *t)
+{
+	struct demo *d = from_tasklet(d, t, tl);   /* container_of helper */
+	/* softirq context: no sleeping, GFP_ATOMIC only */
+	process_status(d->status);
+}
+
+/* setup (e.g. in probe) */
+tasklet_setup(&d->tl, demo_tasklet_fn);
+
+/* in the hard IRQ handler */
+d->status = readl(d->base + 0x0);
+tasklet_schedule(&d->tl);           /* or tasklet_hi_schedule() for HI_SOFTIRQ */
+
+/* teardown (remove): after the IRQ is freed/disabled */
+tasklet_kill(&d->tl);               /* wait until not scheduled and not running */
+```
+
+| Function | Purpose |
+|---|---|
+| `tasklet_setup(t, fn)` | Initialize (5.9+; replaced `tasklet_init()` with an `unsigned long data` argument) |
+| `tasklet_schedule(t)` | Queue on this CPU's tasklet list; no-op if already scheduled |
+| `tasklet_hi_schedule(t)` | Same, high-priority list |
+| `tasklet_disable(t)` / `tasklet_enable(t)` | Prevent / allow running (counted) |
+| `tasklet_kill(t)` | Wait for completion and prevent rescheduling — call in teardown |
+
+## Execution flow
+
+```mermaid
+sequenceDiagram
+  participant IRQ as Hard IRQ (CPU 0)
+  participant SI as TASKLET_SOFTIRQ (CPU 0)
+  participant T as demo_tasklet_fn
+  IRQ->>IRQ: tasklet_schedule(&tl)<br/>set TASKLET_STATE_SCHED, add to CPU 0 list
+  IRQ->>SI: irq_exit() runs pending softirqs
+  SI->>SI: tasklet_action(): for each tasklet<br/>try to set TASKLET_STATE_RUN
+  alt tasklet running on another CPU
+    SI->>SI: re-queue, try later
+  else lock acquired
+    SI->>T: call function
+    T-->>SI: return, clear RUN
+  end
+```
+
+## Guarantees and rules
+
+| Property | Softirq | Tasklet |
+|---|---|---|
+| Created dynamically | No | Yes |
+| Same handler on two CPUs at once | Yes | **No** (serialized per tasklet) |
+| Different tasklets in parallel | — | Yes, on different CPUs |
+| Context | Atomic, no sleep | Atomic, no sleep |
+| Runs on | Raising CPU | CPU that scheduled it |
+
+Because tasklets are atomic, they inherit all the restrictions of softirqs: no mutexes, no `msleep()`, no blocking bus transfers.
+
+## Why tasklets are being phased out
+
+- They run in softirq context, contributing to non-preemptible latency.
+- Their semantics (per-tasklet serialization, CPU-bound scheduling) are subtle and caused many bugs around `tasklet_kill()` and teardown.
+- Better alternatives exist for every use case.
+
+## Migration guide
+
+| If the tasklet… | Replace with |
+|---|---|
+| Does work that could sleep, or is not latency critical | **Threaded IRQ** (`devm_request_threaded_irq`) or a normal workqueue |
+| Must run in softirq context for latency/throughput | **BH workqueue**: `queue_work(system_bh_wq, &work)` (6.9+) |
+| Is used only to batch completions in network drivers | NAPI |
+
+```c title="Converting to a BH workqueue (Linux 6.9+)"
+#include <linux/workqueue.h>
+
+struct demo {
+	struct work_struct bh_work;
+	u32 status;
+};
+
+static void demo_bh_fn(struct work_struct *w)
+{
+	struct demo *d = container_of(w, struct demo, bh_work);
+	process_status(d->status);              /* still atomic: same rules as a tasklet */
+}
+
+INIT_WORK(&d->bh_work, demo_bh_fn);         /* probe */
+queue_work(system_bh_wq, &d->bh_work);      /* hard IRQ handler */
+cancel_work_sync(&d->bh_work);              /* remove */
+```
+
+## Linux commands
+
+```bash
+grep -E 'TASKLET|HI' /proc/softirqs          # tasklet softirq activity per CPU
+git grep -c tasklet_setup drivers/usb | head # (in kernel tree) remaining users
+trace-cmd record -e irq:tasklet_entry -e irq:tasklet_exit -- sleep 2   # check availability: ls /sys/kernel/tracing/events/irq/
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Oops after module unload | Tasklet still scheduled/running — call `tasklet_kill()` after disabling the IRQ source |
+| `BUG: scheduling while atomic` from tasklet | Sleeping call in tasklet — move to workqueue/threaded IRQ |
+| Tasklet never runs | `tasklet_disable()` count not balanced |

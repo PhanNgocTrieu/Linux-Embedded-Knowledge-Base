@@ -1,0 +1,146 @@
+---
+title: Buildroot
+description: Building complete embedded Linux images with Buildroot — how it works, defconfigs, toolchain options, packages, the output tree, external trees (BR2_EXTERNAL) for your board and applications, rootfs overlays, post-build scripts and genimage.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Build a bootable image for a supported board with Buildroot.
+  - Understand the build steps and the output directory layout.
+  - Add a custom package and keep board customizations in a BR2_EXTERNAL tree.
+  - Rebuild individual packages efficiently during development.
+related:
+  - embedded-linux/yocto-project
+  - embedded-linux/root-filesystem
+  - embedded-linux/toolchain
+  - embedded-linux/busybox
+references:
+  - The Buildroot user manual — https://buildroot.org/downloads/manual/manual.html
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 6 "Selecting a Build System"
+  - Bootlin, "Buildroot system development" training — https://bootlin.com/training/buildroot/
+---
+
+## Overview
+
+**Buildroot** is a set of Makefiles and Kconfig files that downloads, configures, cross-compiles and installs everything needed for an embedded Linux system — toolchain, bootloader, kernel and root filesystem — and produces ready-to-flash images. It values simplicity: one configuration, one `make`, a firmware image as output. Releases are made every three months, with an LTS release each February (e.g. 2024.02.x, 2025.02.x).
+
+## How it works
+
+```mermaid
+flowchart LR
+  CFG[".config<br/>(make menuconfig)"] --> TC["Toolchain<br/>(internal or external)"]
+  TC --> PK["For each package:<br/>download → extract → patch →<br/>configure → build → install"]
+  PK --> ST["output/staging<br/>(sysroot: headers + libs)"]
+  PK --> TG["output/target<br/>(stripped rootfs content)"]
+  TG --> OV["rootfs overlay +<br/>post-build script"]
+  OV --> FS["Filesystem images<br/>(ext4, squashfs, cpio)"]
+  FS --> PI["post-image script /<br/>genimage → sdcard.img"]
+  K["Linux kernel"] --> PI
+  UB["U-Boot"] --> PI
+```
+
+## Quick start
+
+```bash
+git clone https://gitlab.com/buildroot.org/buildroot.git && cd buildroot
+git checkout 2024.02.9            # an LTS branch release
+make list-defconfigs | grep -i raspberrypi
+make raspberrypi4_64_defconfig
+make menuconfig                   # optional changes
+make -j"$(nproc)"                 # first build: ~30–60 min (toolchain + everything)
+ls output/images/                 # Image, *.dtb, rootfs.ext4, sdcard.img
+sudo dd if=output/images/sdcard.img of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+## Output tree
+
+| Path | Contents |
+|---|---|
+| `output/build/<pkg>-<ver>/` | Extracted, built source per package |
+| `output/host/` | Host tools and the cross toolchain (`output/host/bin/aarch64-buildroot-linux-gnu-gcc`) |
+| `output/staging/` | Sysroot symlink: target headers and libraries for compiling |
+| `output/target/` | Target rootfs (not a real image — ownership/devices added when imaging) |
+| `output/images/` | Final artifacts |
+
+## Main configuration choices
+
+| Menu | Choice |
+|---|---|
+| Target options | Architecture, CPU (e.g. cortex-a53), FPU |
+| Toolchain | Buildroot internal (builds GCC + C library) or external (Arm GNU toolchain, Bootlin toolchains); glibc / musl / uClibc-ng |
+| System configuration | Init system (BusyBox / systemd / OpenRC), `/dev` management (devtmpfs + mdev / eudev / systemd-udev), root password, overlays, scripts |
+| Kernel | Version or custom git, defconfig, DTS names, config fragments |
+| Target packages | ~2800 packages (Qt, GStreamer, Python, OpenSSH, ...) |
+| Filesystem images | ext4, squashfs, cpio (initramfs), UBI |
+| Bootloaders | U-Boot, TF-A, barebox, GRUB |
+
+## Keeping customizations out of the Buildroot tree: BR2_EXTERNAL
+
+```text title="br2-external layout"
+my-product/
+├── external.desc            # name: MYPRODUCT
+├── external.mk              # include $(sort $(wildcard $(BR2_EXTERNAL_MYPRODUCT_PATH)/package/*/*.mk))
+├── Config.in                # source "$BR2_EXTERNAL_MYPRODUCT_PATH/package/usb-manager/Config.in"
+├── configs/myboard_defconfig
+├── board/myboard/
+│   ├── linux.fragment       # kernel config fragment
+│   ├── rootfs-overlay/      # files copied into the rootfs
+│   ├── post-build.sh
+│   └── genimage.cfg
+└── package/usb-manager/
+    ├── Config.in
+    └── usb-manager.mk
+```
+
+```bash
+make BR2_EXTERNAL=../my-product myboard_defconfig
+make
+make savedefconfig        # write minimal defconfig back to configs/myboard_defconfig
+```
+
+## Adding a package
+
+```makefile title="package/usb-manager/usb-manager.mk"
+USB_MANAGER_VERSION = 1.2.0
+USB_MANAGER_SITE = $(call github,example,usb-manager,v$(USB_MANAGER_VERSION))
+USB_MANAGER_LICENSE = MIT
+USB_MANAGER_LICENSE_FILES = LICENSE
+USB_MANAGER_DEPENDENCIES = libusb systemd
+
+$(eval $(meson-package))       # also: generic-, autotools-, cmake-, python-package
+```
+
+```text title="package/usb-manager/Config.in"
+config BR2_PACKAGE_USB_MANAGER
+	bool "usb-manager"
+	depends on BR2_PACKAGE_SYSTEMD
+	select BR2_PACKAGE_LIBUSB
+	help
+	  Daemon that manages USB roles and gadget functions.
+```
+
+## Development workflow
+
+```bash
+make linux-menuconfig && make linux-update-defconfig   # tune and save kernel config
+make linux-rebuild                                      # rebuild only the kernel
+make usb-manager-dirclean usb-manager                   # rebuild one package from scratch
+make busybox-menuconfig
+# Work on local source instead of downloaded tarball:
+echo 'USB_MANAGER_OVERRIDE_SRCDIR = /home/me/src/usb-manager' > local.mk
+make usb-manager-rebuild all
+make legal-info            # licenses + sources for compliance
+make graph-size            # what takes space in the rootfs
+```
+
+<Callout type="warning">
+Buildroot does not track configuration dependencies precisely: after changing toolchain or major options, run `make clean all` (full rebuild). Per-package rebuilds are fine for package-local changes.
+</Callout>
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Change in menuconfig has no effect | Package already built — rebuild it (`<pkg>-dirclean`) or full rebuild |
+| Download failures | Upstream moved; set `BR2_PRIMARY_SITE` mirror or fix the hash |
+| Host-dependent build errors | Missing host packages listed in the manual's "System requirements" |

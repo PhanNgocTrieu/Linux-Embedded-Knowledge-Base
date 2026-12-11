@@ -1,0 +1,111 @@
+---
+title: USB Mass Storage
+description: USB storage protocols — Bulk-Only Transport with CBW/CSW, the SCSI command set, USB Attached SCSI (UAS) with streams, the Linux usb-storage and uas drivers and their place in the SCSI stack, unusual-device quirks, and exposing storage from a gadget with f_mass_storage.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain Bulk-Only Transport and its CBW/CSW command cycle.
+  - Compare BOT with UAS and understand why UAS is faster.
+  - Follow a block read from the filesystem through SCSI to USB.
+  - Configure a mass storage gadget and handle quirks for broken devices.
+related:
+  - usb-development/usb-class-driver
+  - usb-development/usb-endpoint
+  - linux-device-driver/block-device-driver
+  - usb-development/usb-gadget
+references:
+  - USB-IF, Universal Serial Bus Mass Storage Class Bulk-Only Transport, Revision 1.0
+  - USB-IF, Universal Serial Bus Mass Storage Class USB Attached SCSI Protocol (UASP), Revision 1.0
+  - drivers/usb/storage/ (transport.c, uas.c, unusual_devs.h) in the kernel source tree
+  - Linux kernel documentation, "Mass Storage Gadget (MSG)" — https://docs.kernel.org/usb/mass-storage.html
+---
+
+## Overview
+
+USB flash drives, card readers, external SSDs and many embedded update/debug flows use the **Mass Storage Class (MSC)**. Nearly all devices use the **SCSI transparent command set** carried over either **Bulk-Only Transport (BOT)** or **USB Attached SCSI (UAS)**. Linux presents them as SCSI disks (`/dev/sdX`).
+
+## Bulk-Only Transport
+
+```mermaid
+sequenceDiagram
+  participant H as Host (usb-storage)
+  participant D as Device
+  H->>D: CBW on bulk OUT (31 bytes: signature USBC, tag, length, direction, LUN, SCSI CDB e.g. READ(10))
+  D-->>H: data stage on bulk IN (e.g. 64 KiB of sectors)
+  D-->>H: CSW on bulk IN (13 bytes: signature USBS, tag, residue, status)
+  Note over H,D: one command at a time per device
+```
+
+| CSW status | Meaning |
+|---|---|
+| 0 Passed | Success |
+| 1 Failed | Host issues REQUEST SENSE to get the error details |
+| 2 Phase error | Host performs Bulk-Only Mass Storage Reset |
+
+Interface: class `0x08`, subclass `0x06` (SCSI), protocol `0x50` (BOT). Additional class requests: `GET_MAX_LUN`, Bulk-Only Reset.
+
+## UAS (USB Attached SCSI)
+
+UAS (protocol `0x62`) uses **four endpoints** — command, status, data-in, data-out pipes — and on SuperSpeed **bulk streams**, so many commands can be outstanding and completed out of order (tagged command queuing). Result: much higher throughput and lower CPU use for SSDs.
+
+```mermaid
+flowchart LR
+  subgraph BOT["BOT (protocol 0x50)"]
+    B1["CMD 1 → data → status"] --> B2["CMD 2 → data → status"]
+  end
+  subgraph UAS["UAS (protocol 0x62, streams)"]
+    U1["CMD 1 (tag 1)"] & U2["CMD 2 (tag 2)"] & U3["CMD 3 (tag 3)"] --> UD["data on stream per tag,<br/>completion in any order"]
+  end
+```
+
+Many cheap USB-SATA bridges have broken UAS firmware; Linux falls back to BOT through quirks (`unusual_uas.h`).
+
+## Linux host stack
+
+```mermaid
+flowchart TB
+  FS["Filesystem (ext4/exFAT/vfat)"] --> BLK["Block layer (blk-mq)"]
+  BLK --> SD["sd (SCSI disk) → /dev/sda"]
+  SD --> SCSI["SCSI mid-layer"]
+  SCSI --> LLD{"SCSI host (LLD)"}
+  LLD --> USBS["usb-storage<br/>(BOT, plus legacy CB/CBI)"]
+  LLD --> UASD["uas"]
+  USBS --> CORE["USB core → xHCI"]
+  UASD --> CORE
+```
+
+```bash
+lsusb -t | grep -E 'Mass Storage|uas|usb-storage'
+lsblk -o NAME,TRAN,MODEL,SIZE
+dmesg | grep -iE 'uas|usb-storage|sd [0-9]'
+# disable UAS for a device (falls back to usb-storage)
+echo '152d:0578:u' | sudo tee /sys/module/usb_storage/parameters/quirks
+```
+
+## Mass storage gadget
+
+```bash title="Expose an image file (or a partition) to the host"
+dd if=/dev/zero of=/data/usbdisk.img bs=1M count=256 && mkfs.vfat /data/usbdisk.img
+G=/sys/kernel/config/usb_gadget/g1
+mkdir -p $G/functions/mass_storage.0
+echo /data/usbdisk.img > $G/functions/mass_storage.0/lun.0/file
+echo 1 > $G/functions/mass_storage.0/lun.0/removable
+echo 0 > $G/functions/mass_storage.0/lun.0/ro
+ln -s $G/functions/mass_storage.0 $G/configs/c.1/
+```
+
+<Callout type="danger">
+Never let the host write to a filesystem that the gadget itself has mounted read-write — both sides cache metadata independently and the filesystem will be corrupted. Unmount on the board before exposing, or expose read-only (`ro=1`), or use a separate image/partition.
+</Callout>
+
+Use `forced_eject` to detach media while the gadget stays connected, and `cdrom=1` to emulate a CD-ROM (e.g. for a driver installer ISO).
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `reset SuperSpeed USB device ... using xhci_hcd` repeating, I/O errors | Broken UAS firmware — apply `u` quirk |
+| `sd 0:0:0:0: [sda] No Caching mode page found` | Harmless; device lacks a mode page |
+| Gadget LUN appears with 0 size on host | `file` not set or set after binding (allowed only for removable LUNs) |
+| Slow copies to FAT on the host | Sync mount options, small transfer sizes, BOT instead of UAS |

@@ -1,0 +1,196 @@
+---
+title: U-Boot
+description: Working with Das U-Boot — source layout, defconfigs and building, the command shell, environment variables, standard boot (bootflow/distro boot), FIT images, loading over TFTP and USB, DFU/UMS for flashing, and adding board support.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Build U-Boot for a board and install it to boot media.
+  - Use the U-Boot shell to inspect hardware and boot a kernel manually.
+  - Configure the environment and standard boot for production.
+  - Create and boot FIT images, and use USB DFU/UMS for flashing.
+related:
+  - embedded-linux/bootloader
+  - embedded-linux/kernel-boot-process
+  - embedded-linux/device-tree-integration
+  - usb-development/usb-gadget
+references:
+  - U-Boot documentation — https://docs.u-boot.org/en/latest/
+  - U-Boot documentation, "Standard Boot" — https://docs.u-boot.org/en/latest/develop/bootstd/index.html
+  - U-Boot documentation, "Flattened Image Tree (FIT) format" — https://docs.u-boot.org/en/latest/usage/fit/index.html
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 3 "All About Bootloaders"
+---
+
+## Overview
+
+**Das U-Boot** ("the Universal Boot Loader") supports thousands of boards across Arm, RISC-V, PowerPC, MIPS and x86. It uses Kconfig and a driver model (DM) closely modelled on Linux and reads the same device tree bindings. Releases are made every three months (`v2024.04`, `v2024.07`, ...).
+
+## Source layout
+
+| Path | Contents |
+|---|---|
+| `arch/arm/` | CPU and SoC startup code, `arch/arm/dts/` U-Boot-specific DT additions |
+| `board/<vendor>/<board>/` | Board init code (DRAM timings, board-specific setup) |
+| `configs/<board>_defconfig` | Board defconfigs |
+| `drivers/` | DM drivers (mmc, usb, net, gpio, ...) |
+| `cmd/` | Shell commands |
+| `boot/` | Standard boot, FIT, bootm |
+| `dts/upstream/` | Linux device trees imported automatically (OF_UPSTREAM, 2024.07+) |
+
+## Building
+
+```bash title="Build for an arm64 board"
+git clone https://source.denx.de/u-boot/u-boot.git && cd u-boot
+git checkout v2024.07
+export CROSS_COMPILE=aarch64-linux-gnu-
+make imx8mp_evk_defconfig
+make menuconfig                      # same Kconfig UI as the kernel
+make -j"$(nproc)"
+# Outputs: u-boot.bin, spl/u-boot-spl.bin, and for some SoCs a combined image
+# (e.g. flash.bin on i.MX8M, built via binman together with TF-A and DDR firmware)
+```
+
+**binman** assembles final images (SPL + TF-A + DDR firmware + U-Boot + FIT) according to a description in the device tree, so the exact output name depends on the SoC.
+
+## The shell
+
+```text title="Interactive exploration"
+=> help
+=> bdinfo                         # board info, RAM, relocation address
+=> printenv
+=> mmc list ; mmc dev 1 ; mmc part
+=> ls mmc 1:1 /
+=> usb start ; usb tree           # enumerate USB, show topology
+=> i2c dev 0 ; i2c probe          # scan I2C bus
+=> gpio status -a
+=> md.l 0x30200000 8              # dump 8 words of memory/registers
+=> dm tree                        # driver model devices and bound drivers
+```
+
+## Booting Linux manually
+
+```text
+=> setenv bootargs console=ttymxc1,115200 root=/dev/mmcblk2p2 rootwait rw
+=> load mmc 2:1 ${kernel_addr_r} Image
+=> load mmc 2:1 ${fdt_addr_r} imx8mp-evk.dtb
+=> booti ${kernel_addr_r} - ${fdt_addr_r}       # '-' = no initramfs
+```
+
+`booti` boots arm64 `Image`, `bootz` 32-bit Arm `zImage`, `bootm` legacy uImage/FIT. The `kernel_addr_r`, `fdt_addr_r` and `ramdisk_addr_r` variables are defined per board to non-overlapping addresses.
+
+## Network boot for development
+
+```text
+=> setenv serverip 192.168.1.10 ; setenv ipaddr 192.168.1.50
+=> tftp ${kernel_addr_r} Image ; tftp ${fdt_addr_r} board.dtb
+=> setenv bootargs console=ttymxc1,115200 root=/dev/nfs nfsroot=192.168.1.10:/srv/nfs/rootfs,v3,tcp ip=dhcp
+=> booti ${kernel_addr_r} - ${fdt_addr_r}
+```
+
+TFTP kernel + NFS root lets you rebuild the kernel or rootfs on the host and reboot without reflashing — the fastest development loop.
+
+## Environment
+
+Variables persist in a dedicated storage location (`CONFIG_ENV_IS_IN_MMC`, `_IN_SPI_FLASH`, ...), optionally redundant:
+
+```text
+=> setenv bootdelay 2
+=> setenv myboot 'load mmc 2:1 ${kernel_addr_r} Image; load mmc 2:1 ${fdt_addr_r} ${fdtfile}; booti ${kernel_addr_r} - ${fdt_addr_r}'
+=> setenv bootcmd 'run myboot'
+=> saveenv
+```
+
+From Linux, `fw_printenv`/`fw_setenv` (libubootenv) read and write the same environment — used by update systems to switch A/B slots. Configure `/etc/fw_env.config` with the device and offset.
+
+## Standard boot
+
+Modern U-Boot uses **standard boot** (`bootstd`): it scans boot devices for known methods — `extlinux.conf` (distro boot), EFI, boot scripts — and boots the first that works:
+
+```text title="/boot/extlinux/extlinux.conf"
+default linux
+label linux
+    kernel /Image
+    fdtdir /dtbs
+    append console=ttymxc1,115200 root=PARTUUID=... rootwait ro
+```
+
+```text
+=> bootflow scan -l      # list what standard boot found
+=> bootflow boot
+```
+
+## FIT images
+
+A **Flattened Image Tree** bundles kernel, DTBs and initramfs with hashes and signatures:
+
+```dts title="image.its"
+/dts-v1/;
+/ {
+	description = "Kernel + DTB";
+	#address-cells = <1>;
+	images {
+		kernel-1 {
+			data = /incbin/("Image.gz");
+			type = "kernel"; arch = "arm64"; os = "linux";
+			compression = "gzip";
+			load = <0x40480000>; entry = <0x40480000>;
+			hash-1 { algo = "sha256"; };
+		};
+		fdt-1 {
+			data = /incbin/("imx8mp-evk.dtb");
+			type = "flat_dt"; arch = "arm64"; compression = "none";
+			hash-1 { algo = "sha256"; };
+		};
+	};
+	configurations {
+		default = "conf-1";
+		conf-1 {
+			kernel = "kernel-1"; fdt = "fdt-1";
+			signature-1 { algo = "sha256,rsa2048"; key-name-hint = "dev"; sign-images = "kernel", "fdt"; };
+		};
+	};
+};
+```
+
+```bash
+mkimage -f image.its image.itb                          # build
+mkimage -F -k keys/ -K u-boot.dtb -r image.itb          # sign, put public key into U-Boot's DTB
+```
+
+## Flashing over USB: DFU and UMS
+
+U-Boot's USB gadget support turns the board into a USB device:
+
+```text
+=> ums 0 mmc 2           # USB Mass Storage: eMMC appears as a disk on the host
+=> dfu 0 mmc 2           # Device Firmware Upgrade using dfu_alt_info
+```
+```bash
+# host
+sudo dfu-util -l
+sudo dfu-util -a rootfs -D rootfs.ext4
+```
+These use the same USB device-controller hardware Linux later uses for its gadget stack — see [USB Gadget](/docs/usb-development/usb-gadget).
+
+## Boot flow inside U-Boot
+
+```mermaid
+flowchart TB
+  S["SPL done → U-Boot proper"] --> R["relocate to top of DRAM"]
+  R --> DM["driver model init<br/>(bind devices from DT)"]
+  DM --> ENV["load environment"]
+  ENV --> D{"key pressed<br/>within bootdelay?"}
+  D -- yes --> SH["interactive shell"]
+  D -- no --> BC["run bootcmd<br/>(standard boot)"]
+  BC --> FD["fix up DT: /chosen bootargs,<br/>memory, MAC addresses"]
+  FD --> JK["jump to kernel"]
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `Wrong Image Type for bootm command` | Using `bootm` for a raw `Image`; use `booti` |
+| `ERROR: Did not find a cmdline Flattened Device Tree` | DTB not loaded at `fdt_addr_r` |
+| Environment resets to default on each boot | `saveenv` location not configured, or CRC mismatch after layout change |
+| Kernel overwrites DTB/initrd | Load addresses too close — kernel uncompressed size exceeds gap |

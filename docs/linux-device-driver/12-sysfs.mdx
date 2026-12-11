@@ -1,0 +1,142 @@
+---
+title: Sysfs
+description: The sysfs filesystem — how kobjects, devices, drivers, buses and classes appear under /sys, the one-value-per-file rule, creating device attributes and attribute groups safely, binary attributes, and the sysfs ABI rules.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Navigate /sys and understand which kernel object each directory represents.
+  - Create device attributes with DEVICE_ATTR_* and attribute groups via dev_groups.
+  - Use sysfs_emit and kstrto* safely in show/store callbacks.
+  - Notify user space of attribute changes with sysfs_notify.
+related:
+  - linux-device-driver/procfs
+  - linux-device-driver/debugfs
+  - linux-device-driver/platform-driver
+  - linux-debugging/sysfs
+  - usb-development/usb-role-switch
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 14 "The Linux Device Model — sysfs"
+  - Linux kernel documentation, "sysfs - _The_ filesystem for exporting kernel objects" — https://docs.kernel.org/filesystems/sysfs.html
+  - Linux kernel documentation, "Rules on how to access information in sysfs" — https://docs.kernel.org/admin-guide/sysfs-rules.html
+  - Documentation/ABI/ in the kernel source tree
+---
+
+## Overview
+
+**sysfs** (mounted at `/sys`) is a virtual filesystem that exports the kernel's **device model** to user space. Every registered `struct device`, driver, bus and class appears as a directory; their attributes appear as small text files. Tools such as udev, `lsusb`, `ip` and your own scripts read and write these files.
+
+## Layout
+
+```mermaid
+flowchart TB
+  SYS["/sys"] --> DEV["devices/<br/>(real hierarchy: platform/soc/38100000.usb/xhci-hcd.0.auto/usb1/1-1)"]
+  SYS --> BUS["bus/<br/>usb/devices → symlinks<br/>usb/drivers/DRIVER/bind, unbind"]
+  SYS --> CLASS["class/<br/>net/usb0 → ../../devices/...<br/>usb_role/…/role · udc/ · typec/"]
+  SYS --> MOD["module/NAME/parameters"]
+  SYS --> KERN["kernel/<br/>debug (debugfs), tracing, config (configfs)"]
+  SYS --> FW["firmware/devicetree/base"]
+  SYS --> FS["fs/cgroup"]
+```
+
+- `/sys/devices` is the **only real tree**; `/sys/bus/*/devices` and `/sys/class/*` contain **symlinks** into it.
+- Each directory corresponds to a **kobject**; parent/child directories mirror the physical topology.
+
+## The rules
+
+1. **One value per file**, in text. (Arrays of the same type are tolerated.)
+2. Attributes are **ABI**: once upstream, they must remain stable and be documented in `Documentation/ABI/`.
+3. Use sysfs for device attributes and configuration knobs; use **debugfs** for debugging data and **configfs** for user-created objects (USB gadgets).
+
+## Implementation: attributes on a device
+
+```c title="sysfs attributes in a driver"
+static const char * const mode_names[] = { "off", "auto", "on" };
+
+static ssize_t mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct demo *d = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n", mode_names[READ_ONCE(d->mode)]);  /* bounded to PAGE_SIZE */
+}
+
+static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct demo *d = dev_get_drvdata(dev);
+	int m = sysfs_match_string(mode_names, buf);   /* index or -EINVAL */
+
+	if (m < 0)
+		return m;                           /* -EINVAL for unknown strings */
+	mutex_lock(&d->lock);
+	d->mode = m;
+	demo_apply_mode(d);                     /* may talk to hardware */
+	mutex_unlock(&d->lock);
+	sysfs_notify(&dev->kobj, NULL, "mode"); /* wake poll() waiters on this file */
+	return count;                           /* consumed everything */
+}
+static DEVICE_ATTR_RW(mode);                /* 0644, mode_show/mode_store */
+
+static ssize_t temperature_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", demo_read_temp(dev_get_drvdata(dev)));
+}
+static DEVICE_ATTR_RO(temperature);         /* 0444 */
+
+static struct attribute *demo_attrs[] = {
+	&dev_attr_mode.attr,
+	&dev_attr_temperature.attr,
+	NULL,
+};
+
+static umode_t demo_attr_visible(struct kobject *kobj, struct attribute *a, int n)
+{
+	struct demo *d = dev_get_drvdata(kobj_to_dev(kobj));
+
+	if (a == &dev_attr_temperature.attr && !d->has_sensor)
+		return 0;                           /* hide on variants without a sensor */
+	return a->mode;
+}
+
+static const struct attribute_group demo_group = {
+	.attrs = demo_attrs,
+	.is_visible = demo_attr_visible,
+};
+__ATTRIBUTE_GROUPS(demo);                   /* defines demo_groups[] */
+
+/* in the driver: .driver.dev_groups = demo_groups */
+```
+
+### Why `dev_groups` and not `device_create_file()` in probe?
+Attributes created *after* the device is registered appear **after** the `KOBJ_ADD` uevent; udev rules that read them may run too early. Attributes in `dev_groups` (driver) or `groups` (device/class) are created **before** the uevent. It also removes cleanup code.
+
+### Helpers
+| Helper | Purpose |
+|---|---|
+| `sysfs_emit(buf, fmt, ...)` | Safe formatting into the PAGE_SIZE buffer (replaces `sprintf`) |
+| `kstrtoint`, `kstrtobool`, `kstrtou32` | Strict parsing of input |
+| `sysfs_streq()`, `sysfs_match_string()` | Compare ignoring trailing newline |
+| `sysfs_notify()` | Wake `poll()`/`select()` with `POLLPRI` on that attribute |
+| `BIN_ATTR_RO/RW` | Binary attributes (EEPROM contents, firmware blobs) |
+
+## Using it from user space
+
+```bash
+D=/sys/bus/platform/devices/30200000.demo
+cat $D/mode; echo on | sudo tee $D/mode
+cat /sys/class/usb_role/*/role                    # real example: current USB role
+echo host | sudo tee /sys/class/usb_role/*/role   # if the role switch allows user control
+cat /sys/class/net/usb0/{address,operstate,mtu}
+udevadm info -a -p /sys/class/net/usb0            # attributes up the parent chain
+```
+
+Waiting for a change in C: open the attribute, read it once, then `poll()` for `POLLPRI | POLLERR`; after wakeup, `lseek(fd, 0, SEEK_SET)` and read again.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `echo` to attribute returns `Invalid argument` | Store rejected the value (check trailing newline handling) |
+| `Permission denied` as root | Attribute is read-only (mode 0444) |
+| Attribute missing for udev rule | Created after uevent — use `dev_groups` |
+| Write hangs | Store callback blocks on hardware/lock |

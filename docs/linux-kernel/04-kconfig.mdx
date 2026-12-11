@@ -1,0 +1,171 @@
+---
+title: Kconfig
+description: The Kconfig language used to declare kernel configuration options — types, prompts, dependencies, select vs depends on, menus and choices, tristate logic — and how to add options for your own driver.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Read and write Kconfig entries with correct types, defaults and help text.
+  - Understand tristate dependency arithmetic (y/m/n).
+  - Use depends on, select, imply and visible if appropriately.
+  - Hook a new driver into the configuration and build system.
+related:
+  - linux-kernel/kernel-configuration
+  - linux-kernel/kernel-makefile
+  - linux-kernel/kernel-module
+references:
+  - Linux kernel documentation, "Kconfig Language" — https://docs.kernel.org/kbuild/kconfig-language.html
+  - Linux kernel documentation, "Kconfig macro language" — https://docs.kernel.org/kbuild/kconfig-macro-language.html
+  - drivers/usb/gadget/Kconfig and drivers/usb/roles/Kconfig in the kernel source tree
+---
+
+## Overview
+
+Every configurable feature in the kernel is declared in a `Kconfig` file written in the **Kconfig language**. The top-level `Kconfig` sources `arch/$(SRCARCH)/Kconfig`, which sources the subsystem files, forming one big tree that `menuconfig` displays as menus. Kconfig defines *what can be configured and under which conditions*; the [Makefile](/docs/linux-kernel/kernel-makefile) defines *what gets built* for each choice.
+
+## Anatomy of an entry
+
+```kconfig title="drivers/misc/Kconfig (example entry for a custom driver)"
+config DEMO_SENSOR
+	tristate "Demo I2C temperature sensor driver"
+	depends on I2C && OF
+	select REGMAP_I2C
+	default n
+	help
+	  Driver for the Demo DS-100 temperature sensor connected over I2C.
+	  It exposes readings through the hwmon subsystem.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called demo-sensor.
+```
+
+| Line | Meaning |
+|---|---|
+| `config DEMO_SENSOR` | Symbol name; becomes `CONFIG_DEMO_SENSOR` |
+| `tristate "…"` | Type plus **prompt** (without a prompt the option is invisible to users) |
+| `depends on I2C && OF` | Visible/settable only if the expression is true |
+| `select REGMAP_I2C` | Force another symbol on when this one is on |
+| `default n` | Default value (`n` is already the implicit default) |
+| `help` | Text shown with `?` in menuconfig |
+
+## Types
+
+| Type | Values |
+|---|---|
+| `bool` | `y`, `n` |
+| `tristate` | `y`, `m`, `n` |
+| `string` | `"text"` |
+| `int` / `hex` | numbers, optionally with `range 1 100` |
+
+## Tristate dependency logic
+
+Dependencies are evaluated with `n=0, m=1, y=2`: `&&` is *min*, `||` is *max*, `!` is `2 - x`. The value of a symbol cannot exceed its dependency expression:
+
+| `depends on USB` where USB = | DEMO may be |
+|---|---|
+| `y` | `y`, `m`, `n` |
+| `m` | `m`, `n` (a built-in driver cannot depend on modular core) |
+| `n` | `n` (hidden) |
+
+Pattern for optional integration: `depends on FOO || !FOO` means "if FOO is a module, I must be a module too; otherwise anything goes".
+
+## depends on vs select vs imply
+
+```mermaid
+flowchart LR
+  A["DEMO_SENSOR"] -- "depends on I2C<br/>(user must enable I2C first)" --> I2C["I2C"]
+  A -- "select REGMAP_I2C<br/>(forced on, ignores its deps!)" --> R["REGMAP_I2C"]
+  A -- "imply HWMON<br/>(default on, user may disable)" --> H["HWMON"]
+```
+
+- **`depends on`** — the normal way to express requirements. The user must satisfy them.
+- **`select`** — reverse dependency; forces the target on **without checking the target's own dependencies**. Use it only for non-visible library-style symbols (`REGMAP_*`, `CRC32`, `FW_LOADER`). Selecting a visible symbol with dependencies causes "unmet direct dependencies" warnings.
+- **`imply`** — weak select: sets a default but the user can turn it off.
+
+## Menus, choices and conditionals
+
+```kconfig
+menuconfig DEMO_DRIVERS
+	bool "Demo company drivers"
+	help
+	  Group of drivers for Demo Corp hardware.
+
+if DEMO_DRIVERS
+
+config DEMO_SENSOR
+	tristate "Demo sensor"
+	depends on I2C
+
+choice
+	prompt "Demo sensor default resolution"
+	depends on DEMO_SENSOR
+	default DEMO_SENSOR_RES_12
+
+config DEMO_SENSOR_RES_9
+	bool "9 bit"
+
+config DEMO_SENSOR_RES_12
+	bool "12 bit"
+
+endchoice
+
+config DEMO_SENSOR_POLL_MS
+	int "Polling interval (ms)"
+	depends on DEMO_SENSOR
+	range 10 10000
+	default 1000
+
+endif # DEMO_DRIVERS
+```
+
+- `menuconfig` creates a menu entry that is also an option.
+- `if … endif` adds a dependency to every entry inside.
+- `choice` lets exactly one `bool` be selected.
+- `source "drivers/demo/Kconfig"` includes another file.
+
+## Real-world example: USB role switch
+
+```kconfig title="drivers/usb/roles/Kconfig (abridged)"
+config USB_ROLE_SWITCH
+	tristate "USB Role Switch Support"
+	help
+	  USB Role Switch is a device that can select the USB role - host or
+	  device - for a USB port (connector). ...
+```
+
+Controller drivers that provide a role switch (e.g. DWC3 dual-role) `select USB_ROLE_SWITCH`, because the role switch class is a library they need, not a user-visible feature.
+
+## Using options in C code
+
+```c
+#include <linux/kconfig.h>     /* included automatically by the build */
+
+if (IS_ENABLED(CONFIG_DEMO_SENSOR))       /* true for =y or =m */
+	...;
+if (IS_BUILTIN(CONFIG_DEMO_SENSOR))       /* only =y */
+	...;
+if (IS_REACHABLE(CONFIG_HWMON))           /* callable from this code (handles y vs m) */
+	...;
+#ifdef CONFIG_PM_SLEEP                     /* bool options */
+#endif
+```
+
+Prefer `IS_ENABLED()` in normal `if` statements over `#ifdef`: both branches are compiled (and type-checked), and the dead one is optimized away.
+
+## Testing your Kconfig
+
+```bash
+make ARCH=arm64 menuconfig          # find your option with '/'
+./scripts/config --module DEMO_SENSOR && make ARCH=arm64 olddefconfig
+grep DEMO_SENSOR .config
+make ARCH=arm64 listnewconfig       # options without a value in .config
+```
+
+## Common problems
+
+| Warning / symptom | Cause |
+|---|---|
+| `WARNING: unmet direct dependencies detected for X` | Something `select`s X while X's `depends on` is false — change `select` to `depends on` |
+| `recursive dependency detected` | Two symbols depend on each other via depends/select loop |
+| Option not shown in menuconfig | No prompt, or dependencies false |
+| `=y` driver fails to link with "undefined reference" | Depends on a symbol that is `=m` — fix with `depends on FOO \|\| !FOO` |

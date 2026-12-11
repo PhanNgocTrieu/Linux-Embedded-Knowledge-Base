@@ -1,0 +1,238 @@
+---
+title: Memory Management
+description: How the kernel manages physical memory — nodes, zones and pages, the buddy allocator, slab/SLUB caches, kmalloc vs vmalloc, GFP flags, CMA for DMA buffers, reclaim and the OOM killer.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe how physical memory is organized into nodes, zones and pages.
+  - Choose the right allocator (alloc_pages, kmalloc, vmalloc, kmem_cache, devm_kzalloc, dma_alloc_coherent).
+  - Select correct GFP flags for each execution context.
+  - Read /proc/meminfo, slabinfo and buddyinfo and diagnose leaks and fragmentation.
+related:
+  - linux-kernel/virtual-memory
+  - linux-kernel/dma
+  - linux-kernel/kernel-architecture
+  - linux-system-programming/memory-mapping
+  - linux-debugging/debugfs
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 12 "Memory Management"
+  - Wolfgang Mauerer, Professional Linux Kernel Architecture — Ch. 3 "Memory Management"
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 8 "Allocating Memory"
+  - Linux kernel documentation, "Memory Allocation Guide" — https://docs.kernel.org/core-api/memory-allocation.html
+  - Linux kernel documentation, "Physical Memory" — https://docs.kernel.org/mm/physical_memory.html
+  - mm/page_alloc.c, mm/slub.c, mm/vmalloc.c, mm/cma.c in the kernel source tree
+---
+
+## Overview
+
+The kernel is responsible for every byte of RAM: its own code and data, page tables, the page cache, user processes' memory, DMA buffers for devices. Memory management (`mm/`) has two halves:
+- **Physical memory management** — tracking and allocating page frames (this page).
+- **Virtual memory management** — address spaces, page tables, page faults, mapping (see [Virtual Memory](/docs/linux-kernel/virtual-memory)).
+
+## Why is it needed?
+
+RAM is shared by many consumers with conflicting needs: drivers need physically contiguous buffers for DMA, user space needs huge amounts of memory that can be swapped or reclaimed, interrupt handlers need allocations that never sleep, and the system must keep working when memory is nearly exhausted.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph Users["Kernel users"]
+    DRV["Drivers"]
+    FS["Filesystems / page cache"]
+    PROC["Process memory (page faults)"]
+  end
+  subgraph Alloc["Allocator layers"]
+    KM["kmalloc / kzalloc<br/>(small, physically contiguous)"]
+    KC["kmem_cache_alloc<br/>(fixed-size objects)"]
+    VM["vmalloc<br/>(large, virtually contiguous)"]
+    DMA["dma_alloc_coherent / dma_map_*<br/>(device-visible)"]
+    CMA["CMA<br/>(large contiguous for DMA)"]
+    SLUB["SLUB allocator<br/>(per-CPU slabs)"]
+    BUDDY["Buddy page allocator<br/>alloc_pages(gfp, order)"]
+  end
+  subgraph Phys["Physical memory"]
+    NODE["Node 0 (NUMA)"]
+    ZD["ZONE_DMA / DMA32"]
+    ZN["ZONE_NORMAL"]
+    ZM["ZONE_MOVABLE"]
+  end
+  DRV --> KM & KC & VM & DMA
+  FS --> BUDDY
+  PROC --> BUDDY
+  KM --> SLUB
+  KC --> SLUB
+  SLUB --> BUDDY
+  VM --> BUDDY
+  DMA --> CMA
+  DMA --> BUDDY
+  CMA --> BUDDY
+  BUDDY --> NODE
+  NODE --> ZD & ZN & ZM
+```
+
+## Core concepts
+
+### Pages, zones and nodes
+- The unit of physical memory is the **page frame** (usually 4 KiB; Arm64 can be configured for 16 or 64 KiB). Each frame has a `struct page` (≈64 bytes) describing its state.
+- **Zones** group pages by hardware constraints:
+
+| Zone | Purpose |
+|---|---|
+| `ZONE_DMA` / `ZONE_DMA32` | Memory reachable by devices with limited address bits (e.g. 32-bit DMA masters) |
+| `ZONE_NORMAL` | Normal kernel-addressable memory |
+| `ZONE_HIGHMEM` | 32-bit only: memory not permanently mapped in kernel space |
+| `ZONE_MOVABLE` | Pages that can be migrated (helps hot-unplug and compaction) |
+
+- A **node** is a NUMA memory bank; most embedded SoCs have one node.
+
+### The buddy allocator
+Free pages are kept in lists by **order** (block size = 2^order pages: order 0 = 4 KiB, order 3 = 32 KiB, order 10 = 4 MiB). An allocation splits a larger block into two "buddies" if needed; on free, buddies are merged back. It is fast but suffers **external fragmentation**: after long uptime there may be plenty of free memory yet no free order-4 block. `/proc/buddyinfo` shows free blocks per order.
+
+### SLUB (slab allocator)
+Most kernel objects are small (dentries, inodes, `sk_buff`s, your driver structs). SLUB carves pages into caches of equal-sized objects with per-CPU fast paths. `kmalloc()` uses generic caches of sizes 8, 16, 32 … 8192 bytes; larger requests go directly to the buddy allocator.
+
+## Choosing an allocator
+
+| API | Contiguous | Max size (practical) | May sleep? | Use for |
+|---|---|---|---|---|
+| `kmalloc(size, gfp)` / `kzalloc` | Physically | Few pages (up to `KMALLOC_MAX_SIZE`, but large orders may fail) | Depends on GFP | Most driver allocations |
+| `devm_kzalloc(dev, size, gfp)` | Physically | Same | Depends on GFP | Driver state freed automatically on unbind |
+| `kmem_cache_create` + `kmem_cache_alloc` | Physically | Object size | Depends on GFP | Many objects of the same type |
+| `vmalloc(size)` / `vzalloc` | Virtually only | Large (MBs) | Yes | Large buffers not used for DMA (firmware images, tables) |
+| `kvmalloc(size, gfp)` | Tries kmalloc, falls back to vmalloc | Large | Yes (with `GFP_KERNEL`) | Size unknown in advance |
+| `alloc_pages(gfp, order)` / `__get_free_pages` | Physically | order ≤ `MAX_PAGE_ORDER` | Depends | Page-granular buffers |
+| `dma_alloc_coherent(dev, size, &dma, gfp)` | Device-visible | From CMA/buddy | Yes (`GFP_KERNEL`) | Descriptor rings, buffers shared with devices — see [DMA](/docs/linux-kernel/dma) |
+
+## GFP flags: telling the allocator what it may do
+
+| Flag | Meaning | Use in |
+|---|---|---|
+| `GFP_KERNEL` | May sleep, may perform reclaim and I/O | Process context (probe, ioctl, workqueues) |
+| `GFP_ATOMIC` | Never sleeps; uses emergency reserves; may fail | IRQ handlers, softirq, under spinlock |
+| `GFP_NOWAIT` | Never sleeps, no reserves | Opportunistic allocations |
+| `GFP_NOIO` / `GFP_NOFS` | May sleep but must not start I/O / filesystem calls | Block/filesystem paths (prefer `memalloc_noio_save()` scopes) |
+| `GFP_DMA` / `GFP_DMA32` | Allocate from DMA zones | Legacy devices with addressing limits (prefer DMA API) |
+| `__GFP_ZERO` | Zero the memory | (`kzalloc` adds it) |
+| `__GFP_NOWARN` | Don't log allocation failure | When failure is handled gracefully |
+
+**Rule:** if you cannot sleep (atomic context), you must use `GFP_ATOMIC` — and handle failure.
+
+## Implementation: a driver using a dedicated slab cache
+
+```c title="slab_demo.c"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/list.h>
+#include <linux/spinlock.h>
+
+struct usb_event {
+	struct list_head node;
+	u16 port;
+	u8 type;
+	u64 timestamp_ns;
+};
+
+static struct kmem_cache *event_cache;
+static LIST_HEAD(event_list);
+static DEFINE_SPINLOCK(event_lock);
+
+/* May be called from IRQ context → GFP_ATOMIC */
+static int record_event(u16 port, u8 type)
+{
+	struct usb_event *ev = kmem_cache_zalloc(event_cache, GFP_ATOMIC);
+	unsigned long flags;
+
+	if (!ev)
+		return -ENOMEM;              /* atomic allocations can fail: handle it */
+	ev->port = port;
+	ev->type = type;
+	ev->timestamp_ns = ktime_get_ns();
+	spin_lock_irqsave(&event_lock, flags);
+	list_add_tail(&ev->node, &event_list);
+	spin_unlock_irqrestore(&event_lock, flags);
+	return 0;
+}
+
+static int __init slab_demo_init(void)
+{
+	/* SLAB_HWCACHE_ALIGN: align objects to cache lines */
+	event_cache = KMEM_CACHE(usb_event, SLAB_HWCACHE_ALIGN);
+	if (!event_cache)
+		return -ENOMEM;
+	return record_event(1, 0);
+}
+
+static void __exit slab_demo_exit(void)
+{
+	struct usb_event *ev, *tmp;
+
+	list_for_each_entry_safe(ev, tmp, &event_list, node) {
+		list_del(&ev->node);
+		kmem_cache_free(event_cache, ev);
+	}
+	kmem_cache_destroy(event_cache);    /* all objects must be freed first */
+}
+
+module_init(slab_demo_init);
+module_exit(slab_demo_exit);
+MODULE_LICENSE("GPL");
+```
+
+The cache appears as `usb_event` in `/proc/slabinfo` (it may be merged with a compatible cache unless `slab_nomerge` is set), making leaks of this object type easy to spot.
+
+## CMA: contiguous memory for devices
+
+Camera, display and video codec drivers often need multi-megabyte physically contiguous buffers, which the buddy allocator cannot guarantee after fragmentation. The **Contiguous Memory Allocator** reserves a region at boot (device tree `reserved-memory` with `compatible = "shared-dma-pool"` and `reusable`, or `cma=256M` on the command line). While devices don't need it, the region is lent to movable pages; on demand, those pages are migrated away. `dma_alloc_coherent()` uses CMA automatically when configured.
+
+## Reclaim and the OOM killer
+
+```mermaid
+flowchart LR
+  A["Allocation request"] --> F{"free pages above<br/>low watermark?"}
+  F -- yes --> OK["Allocate"]
+  F -- no --> K["Wake kswapd<br/>(background reclaim)"]
+  K --> D{"still below<br/>min watermark?"}
+  D -- no --> OK
+  D -- yes --> DR["Direct reclaim + compaction<br/>(caller sleeps; GFP_KERNEL only)"]
+  DR --> S{"success?"}
+  S -- yes --> OK
+  S -- no --> OOM["OOM killer: pick victim by oom_score,<br/>send SIGKILL"]
+```
+
+Reclaim drops clean page-cache pages, writes back dirty pages, and swaps anonymous pages (if swap or zram exists). When nothing works, the **OOM killer** kills the process with the highest `oom_score` (adjustable via `/proc/PID/oom_score_adj`; systemd: `OOMScoreAdjust=`). Protect critical services (e.g. `-1000` for the USB manager) and let the HMI be the victim.
+
+## Linux commands
+
+```bash
+free -h; cat /proc/meminfo | head -25       # MemAvailable is the number to watch
+cat /proc/buddyinfo                         # free blocks per order per zone (fragmentation)
+cat /proc/zoneinfo | grep -E 'Node|min|low|high' | head
+sudo slabtop -o | head -20                  # biggest slab caches
+sudo cat /proc/slabinfo | grep usb_event
+cat /proc/vmallocinfo | sort -k2 -n | tail  # largest vmalloc areas (root)
+grep -i cma /proc/meminfo                   # CmaTotal / CmaFree
+dmesg | grep -iE 'oom|page allocation failure'
+echo scan > /sys/kernel/debug/kmemleak; cat /sys/kernel/debug/kmemleak   # with CONFIG_DEBUG_KMEMLEAK
+```
+
+## Debugging
+
+| Tool | Detects |
+|---|---|
+| `CONFIG_KASAN` | Out-of-bounds and use-after-free (with exact stack traces) |
+| `CONFIG_DEBUG_KMEMLEAK` | Leaked allocations |
+| `slub_debug=FZPU` boot parameter | Red zones, poisoning, user tracking for slab objects |
+| `CONFIG_PAGE_OWNER` + `page_owner=on` | Who allocated each page (`/sys/kernel/debug/page_owner`) |
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `page allocation failure: order:4, mode:GFP_ATOMIC` | Fragmentation; large atomic allocation — preallocate, use smaller orders or CMA |
+| `BUG: sleeping function called from invalid context` in `kmalloc` | `GFP_KERNEL` used under spinlock/IRQ — use `GFP_ATOMIC` or move allocation |
+| `MemAvailable` slowly decreasing | Leak — compare `slabtop` over time, use kmemleak |
+| Camera driver fails to allocate buffers after days of uptime | No CMA region; buddy allocator fragmented |
+| Random process killed | OOM killer — check `dmesg`, tune `oom_score_adj`, reduce memory |

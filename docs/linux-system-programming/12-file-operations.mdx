@@ -1,0 +1,169 @@
+---
+title: File Operations
+description: Unbuffered file I/O from user space — open flags, read/write semantics, positioned and vectored I/O, the page cache, fsync and durability, file locking, and talking to device files.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Use open/read/write/lseek/close correctly, including short reads and writes.
+  - Understand the page cache and make data durable with fsync/fdatasync.
+  - Apply O_DIRECT, O_SYNC, pread/pwrite and readv/writev where appropriate.
+  - Lock files and access device files safely.
+related:
+  - linux-fundamentals/file-descriptors
+  - linux-system-programming/memory-mapping
+  - linux-device-driver/file-operations
+  - linux-device-driver/character-device-driver
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 4 "File I/O", Ch. 5 "File I/O — Further Details", Ch. 13 "File I/O Buffering", Ch. 55 "File Locking"
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 3 "File I/O"
+  - open(2), fsync(2) — https://man7.org/linux/man-pages/man2/open.2.html
+  - Linux kernel documentation, "Overview of the Linux Virtual File System" — https://docs.kernel.org/filesystems/vfs.html
+---
+
+## Overview
+
+The "universal I/O model" of Unix uses four calls — `open`, `read`, `write`, `close` — for regular files, device nodes, pipes and sockets. Underneath, the VFS routes each call to the `file_operations` of the filesystem or driver. Understanding **buffering layers** and **durability** is essential on embedded devices where power can be cut at any time.
+
+## Buffering layers
+
+```mermaid
+flowchart TB
+  A["Application buffer"] -->|"fwrite()"| B["stdio buffer (user space)<br/>flushed by fflush/newline/full"]
+  B -->|"write()"| C["Kernel page cache<br/>(dirty pages)"]
+  A -->|"write() directly"| C
+  C -->|"writeback: dirty_expire_centisecs (30 s)<br/>or fsync()"| D["Block layer + I/O scheduler"]
+  D --> E["Storage controller cache"]
+  E -->|"FUA / cache flush"| F["Flash / disk media"]
+  A -.->|"O_DIRECT (bypasses page cache)"| D
+```
+
+- `write()` returns once data is in the **page cache**, not on storage. A power cut can lose it.
+- `fsync(fd)` writes the file's dirty data **and metadata** and asks the device to flush its cache. `fdatasync()` skips metadata not needed to read the data back (e.g. mtime).
+- To make a **new file** durable you must also `fsync()` its **directory**.
+
+## Core calls and flags
+
+| Flag | Effect |
+|---|---|
+| `O_RDONLY`/`O_WRONLY`/`O_RDWR` | Access mode |
+| `O_CREAT`, `O_EXCL` | Create; fail if it exists (atomic create) |
+| `O_TRUNC`, `O_APPEND` | Truncate; every write goes to end (atomic append) |
+| `O_CLOEXEC` | Close on exec (always use) |
+| `O_NONBLOCK` | Non-blocking I/O for FIFOs, sockets, devices |
+| `O_SYNC` / `O_DSYNC` | Each write behaves as write+fsync / fdatasync |
+| `O_DIRECT` | Bypass page cache; alignment constraints |
+| `O_NOFOLLOW`, `O_DIRECTORY` | Safety checks on path type |
+| `O_TMPFILE` | Unnamed temporary file, link it later with `linkat()` |
+
+## Implementation: robust, crash-safe configuration update
+
+Writing a config file in place can leave it half-written after a power loss. The standard pattern is **write-temp, fsync, rename, fsync-dir**:
+
+```c title="atomic_write.c"
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static int write_all(int fd, const void *buf, size_t len)
+{
+	const char *p = buf;
+	while (len) {
+		ssize_t n = write(fd, p, len);
+		if (n < 0) {
+			if (errno == EINTR) continue;
+			return -1;
+		}
+		p += n;                 /* short write: continue with the rest */
+		len -= n;
+	}
+	return 0;
+}
+
+int atomic_write(const char *dir, const char *name, const char *data)
+{
+	char tmp[256], dst[256];
+	snprintf(tmp, sizeof(tmp), "%s/.%s.tmp", dir, name);
+	snprintf(dst, sizeof(dst), "%s/%s", dir, name);
+
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0) return -1;
+	if (write_all(fd, data, strlen(data)) < 0 || fsync(fd) < 0) {
+		close(fd); unlink(tmp); return -1;
+	}
+	close(fd);
+
+	if (rename(tmp, dst) < 0) { unlink(tmp); return -1; }   /* atomic replace */
+
+	int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dfd >= 0) { fsync(dfd); close(dfd); }               /* persist the rename */
+	return 0;
+}
+
+int main(void) { return atomic_write("/data/config", "usb.conf", "role=device\n") ? 1 : 0; }
+```
+
+After a crash, readers see either the complete old file or the complete new one.
+
+## Positioned and vectored I/O
+
+```c
+pread(fd, buf, len, offset);     /* read at offset without moving the file position (thread-safe) */
+pwrite(fd, buf, len, offset);
+struct iovec iov[2] = { { hdr, sizeof(*hdr) }, { payload, plen } };
+writev(fd, iov, 2);              /* one syscall, gather from two buffers */
+```
+
+`pread`/`pwrite` are essential when several threads share one fd. For high-throughput asynchronous I/O, Linux offers **io_uring** (5.1+), which batches submissions and completions through shared rings.
+
+## File locking
+
+| API | Scope | Notes |
+|---|---|---|
+| `flock(fd, LOCK_EX)` | Whole file, per open file description | Simple; e.g. single-instance daemons |
+| `fcntl(F_SETLK)` (POSIX record locks) | Byte ranges, per process | Released when **any** fd to the file is closed by the process — surprising |
+| `fcntl(F_OFD_SETLK)` | Byte ranges, per open file description | Linux 3.15+; recommended over classic POSIX locks |
+
+Locks are **advisory**: they only work if all programs use them.
+
+## Device files
+
+Character devices (`/dev/ttyACM0`, `/dev/i2c-1`, `/dev/gpiochip0`) are opened like files, but semantics are defined by the driver:
+- `read()` may block until data arrives; `O_NONBLOCK` returns `EAGAIN` instead.
+- `lseek()` is often meaningless (`-ESPIPE`).
+- Configuration goes through `ioctl()` (e.g. `tcsetattr()` for serial ports uses `TCSETS` ioctls) — see [IOCTL](/docs/linux-device-driver/ioctl).
+
+```c title="talk to an I2C device through i2c-dev"
+#include <fcntl.h>
+#include <linux/i2c-dev.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+int fd = open("/dev/i2c-1", O_RDWR | O_CLOEXEC);
+ioctl(fd, I2C_SLAVE, 0x48);          /* select 7-bit address of a temperature sensor */
+unsigned char reg = 0x00, val[2];
+write(fd, &reg, 1);                  /* set register pointer */
+read(fd, val, 2);                    /* read two bytes */
+```
+
+## Testing
+
+```bash
+strace -e trace=openat,write,fsync,rename ./atomic_write
+cat /proc/meminfo | grep -E 'Dirty|Writeback'   # data waiting for writeback
+sysctl vm.dirty_expire_centisecs vm.dirty_background_ratio
+sync; echo 3 | sudo tee /proc/sys/vm/drop_caches # drop clean caches (benchmarking)
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| File empty/corrupt after power loss | Written without `fsync`, or in place without rename pattern |
+| `EINVAL` with `O_DIRECT` | Buffer, offset or length not aligned to logical block size |
+| Data from two threads interleaved incorrectly | Shared file offset — use `pwrite` or `O_APPEND` |
+| `ETXTBSY` | Writing to an executable that is currently running |
+| eMMC wears out fast | Frequent small `fsync`s — batch writes, use tmpfs for volatile data |

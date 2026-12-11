@@ -1,0 +1,142 @@
+---
+title: Linux Networking
+description: The Linux network stack from socket to wire — interfaces, addressing, routing, the packet path through the kernel, and the iproute2 tools used to configure and debug it.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe the layers a packet crosses from send() to the network driver.
+  - Configure interfaces, addresses and routes with iproute2.
+  - Understand how USB network gadgets (usb0) appear as ordinary interfaces.
+  - Debug connectivity step by step.
+related:
+  - linux-system-programming/socket-programming
+  - linux-device-driver/network-device-driver
+  - embedded-linux/networking
+  - usb-development/usb-ncm
+references:
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 9 "Understanding Your Network and Its Configuration", Ch. 10 "Network Applications and Services"
+  - Christopher Negus, Linux Bible — Ch. 14 "Administering Networking"
+  - ip(8) manual page — https://man7.org/linux/man-pages/man8/ip.8.html
+  - Linux kernel documentation, "Networking" — https://docs.kernel.org/networking/index.html
+---
+
+## Overview
+
+Networking in Linux is implemented in the kernel (`net/`) and exposed to applications through the **socket API**. Hardware — Ethernet MACs, Wi-Fi chips, USB network adapters, USB gadgets, CAN controllers — is represented by **network interfaces** (`struct net_device`), not by files in `/dev`. User space configures interfaces and routes through **netlink** sockets, using tools such as `ip` (iproute2), NetworkManager or systemd-networkd.
+
+## Architecture: the packet path
+
+```mermaid
+flowchart TB
+  subgraph US["User space"]
+    APP["Application<br/>send() / recv()"]
+    CFG["ip, NetworkManager,<br/>systemd-networkd"]
+  end
+  subgraph K["Kernel network stack (net/)"]
+    SOCK["Socket layer<br/>(struct socket, struct sock)"]
+    TCP["Transport: TCP / UDP"]
+    IP["Network: IPv4 / IPv6<br/>routing table, netfilter hooks"]
+    NEIGH["Neighbour: ARP / NDP"]
+    QD["Traffic control (qdisc)"]
+    DEV["Device layer<br/>struct net_device, NAPI"]
+    NL["Netlink (rtnetlink)"]
+  end
+  subgraph DRV["Drivers"]
+    ETH["Ethernet MAC driver"]
+    USBN["USB net: cdc_ncm, cdc_ether,<br/>r8152, u_ether (gadget)"]
+    WIFI["Wi-Fi (cfg80211/mac80211)"]
+  end
+  APP --> SOCK --> TCP --> IP --> NEIGH --> QD --> DEV
+  CFG --> NL --> IP
+  NL --> DEV
+  DEV --> ETH & USBN & WIFI
+```
+
+**Transmit**: the socket layer copies data into `sk_buff` buffers (`struct sk_buff`, the kernel's packet object), TCP segments it, IP picks a route and output interface, the neighbour layer resolves the MAC address, the qdisc queues it, and the driver's `ndo_start_xmit()` hands it to hardware (often via DMA).
+
+**Receive**: the NIC raises an interrupt; the driver schedules **NAPI** polling, which builds `sk_buff`s and passes them up with `napi_gro_receive()`/`netif_receive_skb()`; IP checks the destination, netfilter filters, TCP reassembles, and the data lands in the socket receive queue where `recv()` picks it up.
+
+## Core concepts
+
+| Concept | Description |
+|---|---|
+| Interface | `eth0`, `wlan0`, `usb0`, `can0`, `lo`. Predictable names like `enp3s0` or `enx001122334455` come from udev/systemd |
+| Address | IPv4/IPv6 address + prefix on an interface (`192.168.7.2/24`) |
+| Route | "To reach network X, send via gateway Y on interface Z" |
+| Neighbour | IP → MAC mapping (ARP for IPv4, NDP for IPv6) |
+| Socket | Endpoint used by applications; identified by protocol + addresses + ports |
+| Namespace | Isolated network stack (containers) |
+
+## Configuration with iproute2
+
+```bash
+ip link show                              # interfaces and state
+ip link set usb0 up
+ip addr add 192.168.7.2/24 dev usb0       # assign address
+ip addr show dev usb0
+ip route                                  # routing table
+ip route add default via 192.168.7.1 dev usb0
+ip neigh                                  # ARP/NDP cache
+ss -tulpn                                 # listening sockets and owning process
+ip -s link show eth0                      # RX/TX counters, errors, drops
+ethtool eth0                              # link speed, duplex (Ethernet)
+```
+
+Configuration made with `ip` is not persistent. Persist it with systemd-networkd:
+
+```ini title="/etc/systemd/network/50-usb0.network"
+[Match]
+Name=usb0
+
+[Network]
+Address=192.168.7.2/24
+# Serve addresses to the USB host (e.g. a PC connected to the gadget)
+DHCPServer=yes
+```
+
+## Practical example: USB networking between a board and a PC
+
+When a board runs an NCM or ECM gadget (see [USB NCM](/docs/usb-development/usb-ncm)), two interfaces appear:
+
+```mermaid
+flowchart LR
+  subgraph Board["Embedded board (USB device)"]
+    A["usb0<br/>192.168.7.2"] --- G["u_ether + f_ncm<br/>(gadget)"]
+  end
+  subgraph PC["Host PC"]
+    H["cdc_ncm driver"] --- B["enx…<br/>192.168.7.1"]
+  end
+  G <-- "USB cable<br/>NCM frames" --> H
+```
+
+```bash
+# Board
+ip addr add 192.168.7.2/24 dev usb0 && ip link set usb0 up
+# PC (interface name varies)
+sudo ip addr add 192.168.7.1/24 dev enx0201020304 && sudo ip link set enx0201020304 up
+ping 192.168.7.2
+ssh root@192.168.7.2
+```
+
+## Debugging methodology
+
+Work bottom-up:
+
+1. **Link**: `ip link` shows `state UP` and `LOWER_UP`? `ethtool eth0` reports link? For USB: `lsusb`, `dmesg`.
+2. **Address**: `ip addr` correct and on the right interface?
+3. **Neighbour**: `ip neigh` shows `REACHABLE`? `FAILED` means no ARP reply (cable, VLAN, wrong subnet).
+4. **Route**: `ip route get 8.8.8.8` shows the chosen path.
+5. **Firewall**: `nft list ruleset` or `iptables -L -n -v`.
+6. **Application**: `ss -tulpn` — is the server listening on the right address?
+7. **Capture**: `tcpdump -i usb0 -n` to see what really goes on the wire.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Interface missing | Driver not loaded (`lsmod`, `dmesg`), or renamed by udev — check `ip -br link` |
+| `RTNETLINK answers: File exists` | Address/route already present |
+| Ping works by IP, not by name | DNS: check `/etc/resolv.conf`, `resolvectl status` |
+| Throughput low over USB gadget | ECM instead of NCM, small MTU, or CPU-bound; compare with `iperf3` |
+| RX errors/drops increasing | `ip -s link`, `ethtool -S` — ring buffer too small, CPU saturated, or physical problem |

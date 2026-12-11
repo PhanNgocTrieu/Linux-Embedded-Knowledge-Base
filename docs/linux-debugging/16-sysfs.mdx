@@ -1,0 +1,104 @@
+---
+title: Using sysfs for Debugging
+description: Navigating sysfs to debug devices and drivers — bus, class and devices hierarchies, driver binding and unbinding, uevent files, power and wakeup attributes, module parameters, firmware and device tree views, and scripts for quick system inspection.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Navigate /sys/bus, /sys/class and /sys/devices to find a device and its driver.
+  - Bind, unbind and override drivers from sysfs.
+  - Inspect power management and wakeup state per device.
+  - Read the live device tree and firmware information.
+related:
+  - linux-device-driver/sysfs
+  - linux-debugging/debugfs
+  - linux-debugging/udevadm
+  - linux-debugging/usb-devices
+references:
+  - Linux kernel documentation, "sysfs - The filesystem for exporting kernel objects" — https://docs.kernel.org/filesystems/sysfs.html
+  - Linux kernel documentation, "Rules on how to access information in sysfs" — https://docs.kernel.org/admin-guide/sysfs-rules.html
+  - Linux kernel ABI documentation — https://docs.kernel.org/admin-guide/abi.html
+---
+
+## Overview
+
+sysfs (`/sys`) is the kernel's **device model made visible**: every device, driver, bus and class is a directory, attributes are files. Unlike debugfs, many sysfs attributes are stable ABI (documented in `Documentation/ABI/`). For debugging, sysfs answers *does the device exist, which driver is bound, what is its power state, what does the hardware tree look like?* The driver-side API is covered in [sysfs (driver)](/docs/linux-device-driver/sysfs).
+
+## Layout
+
+```mermaid
+flowchart TB
+  SYS["/sys"] --> DEV["devices/<br/>(the real hierarchy: platform/soc/.../usb1/1-1/1-1:1.0)"]
+  SYS --> BUS["bus/TYPE/devices (links) + drivers/"]
+  SYS --> CLS["class/CLASS/ (links by function: net, tty, udc, typec, usb_role)"]
+  SYS --> MOD["module/NAME/parameters"]
+  SYS --> FW["firmware/devicetree/base (live DT)"]
+  SYS --> PWR["power/ (state, mem_sleep, wakeup_count)"]
+  BUS -. symlink .-> DEV
+  CLS -. symlink .-> DEV
+```
+
+`/sys/bus` and `/sys/class` contain **symlinks** into `/sys/devices`. Follow them with `readlink -f` to see the physical path (which controller, which port).
+
+## Finding a device and its driver
+
+```bash
+readlink -f /sys/class/net/usb0                 # .../gadget.0/net/usb0 → which UDC
+readlink -f /sys/class/tty/ttyACM0/device       # the USB interface behind the tty
+readlink /sys/bus/usb/devices/1-1:1.0/driver    # bound driver
+ls /sys/bus/platform/drivers/dwc3/              # devices bound to dwc3
+cat /sys/bus/usb/devices/1-1/uevent             # properties sent with uevents
+cat /sys/bus/platform/devices/38100000.usb/modalias
+```
+
+## Binding control
+
+```bash
+D=/sys/bus/usb/drivers/cdc_ether
+echo -n 1-1:1.0 | sudo tee $D/unbind
+echo -n 1-1:1.0 | sudo tee /sys/bus/usb/drivers/cdc_ncm/bind
+# force a specific driver for a device (driver_override)
+echo cdc_ncm | sudo tee /sys/bus/usb/devices/1-1:1.0/driver_override 2>/dev/null
+# trigger a re-probe of all devices on a bus
+echo 1 | sudo tee /sys/bus/platform/drivers_probe
+# stop automatic probing on a bus (debugging only)
+echo 0 | sudo tee /sys/bus/usb/drivers_autoprobe
+```
+
+## Power and wakeup
+
+```bash
+P=/sys/bus/platform/devices/38100000.usb/power
+cat $P/runtime_status $P/control $P/runtime_usage
+cat $P/wakeup $P/wakeup_count 2>/dev/null
+cat /sys/power/state /sys/power/mem_sleep
+cat /sys/power/suspend_stats/last_failed_dev 2>/dev/null
+```
+
+## Device tree and firmware
+
+```bash
+cat /sys/firmware/devicetree/base/model; echo
+ls /sys/firmware/devicetree/base/soc@0/ 2>/dev/null | head
+xxd /sys/firmware/devicetree/base/soc@0/usb@32f10100/usb@38100000/reg 2>/dev/null
+cat /sys/bus/platform/devices/38100000.usb/of_node/compatible; echo
+ls /sys/class/firmware 2>/dev/null; cat /sys/module/firmware_class/parameters/path
+```
+
+## Quick inspection scripts
+
+```bash
+# All USB-related class devices with their physical path
+for c in udc typec usb_role; do for d in /sys/class/$c/*; do [ -e "$d" ] && echo "$c ${d##*/} -> $(readlink -f $d)"; done; done
+# Devices without a driver on the platform bus
+for d in /sys/bus/platform/devices/*; do [ -e $d/driver ] || echo "${d##*/}"; done | head
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `write error: No such device` on bind | Device name wrong, or driver does not match the device |
+| `Device or resource busy` on bind | Device already bound to another driver |
+| Attribute missing | Driver not bound, feature not enabled in config, or kernel version differs |
+| Scripts break across kernels | Relying on non-ABI paths; use class links and `udevadm info` |

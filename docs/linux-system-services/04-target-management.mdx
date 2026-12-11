@@ -1,0 +1,126 @@
+---
+title: Target Management
+description: systemd targets as synchronization points and system states — the standard boot targets, default.target, isolating targets, special targets for rescue and emergency, custom targets for product modes, and shutdown, suspend and reboot targets.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain targets as grouping and synchronization units.
+  - Navigate the standard boot target chain and change the default target.
+  - Switch system modes with isolate and create custom product targets.
+  - Use rescue/emergency targets and understand sleep/shutdown targets.
+related:
+  - linux-system-services/systemd-architecture
+  - linux-system-services/service-management
+  - linux-fundamentals/linux-boot-process
+  - linux-device-driver/power-management
+references:
+  - systemd.target(5) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd.target.html
+  - systemd.special(7) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd.special.html
+  - bootup(7) manual page — https://www.freedesktop.org/software/systemd/man/latest/bootup.html
+---
+
+## Overview
+
+A **target** is a unit that groups other units and provides a **synchronization point**. It has no process of its own. Targets replace SysV runlevels and are more flexible: several targets can be active simultaneously, and products can define their own.
+
+## Standard boot chain
+
+```mermaid
+flowchart TB
+  LF["local-fs-pre.target → local-fs.target<br/>(mounts)"] --> SI["sysinit.target<br/>(udev, tmpfiles, swap, journald)"]
+  SW["swap.target"] --> SI
+  SI --> BA["basic.target<br/>(sockets.target, timers.target, paths.target, slices)"]
+  BA --> NET["network.target / network-online.target"]
+  BA --> MU["multi-user.target<br/>(services, getty, ssh)"]
+  NET --> MU
+  MU --> GR["graphical.target<br/>(display manager / HMI compositor)"]
+  GR --> DEF["default.target<br/>(symlink to one of them)"]
+```
+
+| Target | Approx. runlevel | Meaning |
+|---|---|---|
+| `poweroff.target` | 0 | Shutdown |
+| `rescue.target` | 1 | Single-user, basic system, root shell |
+| `multi-user.target` | 3 | Full system without GUI |
+| `graphical.target` | 5 | Plus graphical session |
+| `reboot.target` | 6 | Reboot |
+| `emergency.target` | — | Minimal: root shell, root FS read-only, nothing else |
+
+```bash
+systemctl get-default
+sudo systemctl set-default multi-user.target
+systemctl list-units --type=target
+# One-time at boot (kernel command line): systemd.unit=rescue.target
+```
+
+## Synchronization targets
+
+Targets like `network-online.target`, `time-sync.target` or `cryptsetup.target` are **passive** markers: a service orders itself `After=network-online.target` and `Wants=network-online.target` to start only once the network is configured. Use these sparingly on embedded systems — waiting for "online" can delay boot by many seconds if no cable is plugged.
+
+## Isolate: switching modes
+
+`systemctl isolate X.target` starts X and its dependencies and **stops everything not needed** by X (only for targets with `AllowIsolate=yes`).
+
+```bash
+sudo systemctl isolate multi-user.target     # leave graphical mode
+sudo systemctl isolate rescue.target
+```
+
+## Custom product targets
+
+Products often have modes: normal operation, factory test, service/diagnostic, update. Model them as targets:
+
+```ini title="/usr/lib/systemd/system/factory-test.target"
+[Unit]
+Description=Factory test mode
+Requires=basic.target
+Conflicts=hmi.target
+After=basic.target
+AllowIsolate=yes
+```
+
+```ini title="usb-service-gadget.service (part of factory mode)"
+[Unit]
+Description=Expose ACM+NCM service gadget
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/gadget-setup.sh service
+[Install]
+WantedBy=factory-test.target
+```
+
+```bash
+sudo systemctl enable usb-service-gadget.service    # adds to factory-test.target.wants
+sudo systemctl isolate factory-test.target           # switch mode at runtime
+# or boot into it: systemd.unit=factory-test.target
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> multi_user: boot (default.target)
+  multi_user --> hmi: graphical / hmi.target
+  hmi --> factory_test: isolate factory-test.target (authorized)
+  factory_test --> hmi: isolate hmi.target
+  hmi --> update: isolate update.target
+  update --> [*]: reboot.target
+```
+
+## Sleep and shutdown targets
+
+| Target | Triggered by |
+|---|---|
+| `sleep.target`, `suspend.target`, `hibernate.target` | `systemctl suspend` / `hibernate` (logind) |
+| `shutdown.target`, `poweroff.target`, `reboot.target`, `halt.target` | `systemctl poweroff/reboot` |
+| `kexec.target` | `systemctl kexec` |
+
+Services can hook into sleep with `Before=sleep.target` + `StopWhenUnneeded=yes`, or with inhibitor locks through logind (`systemd-inhibit`) — e.g. delay suspend until a USB update copy completes.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `Operation refused, unit may not be isolated` | Target lacks `AllowIsolate=yes` |
+| Boot hangs waiting for `network-online.target` | `systemd-networkd-wait-online` waits for all links — configure `--any` or specific interfaces |
+| Emergency shell at boot | A `local-fs` mount failed (check `/etc/fstab`, `nofail`) |

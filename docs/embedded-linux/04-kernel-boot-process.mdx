@@ -1,0 +1,106 @@
+---
+title: Kernel Boot Process
+description: What happens inside Linux from the bootloader's jump to the first user-space process on an embedded board — head.S, start_kernel, device tree unflattening, initcalls, driver probing and deferral, initramfs, mounting root, and measuring boot time.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Trace the kernel boot from the arm64 entry point to /sbin/init.
+  - Understand initcall levels, driver probing and probe deferral.
+  - Configure root filesystem mounting with or without initramfs.
+  - Measure and reduce kernel boot time.
+related:
+  - embedded-linux/bootloader
+  - linux-fundamentals/linux-boot-process
+  - embedded-linux/root-filesystem
+  - linux-device-driver/platform-driver
+  - embedded-linux/board-bring-up
+references:
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 4 "Configuring and Building the Kernel" (booting section)
+  - Linux kernel documentation, "The kernel's command-line parameters" — https://docs.kernel.org/admin-guide/kernel-parameters.html
+  - Linux kernel documentation, "Ramfs, rootfs and initramfs" — https://docs.kernel.org/filesystems/ramfs-rootfs-initramfs.html
+  - init/main.c and arch/arm64/kernel/head.S in the kernel source tree
+---
+
+## Overview
+
+The generic boot sequence was introduced in [Linux Boot Process](/docs/linux-fundamentals/linux-boot-process). This page focuses on the kernel's part on an **embedded arm64 board**, where hardware comes from a device tree and the most common boot failures are missing drivers, probe deferral loops and root-mount errors.
+
+## Sequence
+
+```mermaid
+sequenceDiagram
+  participant UB as U-Boot
+  participant H as head.S (arm64)
+  participant SK as start_kernel()
+  participant I as kernel_init (PID 1 thread)
+  participant U as /sbin/init
+  UB->>H: jump, x0 = DTB address, MMU off
+  H->>H: create early page tables, enable MMU
+  H->>SK: start_kernel()
+  SK->>SK: setup_arch: parse DTB (memory, /chosen bootargs)
+  SK->>SK: unflatten device tree, memblock → buddy allocator
+  SK->>SK: init IRQ chip, timers, scheduler, console
+  SK->>I: rest_init → spawn kernel_init, kthreadd
+  I->>I: do_initcalls (core → postcore → arch → subsys → fs → device → late)
+  I->>I: platform devices from DT, drivers probe (some defer)
+  I->>I: unpack initramfs / mount root= (wait for storage)
+  I->>U: run_init_process(/sbin/init or rdinit=)
+```
+
+## Device tree to devices
+
+During early boot, `unflatten_device_tree()` converts the DTB into `struct device_node` objects. Then `of_platform_default_populate()` (an `arch_initcall`) creates a `platform_device` for each enabled node under simple-bus nodes. Drivers registered at `device_initcall` (`module_init` for built-ins) match them via `compatible` and probe.
+
+## Initcall levels
+
+| Level | Macro | Examples |
+|---|---|---|
+| 0 | `early_initcall` | Very early infrastructure |
+| 1 | `core_initcall` | Core subsystems |
+| 2 | `postcore_initcall` | Bus types |
+| 3 | `arch_initcall` | DT platform population |
+| 4 | `subsys_initcall` | Subsystems (USB core, I2C core, regulators) |
+| 5 | `fs_initcall` | Filesystems, networking core |
+| 6 | `device_initcall` / `module_init` | Most drivers |
+| 7 | `late_initcall` | Things needing everything else (e.g. disabling unused clocks) |
+
+Within a level, order follows link order — fragile; drivers should instead express dependencies through resources and **probe deferral**.
+
+## Probe deferral and fw_devlink
+
+If a driver's probe needs a resource (clock, regulator, GPIO, PHY, USB role switch) whose provider has not probed yet, it returns `-EPROBE_DEFER`. The driver core retries deferred devices each time another driver binds. **fw_devlink** (default on) reads DT supplier references (`clocks`, `phys`, `power-domains`, ...) and creates device links so consumers are not even attempted before suppliers — reducing retries.
+
+```bash
+cat /sys/kernel/debug/devices_deferred      # which devices wait, and why (reason since 5.x)
+```
+
+## Mounting root
+
+| Option | Command line | Notes |
+|---|---|---|
+| Directly from block device | `root=/dev/mmcblk2p2 rootwait rootfstype=ext4` | `rootwait` waits for slow (MMC/USB) storage |
+| By partition UUID | `root=PARTUUID=1234abcd-02` | Robust against device renumbering |
+| Initramfs | `rdinit=/init` (built-in or loaded by bootloader) | For dm-verity, encrypted, or complex roots |
+| NFS | `root=/dev/nfs nfsroot=... ip=dhcp` | Development |
+
+## Measuring boot time
+
+```bash
+# Kernel command line additions
+printk.time=1 initcall_debug       # log each initcall with duration
+# After boot
+dmesg | grep -E 'initcall .* returned' | sed -E 's/.*initcall ([^ ]+) returned [0-9-]+ after ([0-9]+) usecs/\2 \1/' | sort -n | tail
+systemd-analyze                    # kernel vs userspace time (if systemd)
+```
+
+Typical reductions: build drivers needed for root in (`=y`), defer non-critical modules, use `quiet`, disable unused subsystems, enable `CONFIG_PRINTK_TIME` only for analysis, avoid synchronous probe waits; use `async_probe` (module parameter `driver_async_probe=`) for slow drivers.
+
+## Common problems
+
+| Message | Meaning |
+|---|---|
+| `Waiting for root device /dev/mmcblk2p2...` (forever) | Storage driver missing or deferred forever (e.g. regulator for SD not available) |
+| `VFS: Cannot open root device ... Please append a correct "root=" boot option` | Wrong `root=` or missing filesystem driver |
+| `Run /sbin/init as init process` then panic `No working init found` | Broken rootfs: wrong architecture binaries, missing libc/dynamic loader |
+| Boot stalls with no message | Console driver probes late — add `earlycon` to the command line |

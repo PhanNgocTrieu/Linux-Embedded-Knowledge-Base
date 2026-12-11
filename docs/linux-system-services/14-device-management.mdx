@@ -1,0 +1,165 @@
+---
+title: Device Management
+description: How Linux user space manages devices end to end — kernel device model and uevents, udev database and properties, systemd device units, libudev/sd-device enumeration and monitoring, permissions and seats, hotplug workflows for USB, and designing robust device-handling daemons.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Trace a device from kernel registration to user-space consumers.
+  - Enumerate and monitor devices programmatically with sd-device.
+  - Integrate devices with systemd units and logind permissions.
+  - Design hotplug-robust device handling for embedded products.
+related:
+  - linux-system-services/udev-rules
+  - linux-fundamentals/udev
+  - linux-device-driver/sysfs
+  - usb-development/usb-manager-architecture
+  - linux-debugging/udevadm
+references:
+  - sd-device(3) manual page — https://www.freedesktop.org/software/systemd/man/latest/sd-device.html
+  - libudev(3) manual page — https://www.freedesktop.org/software/systemd/man/latest/libudev.html
+  - Linux kernel documentation, "The Linux Kernel Device Model" — https://docs.kernel.org/driver-api/driver-model/overview.html
+  - systemd.device(5) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd.device.html
+---
+
+## Overview
+
+Device management connects the kernel's **device model** (`/sys`) with user-space **policy**: naming, permissions, service startup and application notification. The pieces are the kernel (uevents, devtmpfs), **udev** (rules, database), **systemd** (device units), **logind** (seat/ACL management) and applications using **libudev/sd-device**.
+
+## End-to-end flow
+
+```mermaid
+sequenceDiagram
+  participant D as Driver
+  participant K as Kernel (driver core)
+  participant DT as devtmpfs
+  participant U as systemd-udevd
+  participant S as systemd (PID 1)
+  participant A as Daemon (sd-device monitor)
+  D->>K: device_add() / device_create()
+  K->>DT: create /dev node (root:root 0600)
+  K->>U: uevent ADD (netlink, kernel group)
+  U->>U: rules: permissions, symlinks, properties, tags
+  U->>U: store in /run/udev/data
+  U->>S: device tagged systemd → dev-*.device / sys-*.device active
+  S->>S: start units in SYSTEMD_WANTS
+  U->>A: processed event (netlink, udev group)
+  A->>A: react (configure, notify via D-Bus)
+```
+
+Important ordering rule: applications must listen to **udev** events (after processing), not raw kernel events — otherwise they race with permission and symlink setup.
+
+## Enumerating and monitoring with sd-device
+
+```c title="list-and-watch-usb.c"
+#include <stdio.h>
+#include <systemd/sd-device.h>
+#include <systemd/sd-event.h>
+
+static void print_dev(sd_device *d, const char *prefix)
+{
+	const char *syspath = NULL, *vid = NULL, *pid = NULL, *prod = NULL;
+
+	sd_device_get_syspath(d, &syspath);
+	sd_device_get_sysattr_value(d, "idVendor", &vid);
+	sd_device_get_sysattr_value(d, "idProduct", &pid);
+	sd_device_get_sysattr_value(d, "product", &prod);
+	printf("%s %s %s:%s %s\n", prefix, syspath, vid ? vid : "?", pid ? pid : "?", prod ? prod : "");
+}
+
+static int on_event(sd_device_monitor *m, sd_device *d, void *userdata)
+{
+	sd_device_action_t a;
+
+	if (sd_device_get_action(d, &a) >= 0)
+		print_dev(d, a == SD_DEVICE_ADD ? "ADD   " : a == SD_DEVICE_REMOVE ? "REMOVE" : "OTHER ");
+	return 0;
+}
+
+int main(void)
+{
+	sd_device_enumerator *e = NULL;
+	sd_device_monitor *mon = NULL;
+	sd_event *ev = NULL;
+
+	/* 1. start monitoring first (no gap), 2. enumerate existing devices */
+	sd_event_default(&ev);
+	sd_device_monitor_new(&mon);
+	sd_device_monitor_filter_add_match_subsystem_devtype(mon, "usb", "usb_device");
+	sd_device_monitor_attach_event(mon, ev);
+	sd_device_monitor_start(mon, on_event, NULL);
+
+	sd_device_enumerator_new(&e);
+	sd_device_enumerator_add_match_subsystem(e, "usb", 1);
+	sd_device_enumerator_add_match_property(e, "DEVTYPE", "usb_device");
+	for (sd_device *d = sd_device_enumerator_get_device_first(e); d;
+	     d = sd_device_enumerator_get_device_next(e))
+		print_dev(d, "EXIST ");
+	sd_device_enumerator_unref(e);
+
+	sd_event_loop(ev);
+	sd_device_monitor_unref(mon);
+	sd_event_unref(ev);
+	return 0;
+}
+```
+
+```bash
+gcc list-and-watch-usb.c -o lsw $(pkg-config --cflags --libs libsystemd)
+```
+
+The pattern "monitor first, then enumerate" avoids missing devices that appear between the two steps (handle duplicates idempotently).
+
+## systemd device units
+
+Devices tagged `systemd` (block devices, network interfaces, ttys and others by default; add `TAG+="systemd"` for more) appear as units:
+
+```bash
+systemctl list-units --type=device | grep -i usb
+systemctl status 'dev-ttyGS0.device'
+```
+
+Services can bind to them:
+
+```ini title="console-over-usb.service"
+[Unit]
+BindsTo=dev-ttyGS0.device
+After=dev-ttyGS0.device
+[Service]
+ExecStart=/sbin/agetty -L ttyGS0 115200 vt100
+[Install]
+WantedBy=dev-ttyGS0.device
+```
+
+The service starts when the gadget's tty appears and stops when it disappears.
+
+## Permissions and seats
+
+- Static permissions: `MODE`/`GROUP` in udev rules.
+- Dynamic: `TAG+="uaccess"` → logind grants ACLs to the user on the active seat (desktop/HMI sessions).
+- Multi-seat systems assign devices to seats with `ID_SEAT` (e.g. two displays and USB inputs in a vehicle with front and rear seats).
+
+```bash
+loginctl seat-status seat0
+getfacl /dev/snd/controlC0
+```
+
+## Designing hotplug-robust daemons
+
+| Rule | Why |
+|---|---|
+| Monitor, then enumerate at start-up | Devices present before the daemon started |
+| Key devices by stable identity (serial, `ID_PATH`, `ID_SERIAL`) | Kernel names (`ttyUSB0`, `sdb`) change between plugs |
+| Treat remove as normal; tolerate missing sysfs files | Device may vanish mid-operation |
+| Never block the event loop on device I/O | Use threads/async or systemd services per device |
+| Debounce flapping devices | Bad cables cause add/remove storms |
+| Use `udevadm settle` only in boot scripts | It waits for the whole queue — slow and global |
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| App opens device before permissions are set | Listening to kernel instead of udev events |
+| Device unit never becomes active | Device not tagged `systemd` |
+| Daemon misses devices present at boot | No initial enumeration |
+| Name changes between boots | Use `/dev/disk/by-id`, `/dev/serial/by-id` or custom symlinks |

@@ -1,0 +1,144 @@
+---
+title: Service Management
+description: Operating services with systemctl — starting, stopping, enabling, masking, inspecting status and dependencies, resource control at runtime, managing services programmatically over the systemd D-Bus API, and patterns for embedded service supervision.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Control service state and boot-time enablement with systemctl.
+  - Inspect status, logs, dependencies and failure reasons.
+  - Apply runtime resource limits and transient units.
+  - Control systemd programmatically through its D-Bus API.
+related:
+  - linux-system-services/systemd-units
+  - linux-system-services/journalctl
+  - linux-system-services/target-management
+  - linux-system-services/d-bus-method
+references:
+  - systemctl(1) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemctl.html
+  - systemd-run(1) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html
+  - org.freedesktop.systemd1(5) D-Bus API — https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html
+---
+
+## Overview
+
+Day-to-day service management is done with `systemctl`, which talks to PID 1 over D-Bus. The same API is available to programs — useful for a product's supervisor or USB manager that needs to start/stop services depending on device state.
+
+## State vs enablement
+
+```mermaid
+flowchart LR
+  subgraph Runtime["Runtime state (now)"]
+    S1["start / stop / restart / reload"]
+  end
+  subgraph Boot["Boot-time enablement"]
+    E1["enable → symlink in target.wants/"]
+    E2["disable → remove symlink"]
+    M["mask → link to /dev/null (cannot start at all)"]
+  end
+  S1 -. "independent of" .- E1
+```
+
+```bash
+sudo systemctl start usb-manager          # now
+sudo systemctl enable usb-manager         # at boot (creates WantedBy symlink)
+sudo systemctl enable --now usb-manager   # both
+sudo systemctl disable --now bluetooth
+sudo systemctl mask serial-getty@ttyGS0   # prevent any start (e.g. in production)
+sudo systemctl restart usb-manager
+sudo systemctl reload-or-restart nginx
+```
+
+## Inspecting
+
+```bash
+systemctl status usb-manager              # state, PID, cgroup, last log lines
+systemctl is-active usb-manager; systemctl is-enabled usb-manager; systemctl is-failed usb-manager
+systemctl --failed                        # all failed units
+systemctl list-units --type=service --state=running
+systemctl list-unit-files --state=enabled
+systemctl list-dependencies multi-user.target
+systemctl list-dependencies --reverse dbus.socket
+systemctl show usb-manager -p MainPID -p ActiveState -p NRestarts -p ExecMainStatus
+journalctl -u usb-manager -b              # logs of this boot
+```
+
+## Runtime resource control
+
+```bash
+sudo systemctl set-property --runtime media-indexer.service CPUWeight=20 MemoryMax=200M
+systemd-cgtop
+# Transient units for ad-hoc tasks with the same controls and logging:
+sudo systemd-run --unit=stress-test -p MemoryMax=100M --collect /usr/bin/stress-ng --vm 1
+sudo systemd-run --on-active=30s /usr/bin/touch /tmp/later     # transient timer
+```
+
+## Programmatic control over D-Bus
+
+```bash
+busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+  org.freedesktop.systemd1.Manager StartUnit ss "projection.service" "replace"
+busctl get-property org.freedesktop.systemd1 \
+  /org/freedesktop/systemd1/unit/projection_2eservice org.freedesktop.systemd1.Unit ActiveState
+```
+
+```c title="Start a unit from C with sd-bus"
+#include <systemd/sd-bus.h>
+#include <stdio.h>
+
+int start_unit(const char *unit)
+{
+	sd_bus *bus = NULL;
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	sd_bus_message *reply = NULL;
+	const char *job;
+	int r = sd_bus_open_system(&bus);
+
+	if (r < 0)
+		return r;
+	r = sd_bus_call_method(bus, "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+			       "org.freedesktop.systemd1.Manager", "StartUnit",
+			       &err, &reply, "ss", unit, "replace");
+	if (r < 0)
+		fprintf(stderr, "StartUnit failed: %s\n", err.message);
+	else if (sd_bus_message_read(reply, "o", &job) >= 0)
+		printf("queued job %s\n", job);       /* completion: JobRemoved signal */
+	sd_bus_error_free(&err);
+	sd_bus_message_unref(reply);
+	sd_bus_unref(bus);
+	return r;
+}
+```
+
+Unit object paths escape special characters (`.` → `_2e`); use `GetUnit`/`LoadUnit` to obtain the path instead of building it by hand.
+
+```mermaid
+sequenceDiagram
+  participant C as Client (USB manager)
+  participant S as systemd (PID 1)
+  C->>S: StartUnit("projection.service", "replace")
+  S-->>C: job object path
+  S->>S: run transaction, start dependencies, exec
+  S-->>C: signal JobRemoved(id, job, unit, result "done")
+  S-->>C: PropertiesChanged ActiveState=active
+```
+
+Permissions: unprivileged callers need polkit authorization (`org.freedesktop.systemd1.manage-units`) — define a polkit rule for your service user.
+
+## Embedded supervision patterns
+
+| Need | Pattern |
+|---|---|
+| Restart crashed app | `Restart=always` + `StartLimitBurst` + `OnFailure=` fallback |
+| Detect hung app | `WatchdogSec=` + `sd_notify("WATCHDOG=1")`; hardware watchdog via `RuntimeWatchdogSec=` |
+| Start service only when hardware present | Device units: `BindsTo=dev-ttyGS0.device` + `After=` |
+| Mutually exclusive modes | `Conflicts=` between units, or separate targets (see [Target Management](/docs/linux-system-services/target-management)) |
+| Factory vs production services | Mask/unmask, different targets, or presets (`systemctl preset`) |
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Enabled service does not start at boot | `WantedBy=` target not part of boot, or `Condition` not met — `systemctl status` shows condition result |
+| `Unit is masked` | `systemctl unmask` |
+| `Interactive authentication required` | Caller lacks privileges/polkit rule |

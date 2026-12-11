@@ -1,0 +1,155 @@
+---
+title: Runtime PM
+description: Runtime power management — usage counts, the idle/suspend/resume state machine, autosuspend, integrating with probe/remove and I/O paths, parent/child effects, and sysfs controls.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain the runtime PM usage counter and device states.
+  - Add runtime PM to a driver with autosuspend and correct get/put pairing.
+  - Combine runtime PM with system sleep callbacks.
+  - Inspect and control runtime PM from sysfs.
+related:
+  - linux-device-driver/power-management
+  - usb-development/usb-power-management
+  - linux-device-driver/platform-driver
+references:
+  - Linux kernel documentation, "Runtime Power Management Framework for I/O Devices" — https://docs.kernel.org/power/runtime_pm.html
+  - include/linux/pm_runtime.h and drivers/base/power/runtime.c in the kernel source tree
+---
+
+## Overview
+
+**Runtime PM** lets a device power down while the system keeps running — e.g. an I2C controller between transfers, a camera when no app streams, a USB controller with no device attached. The PM core counts users of each device; when the count drops to zero (and children are suspended), it calls the driver's `runtime_suspend` callback; the next user triggers `runtime_resume`.
+
+## State machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> SUSPENDED: runtime PM enabled, initially suspended
+  SUSPENDED --> RESUMING: get, usage count 0 to 1
+  RESUMING --> ACTIVE: runtime_resume ok
+  ACTIVE --> ACTIVE: get/put while count above 0
+  ACTIVE --> SUSPENDING: count 0, children idle, delay expired
+  SUSPENDING --> SUSPENDED: runtime_suspend ok
+  SUSPENDING --> ACTIVE: callback returns EBUSY or EAGAIN
+```
+
+Key facts:
+- `usage_count` is incremented by `pm_runtime_get*()` and decremented by `pm_runtime_put*()`.
+- A **parent** cannot runtime-suspend while any child is active (unless `pm_suspend_ignore_children()`), so suspending a USB device lets its hub and host controller suspend in turn.
+- **Autosuspend** delays the suspend after the last put, avoiding rapid on/off cycles.
+
+## Implementation
+
+```c title="Runtime PM in a platform driver"
+#include <linux/pm_runtime.h>
+
+static int demo_runtime_suspend(struct device *dev)
+{
+	struct demo *d = dev_get_drvdata(dev);
+
+	d->saved_ctrl = readl(d->base + REG_CTRL);
+	clk_disable_unprepare(d->clk);
+	return 0;
+}
+
+static int demo_runtime_resume(struct device *dev)
+{
+	struct demo *d = dev_get_drvdata(dev);
+	int ret = clk_prepare_enable(d->clk);
+
+	if (ret)
+		return ret;
+	writel(d->saved_ctrl, d->base + REG_CTRL);
+	return 0;
+}
+
+/* runtime PM callbacks + system sleep via pm_runtime_force_suspend/resume */
+static DEFINE_RUNTIME_DEV_PM_OPS(demo_pm_ops, demo_runtime_suspend, demo_runtime_resume, NULL);
+
+/* I/O path: power up around every hardware access */
+static int demo_do_transfer(struct demo *d, const void *buf, size_t len)
+{
+	int ret = pm_runtime_resume_and_get(d->dev);    /* resumes synchronously; drops ref on error */
+
+	if (ret < 0)
+		return ret;
+	ret = demo_hw_xfer(d, buf, len);
+	pm_runtime_mark_last_busy(d->dev);
+	pm_runtime_put_autosuspend(d->dev);              /* suspend after delay if idle */
+	return ret;
+}
+
+static int demo_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct demo *d;
+	int ret;
+
+	/* ... allocate d, map registers, get clock (not enabled yet) ... */
+
+	ret = clk_prepare_enable(d->clk);               /* device active during probe */
+	if (ret)
+		return ret;
+	demo_hw_init(d);
+
+	pm_runtime_get_noresume(dev);                   /* hold a reference during probe */
+	pm_runtime_set_active(dev);                     /* tell core: it's powered now */
+	pm_runtime_set_autosuspend_delay(dev, 200);     /* ms */
+	pm_runtime_use_autosuspend(dev);
+	ret = devm_pm_runtime_enable(dev);              /* disables automatically on unbind */
+	if (ret) {
+		pm_runtime_put_noidle(dev);
+		return ret;
+	}
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);                /* drop probe reference → may autosuspend */
+	return 0;
+}
+
+static struct platform_driver demo_driver = {
+	.probe = demo_probe,
+	.driver = { .name = "demo", .pm = pm_ptr(&demo_pm_ops) },
+};
+```
+
+<Callout type="warning">
+`pm_runtime_set_active()` does not touch the usage counter. Every reference taken (`pm_runtime_get_noresume()` in probe, `pm_runtime_resume_and_get()` in I/O paths) must be dropped exactly once on **every** path, including error paths. Subsystems (I2C, SPI, USB, PCI) differ slightly in who enables runtime PM — copy the pattern from a recent upstream driver of the same subsystem. Unbalanced counts are the most frequent runtime-PM bug.
+</Callout>
+
+## API summary
+
+| Function | Effect |
+|---|---|
+| `pm_runtime_resume_and_get(dev)` | Increment + resume synchronously; on failure the count is dropped (preferred over `pm_runtime_get_sync`) |
+| `pm_runtime_get(dev)` | Increment + asynchronous resume |
+| `pm_runtime_get_noresume(dev)` | Increment only |
+| `pm_runtime_put(dev)` / `put_sync` | Decrement; suspend (async/sync) when idle |
+| `pm_runtime_put_autosuspend(dev)` | Decrement, suspend after the autosuspend delay |
+| `pm_runtime_mark_last_busy(dev)` | Restart autosuspend timer |
+| `pm_runtime_force_suspend/resume` | Reuse runtime callbacks for system sleep |
+
+## sysfs controls
+
+```bash
+D=/sys/bus/platform/devices/30200000.demo/power
+cat $D/runtime_status                 # active / suspended / suspending / resuming / unsupported
+cat $D/runtime_usage                  # usage_count
+cat $D/control                        # auto (runtime PM allowed) / on (forced active)
+echo on > $D/control                  # disable runtime PM for debugging
+cat $D/autosuspend_delay_ms; echo 1000 > $D/autosuspend_delay_ms
+cat $D/runtime_active_time $D/runtime_suspended_time
+cat /sys/kernel/debug/pm_genpd/pm_genpd_summary   # power domain states
+```
+
+For USB devices the same files live under `/sys/bus/usb/devices/1-1/power/` — see [USB Power Management](/docs/usb-development/usb-power-management).
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Device never suspends (`runtime_usage` > 0) | Unbalanced get/put (error path missing put), child active, or `control` = `on` |
+| SError/abort on register access | Accessing hardware without `pm_runtime_resume_and_get()` |
+| Device suspends during a long operation | Missing get around the operation |
+| Warning `Runtime PM usage count underflow!` | Extra put |

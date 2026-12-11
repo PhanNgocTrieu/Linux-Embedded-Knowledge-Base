@@ -1,0 +1,128 @@
+---
+title: xHCI
+description: The eXtensible Host Controller Interface — device slots and contexts, the command, event and transfer rings, TRBs and doorbells, how xhci-hcd implements enumeration and URB submission, two root hubs, quirks, and debugging with debugfs and tracepoints.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain xHCI's ring-based architecture and the role of TRBs and doorbells.
+  - Describe device slots, input/output contexts and endpoint states.
+  - Map USB core operations (address device, configure endpoints, URB enqueue) to xHCI commands.
+  - Debug xHCI problems with debugfs ring dumps and xhci-hcd trace events.
+related:
+  - usb-development/usb-host-controller
+  - usb-development/ehci
+  - usb-development/usb-core
+  - usb-development/usb-drd
+  - usb-development/usb-debugging
+references:
+  - Intel, eXtensible Host Controller Interface for Universal Serial Bus (xHCI) Specification, Revision 1.2
+  - Linux kernel documentation, "xHCI debugfs" — https://docs.kernel.org/usb/index.html
+  - drivers/usb/host/xhci.c, xhci-ring.c, xhci-mem.c in the kernel source tree
+---
+
+## Overview
+
+**xHCI** (2008+) replaces UHCI/OHCI/EHCI with one controller for **all USB speeds**, from Low Speed to SuperSpeedPlus. It moves much scheduling into hardware, uses **ring buffers** of Transfer Request Blocks (TRBs), and manages devices through **slots** and **contexts**. Practically every modern PC and most SoC USB 3 controllers (DWC3, CDNS3, Renesas, VIA) expose an xHCI interface — so `xhci-hcd` is the host driver you will meet most.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  SW["xhci-hcd"] -->|"commands"| CR["Command Ring<br/>(Enable Slot, Address Device,<br/>Configure Endpoint, Stop/Reset EP)"]
+  SW -->|"ring doorbell"| DB["Doorbell array<br/>DB0 = host commands<br/>DBn = slot n endpoints"]
+  SW --> DCBAA["Device Context Base Address Array<br/>(one pointer per slot)"]
+  DCBAA --> DC["Device Context (slot n)<br/>Slot Context + 31 Endpoint Contexts"]
+  DC --> TR["Transfer Ring per endpoint<br/>(per stream for UAS)"]
+  SW -->|"normal TRBs"| TR
+  HW["xHC hardware"] --> CR
+  HW --> TR
+  HW -->|"completion, port change,<br/>command completion"| ER["Event Ring (per interrupter)"]
+  ER -->|"MSI/MSI-X or line IRQ"| SW
+```
+
+| Element | Meaning |
+|---|---|
+| **TRB** | 16-byte Transfer Request Block: buffer pointer, length, type, flags, cycle bit |
+| **Ring** | Circular array of TRB segments linked by Link TRBs; the **cycle bit** marks ownership |
+| **Doorbell** | Register that tells the controller "new work on this ring" |
+| **Device slot** | Controller-side representation of one USB device (allocated by Enable Slot) |
+| **Slot / Endpoint context** | Device address, speed, route string, hub info / endpoint type, max packet, interval, ring pointer, state |
+| **Interrupter / event ring** | Where the controller reports completions; xHCI supports several (secondary interrupters used for audio offload in 6.x kernels on some platforms) |
+
+## Transfers as TRBs
+
+```mermaid
+flowchart LR
+  subgraph Control["Control transfer on EP0 ring"]
+    S["Setup Stage TRB<br/>(8-byte request inline)"] --> D["Data Stage TRB"] --> ST["Status Stage TRB (IOC)"]
+  end
+  subgraph Bulk["Bulk 64 KiB URB"]
+    N1["Normal TRB 16K (chain)"] --> N2["Normal TRB 16K (chain)"] --> N3["Normal TRB 16K (chain)"] --> N4["Normal TRB 16K (IOC)"]
+  end
+```
+
+`IOC` (Interrupt On Completion) asks for a Transfer Event; `chain` links TRBs into one Transfer Descriptor (TD). Isochronous transfers use Isoch TRBs with frame IDs.
+
+## Enumeration in xHCI terms
+
+```mermaid
+sequenceDiagram
+  participant HUB as hub driver
+  participant X as xhci-hcd
+  participant HC as xHC
+  HUB->>X: alloc_dev (new device on port)
+  X->>HC: Enable Slot command
+  HC-->>X: Command Completion (slot ID)
+  X->>X: allocate output device context, EP0 ring
+  HUB->>X: address_device (instead of SET_ADDRESS)
+  X->>HC: Address Device command (input context: slot + EP0)
+  HC->>HC: sends SET_ADDRESS on the bus itself
+  HUB->>HUB: read descriptors (control URBs on EP0)
+  HUB->>X: add_endpoint / check_bandwidth (SET_CONFIGURATION)
+  X->>HC: Configure Endpoint command (input context with all endpoints)
+  HC-->>X: success or Bandwidth Error
+```
+
+Because the controller assigns addresses itself, **xHCI device numbers in `lsusb` are software numbers**; the bus address is controller-managed.
+
+## Two root hubs and port mapping
+
+xHCI exposes **USB 2 ports and USB 3 ports** separately (from the Supported Protocol Capabilities). Linux registers a **primary (USB 2) HCD** and a **shared (USB 3) HCD**, so you see two buses per controller:
+
+```bash
+lsusb | grep 'root hub'
+# Bus 002 Device 001: ID 1d6b:0003 Linux Foundation 3.0 root hub
+# Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub
+```
+
+## Platform integration and quirks
+
+- `xhci-plat-hcd` handles DT/ACPI platform xHCIs (DWC3 host role, Marvell, Renesas glue, etc.); `xhci-pci` handles PCI controllers.
+- Quirks (`xhci->quirks`) work around silicon bugs: `XHCI_RESET_ON_RESUME`, `XHCI_SPURIOUS_SUCCESS`, `XHCI_TRUST_TX_LENGTH`, LPM disables. Some can be set via DT properties (`usb2-lpm-disable`, `quirk-broken-port-ped`) or the module parameter `xhci_hcd.quirks=`.
+- Some PCI controllers (Renesas uPD720201/2) need firmware loaded before use.
+
+## Debugging xHCI
+
+```bash
+ls /sys/kernel/debug/usb/xhci/*/
+#   command-ring  event-ring  devices/  ports/  reg-cap  reg-op  reg-runtime ...
+cat /sys/kernel/debug/usb/xhci/*/ports/port01/portsc
+cat /sys/kernel/debug/usb/xhci/*/devices/01/ep00/trbs | head
+cat /sys/kernel/debug/usb/xhci/*/devices/01/slot-context
+
+# trace events (very detailed: every TRB, command, URB)
+cd /sys/kernel/tracing
+echo 1 > events/xhci-hcd/enable
+cat trace_pipe > /tmp/xhci-trace.txt &
+# reproduce, then:
+echo 0 > events/xhci-hcd/enable
+```
+
+| Message | Meaning |
+|---|---|
+| `WARN Set TR Deq Ptr cmd failed due to incorrect slot or ep state` | Endpoint state machine mismatch, often after errors/resets |
+| `Not enough bandwidth for new device state` | Configure Endpoint failed with Bandwidth Error |
+| `xHCI host not responding to stop endpoint command` | Controller hang; the HCD marks the host dead |
+| `Transfer event TRB DMA ptr not part of current TD` | Ring bookkeeping out of sync — often a controller erratum, check quirks |
+| `ERROR unknown event type 37` | Vendor-specific event; usually harmless |

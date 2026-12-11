@@ -1,0 +1,164 @@
+---
+title: System Calls
+description: The kernel's programming interface — how a system call is invoked on Arm64 and x86-64, how the kernel dispatches it, error reporting through errno, the vDSO, and how to trace and add system calls.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe the full path of a system call from libc wrapper to kernel handler and back.
+  - Explain the calling convention on Arm64 and x86-64.
+  - Handle errors correctly with errno and understand restartable calls (EINTR).
+  - Trace system calls with strace and recognize SYSCALL_DEFINE in kernel source.
+related:
+  - linux-fundamentals/kernel-vs-user-space
+  - linux-system-programming/file-operations
+  - linux-system-programming/process-creation
+  - linux-debugging/strace
+  - linux-kernel/kernel-architecture
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 3.1 "System Calls", Ch. 3.4 "Handling Errors from System Calls and Library Functions"
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 5 "System Calls"
+  - syscall(2) manual page (calling conventions per architecture) — https://man7.org/linux/man-pages/man2/syscall.2.html
+  - vdso(7) manual page — https://man7.org/linux/man-pages/man7/vdso.7.html
+  - include/linux/syscalls.h, arch/arm64/kernel/syscall.c, arch/x86/entry/ in the kernel source tree
+---
+
+## Overview
+
+A **system call** is a controlled entry point into the kernel. It is the only way an unprivileged program can ask for services that require privilege: opening files, creating processes, allocating memory, sending packets, talking to drivers. Linux provides roughly 450 system calls; the exact list is architecture-specific (see `include/uapi/asm-generic/unistd.h` for Arm64/RISC-V and `arch/x86/entry/syscalls/syscall_64.tbl` for x86-64).
+
+## Definition
+
+> A system call is a numbered kernel function invoked through a CPU trap instruction, with arguments passed in registers according to an architecture-defined ABI, returning a single value where negative values in the range −4095…−1 indicate errors.
+
+## Why is it needed?
+
+User code runs in an unprivileged CPU mode and cannot execute privileged instructions or touch kernel memory. A trap instruction is the only way to switch the CPU into kernel mode at a **kernel-chosen address**, so user space can request services without being able to jump into arbitrary kernel code. See [Linux Kernel vs User Space](/docs/linux-fundamentals/kernel-vs-user-space).
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph U["User space"]
+    APP["write(fd, buf, n)"] --> W["glibc wrapper<br/>(sysdeps/unix/sysv/linux)"]
+    APP2["clock_gettime()"] --> VDSO["vDSO<br/>(no trap)"]
+  end
+  W -->|"x8=64 (__NR_write), x0..x2 = args<br/>svc 0"| ENTRY
+  subgraph K["Kernel"]
+    ENTRY["el0_svc → do_el0_svc()<br/>arch/arm64/kernel/syscall.c"] --> TBL["sys_call_table[x8]"]
+    TBL --> H["__arm64_sys_write → ksys_write()<br/>fs/read_write.c"]
+    H --> VFS["vfs_write() → f_op->write_iter()"]
+    VFS --> RET["return value in x0<br/>(≥0 or -errno)"]
+  end
+  RET -->|"eret"| W2["glibc: if x0 in -4095..-1<br/>errno = -x0, return -1"]
+```
+
+### Calling conventions
+
+| Arch | Trap instruction | Syscall number | Arguments | Return |
+|---|---|---|---|---|
+| Arm64 | `svc #0` | `x8` | `x0`–`x5` | `x0` |
+| Arm32 (EABI) | `svc #0` | `r7` | `r0`–`r6` | `r0` |
+| x86-64 | `syscall` | `rax` | `rdi, rsi, rdx, r10, r8, r9` | `rax` |
+| RISC-V | `ecall` | `a7` | `a0`–`a5` | `a0` |
+
+Syscall numbers **differ between architectures**: `write` is 64 on Arm64 and RISC-V, 1 on x86-64, 4 on Arm32. Always use the `SYS_*` / `__NR_*` constants.
+
+## Working principles
+
+1. **Wrapper** — glibc's `write()` loads arguments and the number into registers and executes the trap.
+2. **Entry** — the CPU switches to EL1 and jumps to the exception vector. Entry code saves user registers into `struct pt_regs` on the kernel stack.
+3. **Dispatch** — the number indexes `sys_call_table`; out-of-range numbers return `-ENOSYS`. Seccomp filters and syscall tracepoints run here.
+4. **Handler** — defined with the `SYSCALL_DEFINEn` macro, which generates type-safe wrappers and metadata:
+
+   ```c title="fs/read_write.c (simplified)"
+   SYSCALL_DEFINE3(write, unsigned int, fd, const char __user *, buf, size_t, count)
+   {
+   	return ksys_write(fd, buf, count);
+   }
+   ```
+
+5. **Return** — before returning to user mode the kernel checks for pending work: signals to deliver, rescheduling (`TIF_NEED_RESCHED`). Then `eret` restores user state.
+6. **Error conversion** — the C library turns a negative return into `errno` and returns −1.
+
+### The vDSO: system calls without a trap
+Some calls are so frequent and harmless that a trap is wasteful. The kernel maps a small shared library, the **vDSO** (`linux-vdso.so.1`), into every process; `clock_gettime()`, `gettimeofday()` and `time()` read kernel-maintained time data directly from user space.
+
+## Implementation: invoking system calls
+
+```c title="syscalls.c"
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <fcntl.h>
+
+int main(void)
+{
+	/* 1. Normal: libc wrapper */
+	if (write(STDOUT_FILENO, "hello\n", 6) < 0)
+		perror("write");
+
+	/* 2. Raw: syscall(2) — useful when libc has no wrapper (e.g. new syscalls) */
+	long tid = syscall(SYS_gettid);
+	printf("tid=%ld\n", tid);
+
+	/* 3. Error handling: check return value, then errno */
+	int fd = open("/nonexistent", O_RDONLY);
+	if (fd < 0)
+		printf("open failed: errno=%d (%s)\n", errno, strerror(errno));
+
+	/* 4. EINTR: a blocking call interrupted by a signal handler */
+	char c;
+	ssize_t n;
+	do {
+		n = read(STDIN_FILENO, &c, 1);
+	} while (n < 0 && errno == EINTR);   /* or install handlers with SA_RESTART */
+	return 0;
+}
+```
+
+Rules for robust code:
+- `errno` is only meaningful **after a call reported failure**; successful calls may change it.
+- `errno` is thread-local.
+- Blocking calls can fail with `EINTR` when a signal handler runs; retry, or use `SA_RESTART` — see [Signals](/docs/linux-system-programming/signals).
+- `read()`/`write()` may transfer **fewer bytes** than requested (short I/O); loop until done.
+
+## Testing and tracing
+
+```bash
+gcc -Wall -O2 syscalls.c -o syscalls
+strace ./syscalls                     # every syscall with args and return
+strace -c ./syscalls                  # summary: count, time, errors per syscall
+strace -e trace=openat,read -f -p PID # attach to a running process, follow threads
+ausyscall --dump | head               # syscall name/number table (audit package)
+perf trace -s ./syscalls              # lower-overhead alternative to strace
+cat /sys/kernel/tracing/events/syscalls/sys_enter_openat/format   # tracepoint fields
+```
+
+Example `strace` line and how to read it:
+
+```text
+openat(AT_FDCWD, "/nonexistent", O_RDONLY) = -1 ENOENT (No such file or directory)
+ └ name  └ arguments decoded               └ return  └ errno name and text
+```
+
+## Adding a system call (kernel side, for understanding)
+
+New system calls are rare and require strong justification on the mailing list (most new interfaces should be `ioctl`, sysfs, netlink or a new file type). The mechanics, documented in `Documentation/process/adding-syscalls.rst`, are:
+
+1. Implement with `SYSCALL_DEFINEn(name, ...)` in the appropriate subsystem.
+2. Declare the prototype in `include/linux/syscalls.h`.
+3. Add the number to the generic table `include/uapi/asm-generic/unistd.h` and to per-arch `.tbl` files (`arch/x86/entry/syscalls/syscall_64.tbl`, …).
+4. Add a fallback to `kernel/sys_ni.c` (`COND_SYSCALL(name)`) if it can be configured out.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `ENOSYS` | Kernel too old, syscall configured out, or blocked by seccomp (Docker/systemd `SystemCallFilter=`) |
+| Code works on x86, fails on Arm with raw `syscall()` | Hard-coded syscall numbers |
+| Spurious `EINTR` failures | Signal handlers installed without `SA_RESTART`; loop on `EINTR` |
+| Program slow, `strace -c` shows thousands of tiny `read`s | Unbuffered I/O; use larger buffers or stdio |

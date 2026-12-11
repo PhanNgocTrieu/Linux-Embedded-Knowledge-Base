@@ -1,0 +1,193 @@
+---
+title: USB PHY
+description: The USB physical layer — what a PHY does, UTMI+/ULPI and PIPE interfaces, integrated vs external PHYs, the legacy usb_phy and generic PHY frameworks in Linux, device tree bindings, PHY tuning for signal quality, and VBUS/ID handling.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain the PHY's role and the interfaces between controller and PHY.
+  - Distinguish the legacy usb_phy framework from the generic PHY framework.
+  - Describe PHYs in the device tree and implement a minimal generic PHY driver.
+  - Diagnose signal-integrity problems that originate in PHY configuration.
+related:
+  - usb-development/usb-host-controller
+  - usb-development/usb-drd
+  - usb-development/usb-otg
+  - usb-development/usb-protocol
+  - embedded-linux/board-bring-up
+references:
+  - Linux kernel documentation, "Generic PHY Framework" — https://docs.kernel.org/driver-api/phy/phy.html
+  - Intel, USB 2.0 Transceiver Macrocell Interface (UTMI) Specification; UTMI+ Specification Rev 1.0
+  - Intel, PHY Interface for the PCI Express, SATA, USB 3.1, DisplayPort, and USB4 Architectures (PIPE) Specification
+  - include/linux/phy/phy.h and include/linux/usb/phy.h in the kernel source tree
+---
+
+## Overview
+
+The **PHY** (physical layer transceiver) converts between the digital world of the USB controller and the analog signals on the cable: differential drivers and receivers, high-speed serializer/deserializer, clock recovery, termination resistors, chirp detection, and on some designs VBUS/ID detection and charger detection. On SoCs, PHYs are usually integrated next to the controller but managed by separate drivers.
+
+## Controller–PHY interfaces
+
+```mermaid
+flowchart LR
+  subgraph SoC
+    CTRL["USB controller<br/>(DWC3 / ChipIdea / xHCI)"]
+    U2PHY["USB 2.0 PHY<br/>(analog HS/FS/LS)"]
+    U3PHY["USB 3.x PHY<br/>(SerDes 5/10 Gbit/s)"]
+  end
+  CTRL -- "UTMI+ (parallel 8/16-bit)<br/>or ULPI (12-pin, external PHY)" --> U2PHY
+  CTRL -- "PIPE3/4 (parallel)" --> U3PHY
+  U2PHY -- "D+ / D−" --> CONN["Connector"]
+  U3PHY -- "SSTX± / SSRX±" --> MUX["Type-C orientation mux<br/>(if Type-C)"] --> CONN
+```
+
+| Interface | Used for |
+|---|---|
+| UTMI / UTMI+ | Integrated USB 2.0 PHYs (on-chip, wide parallel bus) |
+| ULPI | External USB 2.0 PHY chips (e.g. USB3320) — 12 signals, register access over the same bus |
+| PIPE | USB 3.x (and PCIe/SATA) SerDes PHYs |
+| HSIC / eUSB2 | Chip-to-chip USB 2.0 without analog PHYs / low-voltage eUSB2 (newer SoCs, repeater needed) |
+
+## Linux PHY frameworks
+
+| Framework | API | Status |
+|---|---|---|
+| **Legacy USB PHY** (`drivers/usb/phy/`) | `struct usb_phy`, `usb_get_phy()`, `usb_phy_init()`, `set_vbus`, OTG hooks | Older platforms (MXS, Tegra, some TI) |
+| **Generic PHY** (`drivers/phy/`) | `struct phy`, `devm_phy_get()`, `phy_init()`, `phy_power_on()`, `phy_set_mode()` | Used by modern drivers for USB, PCIe, SATA, DP, MIPI |
+
+```c title="Consumer side (controller driver)"
+struct phy *usb2_phy = devm_phy_get(dev, "usb2-phy");    /* name from phy-names */
+if (IS_ERR(usb2_phy))
+	return dev_err_probe(dev, PTR_ERR(usb2_phy), "no usb2 phy\n");
+ret = phy_init(usb2_phy);
+ret = phy_set_mode(usb2_phy, PHY_MODE_USB_DEVICE);      /* or PHY_MODE_USB_HOST / _OTG */
+ret = phy_power_on(usb2_phy);
+/* ... teardown: phy_power_off(); phy_exit(); */
+```
+
+DWC3 itself does this for its `usb2-phy` and `usb3-phy` and calls `phy_set_mode()` on role changes.
+
+## Device tree
+
+```dts
+usb3_phy0: usb-phy@381f0040 {
+	compatible = "fsl,imx8mp-usb-phy";
+	reg = <0x381f0040 0x40>;
+	clocks = <&clk IMX8MP_CLK_USB_PHY_ROOT>;
+	clock-names = "phy";
+	#phy-cells = <0>;
+	vbus-supply = <&reg_usb1_vbus>;      /* PHY driver enables VBUS in host role */
+	fsl,phy-tx-vref-tune-percent = <106>;        /* tuning: board-specific */
+	fsl,phy-tx-preemphasis-current-ua = <600>;
+};
+
+usb_dwc3_0: usb@38100000 {
+	compatible = "snps,dwc3";
+	phys = <&usb3_phy0>, <&usb3_phy0>;
+	phy-names = "usb2-phy", "usb3-phy";
+	/* ... */
+};
+```
+
+PHY tuning properties are vendor-specific (check the binding YAML of your PHY) and exist because the eye diagram depends on the board's traces, connectors and ESD components.
+
+## A minimal generic PHY provider
+
+```c title="demo-usb-phy.c (skeleton)"
+#include <linux/clk.h>
+#include <linux/io.h>
+#include <linux/module.h>
+#include <linux/phy/phy.h>
+#include <linux/platform_device.h>
+
+struct demo_phy {
+	void __iomem *base;
+	struct clk *clk;
+};
+
+static int demo_phy_power_on(struct phy *phy)
+{
+	struct demo_phy *p = phy_get_drvdata(phy);
+	int ret = clk_prepare_enable(p->clk);
+
+	if (ret)
+		return ret;
+	writel(0x1, p->base + 0x0);          /* hypothetical: release PHY from power-down */
+	return 0;
+}
+
+static int demo_phy_power_off(struct phy *phy)
+{
+	struct demo_phy *p = phy_get_drvdata(phy);
+
+	writel(0x0, p->base + 0x0);
+	clk_disable_unprepare(p->clk);
+	return 0;
+}
+
+static int demo_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+{
+	/* e.g. switch VBUS comparators / pull-downs for host vs device */
+	return (mode == PHY_MODE_USB_HOST || mode == PHY_MODE_USB_DEVICE ||
+		mode == PHY_MODE_USB_OTG) ? 0 : -EINVAL;
+}
+
+static const struct phy_ops demo_phy_ops = {
+	.power_on = demo_phy_power_on,
+	.power_off = demo_phy_power_off,
+	.set_mode = demo_phy_set_mode,
+	.owner = THIS_MODULE,
+};
+
+static int demo_phy_probe(struct platform_device *pdev)
+{
+	struct demo_phy *p = devm_kzalloc(&pdev->dev, sizeof(*p), GFP_KERNEL);
+	struct phy_provider *provider;
+	struct phy *phy;
+
+	if (!p)
+		return -ENOMEM;
+	p->base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(p->base))
+		return PTR_ERR(p->base);
+	p->clk = devm_clk_get(&pdev->dev, "phy");
+	if (IS_ERR(p->clk))
+		return PTR_ERR(p->clk);
+	phy = devm_phy_create(&pdev->dev, NULL, &demo_phy_ops);
+	if (IS_ERR(phy))
+		return PTR_ERR(phy);
+	phy_set_drvdata(phy, p);
+	provider = devm_of_phy_provider_register(&pdev->dev, of_phy_simple_xlate);
+	return PTR_ERR_OR_ZERO(provider);
+}
+
+static const struct of_device_id demo_phy_of_match[] = {
+	{ .compatible = "example,demo-usb-phy" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, demo_phy_of_match);
+
+static struct platform_driver demo_phy_driver = {
+	.probe = demo_phy_probe,
+	.driver = { .name = "demo-usb-phy", .of_match_table = demo_phy_of_match },
+};
+module_platform_driver(demo_phy_driver);
+MODULE_LICENSE("GPL");
+```
+
+## Debugging PHY issues
+
+| Symptom | PHY-related cause |
+|---|---|
+| HS devices enumerate at Full Speed | Chirp failure: tuning, termination, poor eye |
+| `-71` errors with some cables/devices only | Marginal signal quality — tune TX amplitude/pre-emphasis, check ESD parts |
+| SuperSpeed devices fall back to USB 2 | USB 3 PHY not powered, PIPE clock missing, Type-C orientation mux wrong |
+| Controller probe deferred | PHY driver/supplier (clock, regulator, power domain) missing |
+
+```bash
+cat /sys/kernel/debug/devices_deferred | grep -i phy
+ls /sys/class/phy 2>/dev/null; ls /sys/bus/platform/drivers/ | grep -i phy
+cat /sys/kernel/debug/clk/clk_summary | grep -i usb
+```
+
+Compliance testing uses an oscilloscope with USB test fixtures and the controller's **test modes** (`TEST_PACKET` via `SET_FEATURE(TEST_MODE)`; Linux hosts can enter them via `/sys/kernel/debug/usb/xhci/.../portN/portsc` writes or `usbtest`/HSETT on the host).

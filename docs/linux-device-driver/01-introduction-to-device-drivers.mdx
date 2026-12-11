@@ -1,0 +1,195 @@
+---
+title: Introduction to Device Drivers
+description: Device driver architecture in Linux — driver classes, the bus/device/driver model, probe and binding, subsystem frameworks, managed resources, deferred probing, and how user space reaches a driver.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Classify drivers (character, block, network) and by bus (platform, PCI, USB, I2C, SPI).
+  - Explain the device model — bus_type, device, device_driver, class — and the binding process.
+  - Describe the probe/remove life cycle, managed (devm) resources and -EPROBE_DEFER.
+  - Map a user-space access path down to driver callbacks.
+related:
+  - linux-kernel/kernel-architecture
+  - linux-device-driver/platform-driver
+  - linux-device-driver/character-device-driver
+  - linux-device-driver/device-tree
+  - linux-device-driver/sysfs
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 1 "An Introduction to Device Drivers", Ch. 14 "The Linux Device Model"
+  - Sreekrishnan Venkateswaran, Essential Linux Device Drivers — Ch. 1 "Introduction", Ch. 4 "Laying the Groundwork"
+  - John Madieu, Linux Device Driver Development, 2nd ed. — Ch. 6 "Introduction to Devices, Drivers, and Platform Abstraction"
+  - Linux kernel documentation, "Driver Model" — https://docs.kernel.org/driver-api/driver-model/index.html
+  - drivers/base/ (core.c, dd.c, bus.c) in the kernel source tree
+---
+
+## Overview
+
+A **device driver** is kernel code that knows how to operate a specific piece of hardware and presents it to the rest of the system through a **standard interface**. Applications do not know whether a network interface is an on-chip Ethernet MAC or a USB NCM dongle — both are `net_device`s. That separation between *how the hardware works* (driver) and *what it offers* (subsystem interface) is the key idea of Linux driver architecture.
+
+## Why drivers are structured this way
+
+- **Reuse**: one USB core serves hundreds of USB drivers; one I2C core serves every I2C chip driver.
+- **Uniform user interfaces**: all input devices produce the same `struct input_event`; all temperature sensors appear under hwmon or IIO.
+- **Hotplug and power management**: the driver model knows parent/child relationships, so it can suspend children before parents and remove devices cleanly.
+- **Portability**: the same driver works on many boards because board-specific data comes from the device tree or ACPI.
+
+## Classifying drivers
+
+### By user-space interface (classic LDD3 classification)
+
+| Class | Accessed via | Examples |
+|---|---|---|
+| Character | `/dev/*` node, byte stream, `read/write/ioctl/mmap/poll` | Serial ports, `/dev/i2c-*`, `/dev/gpiochip*`, custom devices |
+| Block | `/dev/sd*`, `/dev/mmcblk*`, through filesystems and the block layer | eMMC, SD, USB mass storage, NVMe |
+| Network | Network interface (`eth0`, `usb0`), sockets | Ethernet MACs, Wi-Fi, USB NCM/ECM, CAN |
+
+### By framework/subsystem (modern view)
+Most drivers today plug into a **framework** that creates the user interface for them: input, IIO (sensors), hwmon, LED, regulator, clock, pinctrl, GPIO, PWM, RTC, watchdog, V4L2 (cameras), DRM (displays), ALSA/ASoC (audio), MTD (raw flash), USB gadget, power supply, Type-C.
+
+### By bus (how the device is found and connected)
+
+| Bus | Discovery | Matching by |
+|---|---|---|
+| platform | Described in DT/ACPI (memory-mapped SoC blocks) | `compatible` string |
+| PCI / PCIe | Enumerated by hardware | Vendor/device ID |
+| USB | Enumerated by hardware | VID/PID, class/subclass/protocol |
+| I2C / SPI | Described in DT (no enumeration) | `compatible` string |
+| SDIO, MDIO, 1-Wire, … | Mixed | Bus-specific IDs |
+
+## Architecture: the device model
+
+```mermaid
+flowchart TB
+  subgraph DM["Driver core (drivers/base)"]
+    BUS["struct bus_type<br/>match() · probe() · uevent()"]
+    DEV["struct device<br/>parent, of_node, driver_data,<br/>devres list, power state"]
+    DRV["struct device_driver<br/>of_match_table, pm ops,<br/>probe/remove (via bus wrapper)"]
+    CLS["struct class<br/>(user-facing category)"]
+  end
+  DT["Device tree / ACPI<br/>or hardware enumeration"] -->|"creates"| DEV
+  MOD["Driver module<br/>module_platform_driver(),<br/>module_usb_driver()…"] -->|"registers"| DRV
+  BUS -->|"match ok → really_probe()"| PROBE["driver probe(dev)"]
+  PROBE --> RES["acquire resources (devm_*):<br/>MMIO, IRQ, clocks, GPIOs, regulators, DMA"]
+  PROBE --> REG["register with framework:<br/>misc/cdev, net_device, input_dev,<br/>usb_role_switch, gpio_chip"]
+  REG --> CLS
+  REG --> UI["/dev node · net interface ·<br/>/sys/class/... attributes"]
+```
+
+### Binding sequence
+
+```mermaid
+sequenceDiagram
+  participant C as Bus/enumerator
+  participant Core as Driver core
+  participant B as bus_type
+  participant D as Driver
+  C->>Core: device_add(dev)
+  Core->>B: for each driver on bus: match(dev, drv)
+  B-->>Core: compatible / ID matches
+  Core->>D: probe(dev)
+  alt resources available
+    D-->>Core: 0 → dev->driver = drv, symlinks in sysfs
+  else dependency missing (clock, GPIO, PHY not yet probed)
+    D-->>Core: -EPROBE_DEFER → retried when other drivers bind
+  else error
+    D-->>Core: -errno → device stays unbound, devm resources released
+  end
+  Note over Core,D: On unbind / module unload / hot-unplug:<br/>remove(dev), then devm resources released in reverse order
+```
+
+The same matching happens in the other direction when a driver module is loaded after its devices exist.
+
+## Managed resources (devm)
+
+`devm_*` functions tie a resource's lifetime to the device binding: they are released automatically after `remove()` or when `probe()` fails. This removes most error-path cleanup code.
+
+| Unmanaged | Managed |
+|---|---|
+| `kzalloc` / `kfree` | `devm_kzalloc` |
+| `ioremap` / `iounmap` | `devm_platform_ioremap_resource` |
+| `request_irq` / `free_irq` | `devm_request_irq`, `devm_request_threaded_irq` |
+| `clk_get` + `clk_prepare_enable` | `devm_clk_get_enabled` (6.3+) |
+| `gpiod_get` | `devm_gpiod_get` |
+| `regulator_get` | `devm_regulator_get` |
+| custom cleanup | `devm_add_action_or_reset(dev, fn, data)` |
+
+Caveat: devm resources are released **after** `remove()` returns, in reverse order. If an IRQ handler may run during teardown and uses memory your `remove()` already freed, order matters — keep everything devm-managed or disable the IRQ explicitly.
+
+## How user space reaches a driver
+
+```mermaid
+flowchart LR
+  APP["App: write(fd, ...)"] --> VFS["VFS"] --> FOPS["driver's file_operations.write()"]
+  APP2["App: echo host > /sys/class/usb_role/x/role"] --> SYSFS["sysfs"] --> ATTR["attribute .store() → driver/class callback"]
+  APP3["App: send() on usb0"] --> NET["Network stack"] --> NDO["ndo_start_xmit()"]
+  APP4["App: ioctl(fd, CMD)"] --> FOPS2["unlocked_ioctl()"]
+```
+
+## Minimal driver skeleton (platform bus)
+
+```c title="skeleton.c — structure common to most drivers"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/mod_devicetable.h>
+#include <linux/platform_device.h>
+
+struct skel_priv {
+	void __iomem *base;
+};
+
+static int skel_probe(struct platform_device *pdev)
+{
+	struct skel_priv *priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+
+	if (!priv)
+		return -ENOMEM;
+	priv->base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(priv->base))
+		return PTR_ERR(priv->base);
+	platform_set_drvdata(pdev, priv);          /* retrieve later with platform_get_drvdata() */
+	dev_info(&pdev->dev, "bound\n");
+	return 0;
+}
+
+static const struct of_device_id skel_of_match[] = {
+	{ .compatible = "demo,skeleton" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, skel_of_match);        /* enables autoloading via modalias */
+
+static struct platform_driver skel_driver = {
+	.probe = skel_probe,
+	.driver = {
+		.name = "skeleton",
+		.of_match_table = skel_of_match,
+	},
+};
+module_platform_driver(skel_driver);           /* generates init/exit that (un)register */
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Driver skeleton");
+```
+
+Full walkthrough: [Platform Driver](/docs/linux-device-driver/platform-driver).
+
+## Linux commands
+
+```bash
+ls /sys/bus/                                    # buses
+ls /sys/bus/platform/drivers/                   # registered platform drivers
+ls -l /sys/bus/platform/devices/38100000.usb/driver   # which driver is bound
+cat /sys/kernel/debug/devices_deferred          # devices waiting with -EPROBE_DEFER and why
+echo 38100000.usb > /sys/bus/platform/drivers/dwc3/unbind   # manual unbind
+echo 38100000.usb > /sys/bus/platform/drivers/dwc3/bind     # manual bind
+udevadm info -a /sys/class/net/usb0 | head -30  # walk the device hierarchy
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Driver loaded but `probe()` never called | No matching device: wrong `compatible`, DT node `status = "disabled"`, or device on another bus |
+| Device in `devices_deferred` forever | A supplier (clock, regulator, PHY, GPIO controller) never probed — check its driver/config |
+| Module not autoloaded | Missing `MODULE_DEVICE_TABLE`, or `depmod` not run |
+| Oops on unbind | Resource freed while IRQ/work still active; lifetime ordering in `remove()` |

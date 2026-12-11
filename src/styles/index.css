@@ -1,0 +1,97 @@
+@import 'tailwindcss';
+@plugin '@tailwindcss/typography';
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+html {
+  scroll-padding-top: 5rem;
+  -webkit-font-smoothing: antialiased;
+}
+body {
+  @apply bg-white text-slate-800 dark:bg-slate-950 dark:text-slate-200;
+}
+
+/* ---------- Documentation typography ---------- */
+.doc-content {
+  --tw-prose-body: #334155;
+  line-height: 1.75;
+}
+.dark .doc-content {
+  --tw-prose-invert-body: #cbd5e1;
+}
+.doc-content h2 {
+  @apply mt-12 border-b border-slate-200 pb-2 dark:border-slate-800;
+}
+.doc-content h3 {
+  @apply mt-8;
+}
+.doc-content :where(code):not(:where(pre code)) {
+  @apply rounded bg-slate-100 px-1.5 py-0.5 font-normal text-slate-800 dark:bg-slate-800 dark:text-slate-200;
+}
+.doc-content :where(code):not(:where(pre code))::before,
+.doc-content :where(code):not(:where(pre code))::after {
+  content: none;
+}
+.doc-content a {
+  @apply text-sky-700 no-underline hover:underline dark:text-sky-400;
+}
+.doc-content table {
+  @apply my-0 text-sm;
+}
+.doc-content thead th {
+  @apply bg-slate-50 px-3 py-2 dark:bg-slate-900;
+}
+.doc-content tbody td {
+  @apply px-3 py-2 align-top;
+}
+.table-wrap {
+  @apply rounded-lg border border-slate-200 dark:border-slate-800;
+}
+.callout p {
+  @apply my-1;
+}
+
+/* ---------- Shiki dual theme ---------- */
+.shiki,
+.shiki span {
+  color: var(--shiki-light);
+  background-color: var(--shiki-light-bg);
+}
+.dark .shiki,
+.dark .shiki span {
+  color: var(--shiki-dark);
+  background-color: var(--shiki-dark-bg);
+}
+.code-block pre.shiki {
+  margin: 0;
+  border-radius: 0;
+  font-family: var(--font-mono);
+}
+.dark .code-block pre.shiki {
+  background-color: #0d1117;
+}
+
+/* ---------- Mermaid ---------- */
+.mermaid-svg svg {
+  max-width: 100%;
+  height: auto;
+}
+.mermaid-zoom svg {
+  max-width: none !important;
+  min-width: min(1200px, 90vw);
+}
+
+/* ---------- Search excerpts ---------- */
+.search-excerpt mark {
+  @apply rounded-sm bg-amber-200 px-0.5 text-slate-900 dark:bg-amber-500/40 dark:text-amber-100;
+}
+
+@media print {
+  header, aside, nav, footer, .code-block button {
+    display: none !important;
+  }
+}

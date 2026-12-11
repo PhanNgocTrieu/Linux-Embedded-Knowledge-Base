@@ -1,0 +1,263 @@
+---
+title: I2C Driver
+description: The Linux I2C subsystem — adapters, algorithms, clients and drivers, device tree instantiation, SMBus and i2c_transfer APIs, regmap, a complete sensor driver for Linux 6.12, and user-space access with i2c-tools.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS (single-argument .probe since 6.3)"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe the I2C subsystem roles — adapter (controller) drivers vs client (chip) drivers.
+  - Instantiate I2C devices from the device tree and match them to drivers.
+  - Write a client driver using SMBus helpers or regmap with correct error handling.
+  - Debug I2C buses with i2cdetect, i2cget/i2cset and tracing.
+related:
+  - linux-device-driver/device-tree
+  - linux-device-driver/spi-driver
+  - linux-device-driver/sysfs
+  - linux-kernel/mutex
+references:
+  - John Madieu, Linux Device Driver Development, 2nd ed. — Ch. 8 "Writing I2C Device Drivers"
+  - Sreekrishnan Venkateswaran, Essential Linux Device Drivers — Ch. 8 "The Inter-Integrated Circuit Protocol"
+  - Linux kernel documentation, "I2C and SMBus Subsystem" — https://docs.kernel.org/i2c/index.html
+  - Linux kernel documentation, "Implementing I2C device drivers" — https://docs.kernel.org/i2c/writing-clients.html
+  - drivers/i2c/i2c-core-base.c, include/linux/i2c.h, drivers/base/regmap/ in the kernel source tree
+---
+
+## Overview
+
+**I2C** (Inter-Integrated Circuit) is a two-wire (SDA, SCL), multi-drop, low-speed bus (100 kHz standard, 400 kHz fast, 1 MHz fast-plus) used for sensors, PMICs, EEPROMs, audio codecs, Type-C/PD controllers, touch controllers and camera control. Each device has a 7-bit address. I2C cannot enumerate devices — they must be described in the device tree.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph Clients["Client (chip) drivers"]
+    C1["tmp102 hwmon driver"]
+    C2["tcpci / PD controller driver"]
+    C3["at24 EEPROM driver"]
+  end
+  CORE["I2C core (drivers/i2c/i2c-core-*.c)<br/>i2c_transfer(), SMBus emulation,<br/>DT instantiation, matching"]
+  subgraph Adapters["Adapter (controller) drivers"]
+    A1["i2c-imx (i.MX)"]
+    A2["i2c-designware"]
+    A3["i2c-gpio (bit-banging)"]
+  end
+  DEV["i2c-dev<br/>/dev/i2c-N (user space access)"]
+  C1 & C2 & C3 --> CORE
+  DEV --> CORE
+  CORE --> A1 & A2 & A3
+  A1 --> BUS["SDA/SCL bus → devices at 0x48, 0x50, 0x22"]
+```
+
+| Object | Description |
+|---|---|
+| `struct i2c_adapter` | A bus segment, provided by a controller driver (`/dev/i2c-1`) |
+| `struct i2c_algorithm` | Controller callbacks: `xfer` (formerly `master_xfer`), `functionality` |
+| `struct i2c_client` | One device on a bus (address + adapter) |
+| `struct i2c_driver` | Chip driver with ID tables, `probe`, `remove` |
+| `struct i2c_msg` | One segment of a transfer (address, flags, length, buffer) |
+
+## Device tree
+
+```dts title="Sensor on I2C bus 2"
+&i2c2 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_i2c2>;
+	status = "okay";
+
+	temp-sensor@48 {
+		compatible = "demo,tmp-sensor";
+		reg = <0x48>;                                  /* 7-bit I2C address */
+		interrupt-parent = <&gpio3>;
+		interrupts = <12 IRQ_TYPE_LEVEL_LOW>;          /* optional alert line */
+	};
+};
+```
+
+The I2C core creates an `i2c_client` for each child node at boot (when the adapter registers) and matches it against drivers' `of_match_table`.
+
+## Implementation: temperature sensor driver with regmap and hwmon
+
+```c title="demo_tmp.c"
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Driver for a fictional TMP102-like sensor:
+ *   reg 0x00: temperature, 12-bit left-justified, 0.0625 °C/LSB (big-endian word)
+ *   reg 0x01: configuration
+ * Kernel: 6.12 — .probe takes only the client (since 6.3).
+ */
+#include <linux/hwmon.h>
+#include <linux/i2c.h>
+#include <linux/module.h>
+#include <linux/regmap.h>
+
+#define REG_TEMP 0x00
+#define REG_CONF 0x01
+
+struct demo_tmp {
+	struct regmap *map;
+};
+
+static const struct regmap_config demo_tmp_regmap = {
+	.reg_bits = 8,
+	.val_bits = 16,                 /* 16-bit registers, big-endian by default for I2C */
+	.max_register = REG_CONF,
+};
+
+static int demo_tmp_read(struct device *dev, enum hwmon_sensor_types type,
+			 u32 attr, int channel, long *val)
+{
+	struct demo_tmp *t = dev_get_drvdata(dev);
+	unsigned int raw;
+	int ret;
+
+	if (type != hwmon_temp || attr != hwmon_temp_input)
+		return -EOPNOTSUPP;
+	ret = regmap_read(t->map, REG_TEMP, &raw);        /* sleeps: process context */
+	if (ret)
+		return ret;
+	*val = ((s16)raw >> 4) * 625 / 10;                 /* → millidegrees Celsius */
+	return 0;
+}
+
+static umode_t demo_tmp_is_visible(const void *data, enum hwmon_sensor_types type,
+				   u32 attr, int channel)
+{
+	return (type == hwmon_temp && attr == hwmon_temp_input) ? 0444 : 0;
+}
+
+static const struct hwmon_ops demo_tmp_hwmon_ops = {
+	.is_visible = demo_tmp_is_visible,
+	.read = demo_tmp_read,
+};
+
+static const struct hwmon_channel_info * const demo_tmp_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
+	NULL
+};
+
+static const struct hwmon_chip_info demo_tmp_chip = {
+	.ops = &demo_tmp_hwmon_ops,
+	.info = demo_tmp_info,
+};
+
+static int demo_tmp_probe(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	struct device *hwmon;
+	struct demo_tmp *t;
+	unsigned int conf;
+	int ret;
+
+	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_WORD_DATA))
+		return -EOPNOTSUPP;
+
+	t = devm_kzalloc(dev, sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+
+	t->map = devm_regmap_init_i2c(client, &demo_tmp_regmap);
+	if (IS_ERR(t->map))
+		return dev_err_probe(dev, PTR_ERR(t->map), "regmap init failed\n");
+
+	/* verify the chip answers before registering anything */
+	ret = regmap_read(t->map, REG_CONF, &conf);
+	if (ret)
+		return dev_err_probe(dev, ret, "no response at 0x%02x\n", client->addr);
+
+	hwmon = devm_hwmon_device_register_with_info(dev, "demo_tmp", t, &demo_tmp_chip, NULL);
+	return PTR_ERR_OR_ZERO(hwmon);
+}
+
+static const struct of_device_id demo_tmp_of_match[] = {
+	{ .compatible = "demo,tmp-sensor" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, demo_tmp_of_match);
+
+static const struct i2c_device_id demo_tmp_id[] = {   /* for non-DT instantiation */
+	{ "demo-tmp" },
+	{ }
+};
+MODULE_DEVICE_TABLE(i2c, demo_tmp_id);
+
+static struct i2c_driver demo_tmp_driver = {
+	.driver = {
+		.name = "demo-tmp",
+		.of_match_table = demo_tmp_of_match,
+	},
+	.probe = demo_tmp_probe,
+	.id_table = demo_tmp_id,
+};
+module_i2c_driver(demo_tmp_driver);
+MODULE_LICENSE("GPL");
+```
+
+<Callout type="version">
+**I2C probe signature history.** Before 6.3, `.probe` took `(struct i2c_client *, const struct i2c_device_id *)` and the single-argument variant was `.probe_new`. In 6.3 `.probe` switched to the single-argument form; `.probe_new` was removed in 6.6. If you need the matched ID entry, call `i2c_client_get_device_id(client)`. `.remove` returns `void` since 6.1.
+</Callout>
+
+### Why regmap?
+`regmap` abstracts register access over I2C, SPI, MMIO and others: it handles endianness, register caching (fewer bus transactions), locking, and exposes registers in debugfs (`/sys/kernel/debug/regmap/2-0048/registers`). Without regmap, use SMBus helpers directly:
+
+```c
+s32 raw = i2c_smbus_read_word_swapped(client, REG_TEMP);   /* big-endian word */
+if (raw < 0)
+	return raw;
+```
+
+### Raw transfers with repeated start
+```c
+u8 reg = REG_TEMP, buf[2];
+struct i2c_msg msgs[] = {
+	{ .addr = client->addr, .flags = 0,        .len = 1, .buf = &reg },  /* write pointer */
+	{ .addr = client->addr, .flags = I2C_M_RD, .len = 2, .buf = buf },   /* repeated start, read */
+};
+int ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+if (ret != ARRAY_SIZE(msgs))
+	return ret < 0 ? ret : -EIO;
+```
+
+## Execution flow of a read
+
+```mermaid
+sequenceDiagram
+  participant U as cat temp1_input
+  participant H as hwmon core
+  participant D as demo_tmp_read
+  participant R as regmap
+  participant C as I2C core
+  participant A as i2c-imx adapter
+  U->>H: read sysfs attribute
+  H->>D: read(hwmon_temp_input)
+  D->>R: regmap_read(REG_TEMP)
+  R->>C: i2c_smbus_xfer / i2c_transfer
+  C->>A: xfer(msgs): START, addr+W, reg, RSTART, addr+R, 2 bytes, STOP
+  A-->>C: IRQ: transfer complete
+  C-->>R: data
+  R-->>D: raw value
+  D-->>U: "23500" (23.5 °C)
+```
+
+## Testing
+
+```bash
+i2cdetect -l                              # list adapters
+i2cdetect -y 2                            # scan bus 2 ('UU' = address claimed by a driver)
+i2cget -y -f 2 0x48 0x00 w                # read word (-f forces while driver bound — careful)
+sensors                                   # lm-sensors shows demo_tmp-i2c-2-48
+cat /sys/class/hwmon/hwmon*/name
+cat /sys/bus/i2c/devices/2-0048/hwmon/hwmon*/temp1_input
+echo demo-tmp 0x48 > /sys/bus/i2c/devices/i2c-2/new_device   # instantiate without DT (testing)
+echo 1 > /sys/kernel/tracing/events/i2c/enable && cat /sys/kernel/tracing/trace_pipe
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `i2cdetect` shows nothing | Pinmux wrong, missing pull-ups, bus powered off, wrong bus number |
+| Probe fails with `-ENXIO` / `-EREMOTEIO` | Device NACKs: wrong address, chip in reset or unpowered |
+| `-ETIMEDOUT`, bus stuck low | A device holds SDA low after an interrupted transfer — needs bus recovery (`scl-gpios`/`sda-gpios` in DT) |
+| Works at 100 kHz, fails at 400 kHz | Weak pull-ups / bus capacitance — check rise times with a scope |
+| Driver not probing | `compatible` mismatch or node not under the right adapter |

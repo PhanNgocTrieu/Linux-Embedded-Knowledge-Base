@@ -1,0 +1,243 @@
+---
+title: Workqueue
+description: Deferring work to process context with workqueues — work items, delayed work, system and dedicated workqueues, concurrency-managed worker pools (cmwq), flags, cancellation and flushing, and driver patterns.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Queue work and delayed work from interrupt and process context.
+  - Explain how concurrency-managed workqueues map work items to worker threads.
+  - Choose between system workqueues and alloc_workqueue() with the right flags.
+  - Tear down work safely (cancel_work_sync, flush, destroy) to avoid use-after-free.
+related:
+  - linux-kernel/interrupt-handling
+  - linux-kernel/tasklet
+  - linux-kernel/timers
+  - linux-kernel/kernel-synchronization
+  - usb-development/usb-role-switch
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 8 "Work Queues"
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 7.6 "Workqueues"
+  - Linux kernel documentation, "Workqueue" — https://docs.kernel.org/core-api/workqueue.html
+  - kernel/workqueue.c and include/linux/workqueue.h in the kernel source tree
+---
+
+## Overview
+
+A **workqueue** runs functions ("work items") later, in **process context**, on kernel worker threads (`kworker/*`). Because the work runs in a thread, it may **sleep**: take mutexes, allocate with `GFP_KERNEL`, talk to I2C/SPI devices, wait for hardware. Workqueues are the default way to defer anything that is not latency-critical or cannot run in atomic context.
+
+Typical uses in embedded drivers:
+- Handling a Type-C/USB cable event detected in an IRQ (query a PD controller over I2C, then switch the USB role).
+- Debouncing a GPIO (delayed work).
+- Periodic polling of a sensor that has no interrupt.
+- Retrying a firmware load or link training after a delay.
+
+## Architecture: concurrency-managed workqueues (cmwq)
+
+```mermaid
+flowchart TB
+  subgraph Producers
+    IRQ["IRQ handler<br/>queue_work()"]
+    TMR["timer → delayed_work"]
+    DRV["driver code"]
+  end
+  subgraph WQ["Workqueues (front-end, define attributes)"]
+    SYS["system_wq"]
+    UNB["system_unbound_wq"]
+    HP["system_highpri_wq"]
+    MY["alloc_workqueue usbmgr<br/>WQ_FREEZABLE + WQ_MEM_RECLAIM"]
+    BH["system_bh_wq (6.9+, softirq context)"]
+  end
+  subgraph Pools["Worker pools (back-end, shared)"]
+    P0["CPU0 normal pool<br/>kworker/0:0, 0:1"]
+    P0H["CPU0 highpri pool<br/>kworker/0:0H"]
+    PU["unbound pools<br/>kworker/u8:2"]
+    RES["rescuer thread<br/>(WQ_MEM_RECLAIM only)"]
+  end
+  IRQ --> SYS
+  TMR --> MY
+  DRV --> UNB
+  SYS --> P0
+  HP --> P0H
+  UNB --> PU
+  MY --> P0
+  MY -.-> RES
+```
+
+- A **workqueue** (`struct workqueue_struct`) is a front-end that defines *attributes*: per-CPU or unbound, priority, max concurrency, freezable, memory-reclaim guarantee.
+- Work is executed by shared **worker pools**: per CPU (normal and high priority) and unbound pools. The pools create and destroy `kworker` threads automatically, keeping just enough workers running so that the CPU stays busy when a work item sleeps (**concurrency management**).
+- Since 2.6.36 there are no dedicated threads per workqueue (except the **rescuer** for `WQ_MEM_RECLAIM`, which guarantees forward progress under memory pressure).
+
+## Core API
+
+```c
+#include <linux/workqueue.h>
+
+struct work_struct w;                        /* immediate work */
+struct delayed_work dw;                      /* work + timer */
+
+INIT_WORK(&w, fn);                           /* void fn(struct work_struct *) */
+INIT_DELAYED_WORK(&dw, fn);
+
+queue_work(wq, &w);                          /* returns false if already pending */
+schedule_work(&w);                           /* = queue_work(system_wq, &w) */
+queue_delayed_work(wq, &dw, msecs_to_jiffies(50));
+mod_delayed_work(wq, &dw, delay);            /* (re)arm, even if pending */
+
+cancel_work_sync(&w);                        /* cancel and wait if running */
+cancel_delayed_work_sync(&dw);
+flush_work(&w);                              /* wait for completion */
+flush_workqueue(wq);                         /* wait for all queued work (own wq only) */
+destroy_workqueue(wq);
+```
+
+A work item is **non-reentrant**: the same work item never runs concurrently on two CPUs, and queuing it while pending is a no-op (it will run once).
+
+## Implementation: debounced cable-detect → role switch
+
+```c title="cable_detect.c (driver excerpt)"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/platform_device.h>
+#include <linux/usb/role.h>
+#include <linux/workqueue.h>
+
+struct cable_det {
+	struct device *dev;
+	struct gpio_desc *id_gpio;          /* USB ID pin: low = host (OTG cable) */
+	struct usb_role_switch *role_sw;    /* consumer handle to the controller's role switch */
+	struct delayed_work det_work;
+	struct workqueue_struct *wq;
+};
+
+/* Process context: may sleep (gpiod_get_value_cansleep, role switch locks) */
+static void cable_det_work(struct work_struct *work)
+{
+	struct cable_det *cd = container_of(to_delayed_work(work), struct cable_det, det_work);
+	int id = gpiod_get_value_cansleep(cd->id_gpio);
+	enum usb_role role = id ? USB_ROLE_DEVICE : USB_ROLE_HOST;
+	int ret;
+
+	ret = usb_role_switch_set_role(cd->role_sw, role);
+	if (ret)
+		dev_err(cd->dev, "failed to set role %s: %d\n", usb_role_string(role), ret);
+	else
+		dev_info(cd->dev, "role -> %s\n", usb_role_string(role));
+}
+
+/* Hard IRQ: just (re)start a 30 ms debounce timer */
+static irqreturn_t cable_det_irq(int irq, void *data)
+{
+	struct cable_det *cd = data;
+
+	mod_delayed_work(cd->wq, &cd->det_work, msecs_to_jiffies(30));
+	return IRQ_HANDLED;
+}
+
+static void cable_det_cleanup(void *data)
+{
+	struct cable_det *cd = data;
+
+	cancel_delayed_work_sync(&cd->det_work);  /* IRQ already freed (devm order) */
+	destroy_workqueue(cd->wq);
+	usb_role_switch_put(cd->role_sw);
+}
+
+static int cable_det_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct cable_det *cd;
+	int irq, ret;
+
+	cd = devm_kzalloc(dev, sizeof(*cd), GFP_KERNEL);
+	if (!cd)
+		return -ENOMEM;
+	cd->dev = dev;
+
+	cd->id_gpio = devm_gpiod_get(dev, "id", GPIOD_IN);
+	if (IS_ERR(cd->id_gpio))
+		return dev_err_probe(dev, PTR_ERR(cd->id_gpio), "no id gpio\n");
+
+	/* ERR_PTR(-EPROBE_DEFER) if the switch exists in DT but is not registered yet */
+	cd->role_sw = usb_role_switch_get(dev);
+	if (IS_ERR(cd->role_sw))
+		return dev_err_probe(dev, PTR_ERR(cd->role_sw), "no role switch\n");
+	if (!cd->role_sw)        /* NULL: no connection described in firmware (DT/ACPI) */
+		return dev_err_probe(dev, -ENODEV, "no usb-role-switch connection\n");
+
+	cd->wq = alloc_ordered_workqueue("cable-det", WQ_FREEZABLE);
+	if (!cd->wq) {
+		usb_role_switch_put(cd->role_sw);
+		return -ENOMEM;
+	}
+	INIT_DELAYED_WORK(&cd->det_work, cable_det_work);
+
+	/* registered before the IRQ, so it runs after the IRQ is freed on unbind */
+	ret = devm_add_action_or_reset(dev, cable_det_cleanup, cd);
+	if (ret)
+		return ret;
+
+	irq = gpiod_to_irq(cd->id_gpio);
+	if (irq < 0)
+		return irq;
+	ret = devm_request_irq(dev, irq, cable_det_irq,
+			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+			       "usb-id", cd);
+	if (ret)
+		return ret;
+
+	queue_delayed_work(cd->wq, &cd->det_work, 0);   /* evaluate initial state */
+	return 0;
+}
+```
+
+### Explanation
+- **IRQ → delayed work**: the hard IRQ handler only calls `mod_delayed_work()`. Each new edge pushes the deadline 30 ms further — a simple debounce. The actual decision runs once the line is stable.
+- **Work function** runs in a `kworker` thread, so it may call `gpiod_get_value_cansleep()` (GPIO expanders on I2C sleep) and `usb_role_switch_set_role()`, which takes a mutex inside the role switch class — see [USB Role Switch](/docs/usb-development/usb-role-switch).
+- **Ordered workqueue** (`alloc_ordered_workqueue`) executes at most one item at a time in queue order; **`WQ_FREEZABLE`** stops it during system suspend so the role is not changed while devices are suspended.
+- **Teardown order** matters: devm actions run in reverse order of registration, so the IRQ is freed first (no new work can be queued), then `cancel_delayed_work_sync()` waits for a running work item, then the workqueue is destroyed.
+
+<Callout type="note">
+In a real product, ID-pin based role detection is usually already handled by generic drivers — e.g. `usb-conn-gpio` (`drivers/usb/common/usb-conn-gpio.c`) or the Type-C stack. The example shows the workqueue pattern those drivers use internally.
+</Callout>
+
+## Workqueue flags
+
+| Flag | Meaning |
+|---|---|
+| `WQ_UNBOUND` | Not bound to a CPU; good for long-running or CPU-intensive work; scheduler places it |
+| `WQ_HIGHPRI` | Use the high-priority pool (nice −20 workers) |
+| `WQ_FREEZABLE` | Frozen during system suspend |
+| `WQ_MEM_RECLAIM` | Guarantee progress under memory pressure (rescuer); required if used in memory reclaim paths (block/storage) |
+| `WQ_CPU_INTENSIVE` | Long CPU-bound work does not block concurrency management |
+| `WQ_BH` (6.9+) | Execute in softirq context (tasklet replacement) |
+| `max_active` argument | Max concurrent items per CPU (0 = default) |
+
+**System workqueues:** `system_wq` (short items, per-CPU), `system_highpri_wq`, `system_long_wq`, `system_unbound_wq`, `system_freezable_wq`, `system_power_efficient_wq`, `system_bh_wq`.
+
+Use a system workqueue for occasional short work; allocate your own when you need specific flags, ordering, or `flush_workqueue()` semantics (flushing system workqueues is forbidden).
+
+## Debugging
+
+```bash
+ps -eo pid,comm | grep kworker                  # kworker/CPU:ID[H] (bound), kworker/uN:ID (unbound)
+cat /sys/devices/virtual/workqueue/*/per_cpu    # sysfs only for WQ_SYSFS workqueues
+echo 1 > /sys/kernel/tracing/events/workqueue/enable
+cat /sys/kernel/tracing/trace_pipe | grep cable_det   # workqueue_queue_work / execute_start/end
+cat /proc/PID/stack                             # what a stuck kworker is doing (root)
+tools/workqueue/wq_dump.py; tools/workqueue/wq_monitor.py   # drgn-based tools in the kernel tree
+```
+
+Kernel warnings worth knowing:
+- `workqueue: <fn> hogged CPU for >10000us` — CPU-intensive work on a per-CPU workqueue; use `WQ_UNBOUND` or `WQ_CPU_INTENSIVE`.
+- `BUG: workqueue lockup - pool cpus=0 ... stuck for 30s!` — a work item blocked forever (deadlock or waiting on hardware).
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Use-after-free oops in a kworker after rmmod | Work still pending/running when memory was freed — `cancel_work_sync()` before free |
+| Deadlock in `cancel_work_sync()` | Called while holding a lock that the work function also takes |
+| Work runs only once despite several `queue_work` calls | Expected: queuing a pending item is a no-op; use a counter/list for events |
+| Work executes during suspend and accesses suspended hardware | Use `WQ_FREEZABLE` or cancel in `suspend()` |

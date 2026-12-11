@@ -1,0 +1,118 @@
+---
+title: dmesg
+description: Reading the kernel ring buffer — how printk and log levels work, dmesg options for filtering, following and timestamps, console log levels, dynamic debug, printk rate limiting, and capturing early-boot and crash messages on embedded boards.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain the kernel log buffer, printk levels and the console log level.
+  - Filter, follow and timestamp kernel messages with dmesg.
+  - Enable dynamic debug output for specific drivers.
+  - Capture kernel messages that occur before user space or during crashes.
+related:
+  - linux-debugging/journalctl
+  - linux-debugging/driver-debugging
+  - linux-debugging/kernel-panic-debugging
+  - linux-system-services/journal
+references:
+  - dmesg(1) manual page (util-linux) — https://man7.org/linux/man-pages/man1/dmesg.1.html
+  - Linux kernel documentation, "Message logging with printk" — https://docs.kernel.org/core-api/printk-basics.html
+  - Linux kernel documentation, "Dynamic debug" — https://docs.kernel.org/admin-guide/dynamic-debug-howto.html
+---
+
+## Overview
+
+The kernel writes messages (`printk`, `dev_info`, `pr_err`...) into a **ring buffer** in memory. `dmesg` reads it via `/dev/kmsg` (or the `syslog(2)` system call). It is the first place to look for driver probe failures, USB enumeration errors, oopses and hardware warnings.
+
+## How kernel logging works
+
+```mermaid
+flowchart LR
+  P["printk / dev_err / pr_info<br/>(with log level)"] --> RB["Kernel ring buffer<br/>(size: CONFIG_LOG_BUF_SHIFT,<br/>log_buf_len=)"]
+  RB --> CON["Consoles (UART, netconsole)<br/>if level is below console_loglevel"]
+  RB --> KMSG["/dev/kmsg"]
+  KMSG --> DM["dmesg"]
+  KMSG --> JD["journald (_TRANSPORT=kernel)"]
+```
+
+| Level | Macro | Meaning |
+|---|---|---|
+| 0 | `KERN_EMERG` / `pr_emerg` | System unusable |
+| 1 | `KERN_ALERT` | Immediate action needed |
+| 2 | `KERN_CRIT` | Critical |
+| 3 | `KERN_ERR` / `dev_err` | Errors |
+| 4 | `KERN_WARNING` / `dev_warn` | Warnings |
+| 5 | `KERN_NOTICE` | Significant normal condition |
+| 6 | `KERN_INFO` / `dev_info` | Informational |
+| 7 | `KERN_DEBUG` / `dev_dbg` | Debug (compiled out unless DEBUG or dynamic debug) |
+
+## Everyday usage
+
+```bash
+dmesg                         # whole buffer (may need root: kernel.dmesg_restrict=1)
+dmesg -T                      # human-readable timestamps (may drift after suspend)
+dmesg -w                      # follow new messages (like tail -f)
+dmesg -l err,warn             # only errors and warnings
+dmesg -k                      # kernel messages only (exclude user-space writes)
+dmesg --since "10 min ago" 2>/dev/null || true   # util-linux >= 2.38 supports --since/--until
+dmesg | grep -iE 'usb|xhci|dwc3'
+dmesg -c                      # print and clear (root)
+dmesg -x                      # show facility and level
+```
+
+## Console log level
+
+`/proc/sys/kernel/printk` holds four values: current console level, default message level, minimum console level, default console level.
+
+```bash
+cat /proc/sys/kernel/printk          # e.g. 4 4 1 7
+echo 8 > /proc/sys/kernel/printk     # print everything to the console (serial)
+dmesg -n 1                           # only emergencies to console
+```
+
+Kernel command line: `loglevel=7`, `ignore_loglevel`, `quiet` (loglevel=4), `log_buf_len=4M`, `printk.time=1`.
+
+## Dynamic debug
+
+`dev_dbg()`/`pr_debug()` calls can be enabled at runtime when `CONFIG_DYNAMIC_DEBUG=y`:
+
+```bash
+echo 'module dwc3 +p' > /sys/kernel/debug/dynamic_debug/control
+echo 'file drivers/usb/core/hub.c +p' > /sys/kernel/debug/dynamic_debug/control
+echo 'func usb_set_configuration +pfl' > /sys/kernel/debug/dynamic_debug/control  # +function +line
+grep dwc3 /sys/kernel/debug/dynamic_debug/control | head
+# At boot / module load:
+#   dyndbg="module xhci_hcd +p"          (kernel command line)
+#   modprobe dwc3 dyndbg=+p
+```
+
+## Rate limiting
+
+Repeated messages are rate-limited (`printk_ratelimit`, `dev_err_ratelimited`), producing `callbacks suppressed`. To see all, temporarily relax `/proc/sys/kernel/printk_ratelimit` and `printk_ratelimit_burst`.
+
+## Early boot and crashes
+
+| Situation | Technique |
+|---|---|
+| Crash before console driver | `earlycon` (+ `keep_bootcon`) on the command line |
+| Messages lost after reboot | `pstore`/`ramoops` saves the log in reserved RAM; read from `/sys/fs/pstore` after reboot |
+| Need logs from a remote board | `netconsole=@/eth0,6666@192.168.1.10/` |
+| Very verbose boot | Increase `log_buf_len` |
+
+## Reading typical messages
+
+| Message | Meaning |
+|---|---|
+| `probe of 38100000.usb failed with error -110` | Driver probe failed (timeout) |
+| `deferred probe pending` | A device waited for a supplier until late boot |
+| `WARNING: CPU: 0 PID: 1 at drivers/... +0x.../0x...` | `WARN_ON` hit — a stack trace follows |
+| `BUG: kernel NULL pointer dereference` | Oops — see [Kernel Panic Debugging](/docs/linux-debugging/kernel-panic-debugging) |
+| `Out of memory: Killed process` | OOM killer |
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `dmesg: read kernel buffer failed: Operation not permitted` | `kernel.dmesg_restrict=1` — use sudo |
+| Start of boot log missing | Ring buffer too small — `log_buf_len=` or use journald |
+| `dev_dbg` messages never appear | Dynamic debug not enabled for that call site, or `CONFIG_DYNAMIC_DEBUG` off |

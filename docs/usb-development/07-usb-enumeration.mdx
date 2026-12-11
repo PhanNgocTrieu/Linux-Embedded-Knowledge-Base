@@ -1,0 +1,122 @@
+---
+title: USB Enumeration
+description: Step-by-step USB enumeration as performed by Linux — reset, default address, the first GET_DESCRIPTOR, SET_ADDRESS, full descriptor reads, configuration selection, driver binding and uevents — with the standard requests involved and how to diagnose enumeration failures.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe each step of enumeration and the standard request used.
+  - Decode a SETUP packet (bmRequestType, bRequest, wValue, wIndex, wLength).
+  - Map enumeration steps to Linux kernel functions and log messages.
+  - Diagnose typical enumeration errors (-71, -110, -32).
+related:
+  - usb-development/usb-descriptors
+  - usb-development/usb-hub
+  - usb-development/usb-core
+  - usb-development/usb-protocol
+  - usb-development/usb-debugging
+references:
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 9.1 "USB Device States", Ch. 9.4 "Standard Device Requests"
+  - 'Jan Axelson, USB Complete, 5th ed. — Ch. 4 "Enumeration: How the Host Learns about Devices"'
+  - drivers/usb/core/hub.c (hub_port_init) in the kernel source tree
+---
+
+## Overview
+
+**Enumeration** is the process by which the host discovers a newly attached device, assigns it an address, learns its capabilities from descriptors, selects a configuration and loads drivers. It uses **control transfers on endpoint 0** with standard requests. Most "USB doesn't work" problems on new hardware are enumeration failures, so knowing each step and its log signature is essential.
+
+## Control transfer recap
+
+A control transfer has up to three stages: **SETUP** (8-byte request), optional **DATA** (IN or OUT), **STATUS** (zero-length handshake in the opposite direction).
+
+| Field | Size | Meaning |
+|---|---|---|
+| `bmRequestType` | 1 | Bit 7 direction (1 = IN), bits 6..5 type (standard/class/vendor), bits 4..0 recipient (device/interface/endpoint/other) |
+| `bRequest` | 1 | Request code (`GET_DESCRIPTOR` = 6, `SET_ADDRESS` = 5, `SET_CONFIGURATION` = 9) |
+| `wValue` | 2 | Request-specific (descriptor type and index, address, configuration value) |
+| `wIndex` | 2 | Interface/endpoint number or language ID |
+| `wLength` | 2 | Bytes in the data stage |
+
+Example: `80 06 00 01 00 00 12 00` = IN, standard, device; GET_DESCRIPTOR; type DEVICE (1) index 0; wLength 18.
+
+## Enumeration sequence
+
+```mermaid
+sequenceDiagram
+  participant H as Host (hub driver + core)
+  participant D as Device
+  Note over H: port connect detected, debounce
+  H->>D: port reset (device now in Default state, address 0)
+  H->>D: GET_DESCRIPTOR(DEVICE), wLength 64, to address 0
+  D-->>H: first 8+ bytes: bMaxPacketSize0
+  H->>D: port reset again (old scheme only)
+  H->>D: SET_ADDRESS(n)
+  Note over D: Address state
+  H->>D: GET_DESCRIPTOR(DEVICE, 18 bytes) at address n
+  H->>D: GET_DESCRIPTOR(BOS) for USB 2.01+ / 3.x devices
+  H->>D: GET_DESCRIPTOR(CONFIGURATION, 9 bytes) → wTotalLength
+  H->>D: GET_DESCRIPTOR(CONFIGURATION, wTotalLength) → all interfaces/endpoints
+  H->>D: GET_DESCRIPTOR(STRING) language IDs, product, manufacturer, serial
+  H->>D: SET_CONFIGURATION(1)
+  Note over D: Configured state, interfaces active
+  H->>H: create usb_interface objects, match and probe drivers, send uevents
+```
+
+<Callout type="note">
+Linux uses the "new" initialization scheme by default (`old_scheme_first=N`): it requests 64 bytes of the device descriptor before `SET_ADDRESS`, like Windows, because some devices misbehave otherwise. For xHCI, the controller performs `SET_ADDRESS` itself through the Address Device command — the hub driver asks the HCD to do it.
+</Callout>
+
+## Linux implementation map
+
+| Step | Function (drivers/usb/core) |
+|---|---|
+| Port event, debounce | `hub_event()`, `hub_port_connect_change()`, `hub_port_debounce()` |
+| Allocate device | `usb_alloc_dev()` |
+| Reset, address, first descriptor | `hub_port_init()` → `hub_port_reset()`, `hub_set_address()` / HCD `address_device` |
+| Read descriptors | `usb_get_device_descriptor()`, `usb_get_configuration()` (config.c parses) |
+| Register device | `usb_new_device()` → `device_add()` |
+| Choose configuration | `usb_generic_driver_probe()` → `usb_choose_configuration()` → `usb_set_configuration()` |
+| Bind interface drivers | driver core → `usb_probe_interface()` → your `probe()` |
+
+## Configuration choice
+
+If a device has several configurations, Linux picks the first whose interfaces are not all vendor-specific (and prefers non-RNDIS for some cases), or follows a USB device driver's `choose_configuration` hook. You can change it at runtime:
+
+```bash
+cat /sys/bus/usb/devices/1-1/bConfigurationValue
+echo 2 | sudo tee /sys/bus/usb/devices/1-1/bConfigurationValue
+```
+
+## Watching enumeration
+
+```bash
+dmesg -w
+# usb 1-1: new high-speed USB device number 5 using xhci-hcd
+# usb 1-1: New USB device found, idVendor=1d6b, idProduct=0104, bcdDevice= 6.12
+# usb 1-1: New USB device strings: Mfr=1, Product=2, SerialNumber=3
+# usb 1-1: Product: HeadUnit
+# cdc_ncm 1-1:1.0: MAC-Address: 2a:...
+# cdc_ncm 1-1:1.0 usb0: register 'cdc_ncm' at usb-xhci-hcd.1.auto-1, CDC NCM (NO ZLP)
+
+udevadm monitor --kernel --property --subsystem-match=usb
+```
+
+Packet-level detail: `usbmon` + Wireshark shows each GET_DESCRIPTOR request and response — see [USB Debugging](/docs/usb-development/usb-debugging).
+
+## Diagnosing failures
+
+| Log | Error | Likely cause |
+|---|---|---|
+| `device descriptor read/64, error -71` | `-EPROTO` | Bit errors/CRC — signal integrity, PHY tuning, bad cable, device firmware crashing |
+| `device descriptor read/64, error -110` | `-ETIMEDOUT` | Device not answering EP0 (gadget not bound, firmware not ready) |
+| `device not accepting address 5, error -71` | `-EPROTO` | Same electrical issues, or device reset while addressing |
+| `config 1 has an invalid descriptor of length 0, skipping remainder` | — | Malformed descriptors from device firmware |
+| `unable to enumerate USB device` | — | All retries failed — the hub gives up on the port |
+| `can't set config #1, error -32` | `-EPIPE` (STALL) | Device rejected SET_CONFIGURATION |
+
+Strategies: try another cable/port/hub, force Full Speed to test signal integrity (e.g. through a USB 1.1 hub), check VBUS and PHY tuning on custom hardware, and apply quirks for broken devices:
+
+```bash
+# Kernel parameter: usbcore.quirks=VID:PID:flags  (e.g. 'k' = no LPM)
+echo '0bda:8153:k' | sudo tee /sys/module/usbcore/parameters/quirks
+```

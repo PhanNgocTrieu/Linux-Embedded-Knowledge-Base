@@ -1,0 +1,123 @@
+---
+title: systemd Architecture
+description: The architecture of systemd as PID 1 and as a suite — the manager, units and jobs, dependency and ordering engine, cgroup-based process tracking, socket and D-Bus activation, the companion daemons (journald, udevd, logind, networkd, resolved), and the system vs user managers.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe the internal model of systemd — units, jobs, transactions and the dependency graph.
+  - Explain how systemd uses cgroups to track and control services.
+  - Understand activation mechanisms (socket, D-Bus, path, timer, device).
+  - Map the companion daemons and their responsibilities.
+related:
+  - linux-fundamentals/systemd
+  - linux-system-services/systemd-units
+  - linux-system-services/service-management
+  - linux-system-services/target-management
+  - linux-system-services/journal
+references:
+  - systemd(1) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd.html
+  - Lennart Poettering, "Rethinking PID 1" — https://0pointer.de/blog/projects/systemd.html
+  - systemd.unit(5) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html
+  - Linux kernel documentation, "Control Group v2" — https://docs.kernel.org/admin-guide/cgroup-v2.html
+---
+
+## Overview
+
+[systemd](/docs/linux-fundamentals/systemd) was introduced in Module 01 from a user's perspective. This module looks at the **system services layer** in depth — systemd, the journal, D-Bus and udev — the plumbing every embedded product with a non-trivial user space relies on. This page describes how systemd is built internally.
+
+## Components
+
+```mermaid
+flowchart TB
+  subgraph PID1["systemd (PID 1) — the manager"]
+    UL["Unit loader<br/>(unit files, generators, drop-ins)"]
+    JE["Job engine<br/>(transactions, ordering)"]
+    CG["cgroup manager"]
+    ACT["Activation:<br/>sockets, D-Bus, paths, timers, devices"]
+    API["D-Bus API org.freedesktop.systemd1<br/>(private socket + system bus)"]
+  end
+  CTL["systemctl / busctl"] --> API
+  subgraph Daemons["Companion daemons"]
+    J["systemd-journald"]
+    U["systemd-udevd"]
+    L["systemd-logind"]
+    N["systemd-networkd / resolved / timesyncd"]
+  end
+  PID1 --> Daemons
+  UM["systemd --user (per-user managers)"]
+  PID1 --> UM
+  CG --> K["Kernel: cgroup v2, namespaces, seccomp"]
+```
+
+## Units and jobs
+
+- A **unit** is an object systemd manages: `.service`, `.socket`, `.target`, `.mount`, `.device`, `.timer`, `.path`, `.slice`, `.scope`, `.swap`, `.automount`. See [systemd Units](/docs/linux-system-services/systemd-units).
+- A **job** is a requested state change of a unit (`start`, `stop`, `restart`, `reload`, `verify-active`).
+- Requesting a job creates a **transaction**: systemd adds jobs for all **requirement** dependencies (`Requires=`, `Wants=`), checks for conflicts, orders them by `After=`/`Before=`, and executes them in parallel where ordering allows.
+
+```mermaid
+flowchart LR
+  REQ["systemctl start app.service"] --> TX["Transaction"]
+  TX --> J1["start network-online.target"]
+  TX --> J2["start dbus.socket"]
+  TX --> J3["start app.service"]
+  J1 -- "After=" --> J3
+  J2 -- "After=" --> J3
+```
+
+**Requirement** (what must also be started) and **ordering** (in which sequence) are deliberately separate: `Wants=b` without `After=b` starts both in parallel.
+
+## Process tracking with cgroups
+
+Every service runs in its own **cgroup** under a **slice** (`system.slice/app.service`). This gives systemd:
+- Reliable tracking of all processes of a service, even after double-forks.
+- Clean stop: all processes in the cgroup are killed (`KillMode=`).
+- Resource control: `CPUWeight=`, `MemoryMax=`, `IOWeight=`, `TasksMax=` map to cgroup v2 controllers.
+
+```bash
+systemd-cgls                  # cgroup tree with processes
+systemd-cgtop                 # live resource usage per cgroup
+cat /proc/self/cgroup         # 0::/user.slice/user-1000.slice/session-2.scope
+```
+
+## Activation mechanisms
+
+| Mechanism | Trigger | Example |
+|---|---|---|
+| Socket | Connection/datagram on a socket systemd holds | sshd, D-Bus, journald's own sockets |
+| D-Bus | Message to an unowned bus name (`BusName=` + D-Bus service file `SystemdService=`) | Services started on first method call |
+| Device | udev tags a device `TAG+="systemd"`, `ENV{SYSTEMD_WANTS}` | Start a USB manager helper when a UDC appears |
+| Path | File appears/changes (inotify) | Process files dropped into a spool directory |
+| Timer | Calendar or monotonic time | Periodic log upload |
+
+Socket activation also enables **parallel boot**: all sockets are created first, so clients can connect before the server is ready — the kernel queues the connections.
+
+## Boot as a transaction
+
+At boot, systemd starts `default.target` (usually `multi-user.target` or `graphical.target`), which pulls in everything else through dependencies — see [Target Management](/docs/linux-system-services/target-management).
+
+```bash
+systemd-analyze                          # time in kernel, initrd, userspace
+systemd-analyze critical-chain app.service
+systemd-analyze plot > boot.svg
+systemd-analyze dot 'app.service' | dot -Tsvg > deps.svg
+```
+
+## System and user managers
+
+`systemd --user` instances manage per-user services (`~/.config/systemd/user/`), started by `user@UID.service` when a user logs in (or always with `loginctl enable-linger`). Embedded HMIs sometimes run the UI stack as a user service with lingering enabled.
+
+## Embedded considerations
+
+- Size: systemd plus libraries is several MB; Buildroot/Yocto let you disable components (`networkd`, `resolved`, `homed`, ...).
+- Boot time: systemd's parallelism plus `systemd-analyze` make boot optimization systematic.
+- Watchdog: `RuntimeWatchdogSec=` in `system.conf` feeds the hardware watchdog; services can use `WatchdogSec=` with `sd_notify("WATCHDOG=1")`.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `Job for x.service failed because of unavailable resources or another system error` | Dependency failed or ExecStart path invalid — `systemctl status`, `journalctl -xeu` |
+| Ordering cycle warnings at boot (`Found ordering cycle`) | Conflicting `After=`/`Before=` — systemd breaks the cycle by dropping a job |
+| Service processes survive stop | `KillMode=none`/`process` or processes escaped to another cgroup |

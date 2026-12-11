@@ -1,0 +1,147 @@
+---
+title: Memory Mapping
+description: mmap() in depth — file-backed and anonymous, private and shared mappings, demand paging and page faults, msync, madvise, mapping device memory, and the process memory map.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Distinguish the four kinds of mappings (file/anonymous × private/shared).
+  - Explain how page faults populate a mapping lazily.
+  - Use mmap for file I/O, shared memory and device register access.
+  - Read /proc/PID/maps and smaps to understand a process's memory.
+related:
+  - linux-system-programming/shared-memory
+  - linux-kernel/virtual-memory
+  - linux-kernel/memory-management
+  - linux-device-driver/character-device-driver
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 49 "Memory Mappings", Ch. 50 "Virtual Memory Operations"
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 14.8 "Memory-Mapped I/O"
+  - mmap(2), madvise(2) — https://man7.org/linux/man-pages/man2/mmap.2.html
+  - mm/mmap.c and mm/memory.c in the kernel source tree
+---
+
+## Overview
+
+`mmap()` asks the kernel to create a new region (a **VMA**, virtual memory area) in the process's address space and to back it with a file, with anonymous zero-filled memory, or with device memory provided by a driver. Instead of `read()`ing data into a buffer, the program accesses memory directly; the kernel loads pages on demand.
+
+## The four kinds of mappings
+
+| | **Private** (`MAP_PRIVATE`) | **Shared** (`MAP_SHARED`) |
+|---|---|---|
+| **File-backed** | Program code and read-only data (`.text`, shared libraries); writes are copy-on-write, never reach the file | Memory-mapped file I/O; writes update the page cache and eventually the file; IPC between processes mapping the same file |
+| **Anonymous** | `malloc()` for large blocks (>128 KiB by default), thread stacks | Shared memory between parent and child after `fork()` |
+
+## Architecture: demand paging
+
+```mermaid
+sequenceDiagram
+  participant P as Process
+  participant MMU as MMU
+  participant K as Kernel (page fault handler)
+  participant PC as Page cache / driver
+  P->>K: mmap(NULL, 1 MiB, PROT_READ, MAP_SHARED, fd, 0)
+  K-->>P: address A (VMA created, no pages yet)
+  P->>MMU: load from A+8192
+  MMU->>K: page fault (no PTE)
+  K->>K: find VMA, check permissions
+  K->>PC: get page for file offset 8192 (read from storage if needed)
+  K->>MMU: install PTE → physical page
+  K-->>P: retry instruction, succeeds
+  Note over P,K: Later accesses to the same page: no fault
+```
+
+- `mmap()` itself is cheap: it only creates the VMA.
+- The first access to each page triggers a **page fault**; the kernel then allocates (anonymous), reads from the page cache (file) or calls the driver's `fault` / `mmap` handler (device).
+- Access outside the VMA → `SIGSEGV`. Access beyond the end of the file within the VMA → `SIGBUS`.
+
+## Implementation: process a large file through mmap
+
+```c title="count_lines_mmap.c"
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(int argc, char **argv)
+{
+	if (argc < 2) return 2;
+	int fd = open(argv[1], O_RDONLY | O_CLOEXEC);
+	struct stat st;
+	if (fd < 0 || fstat(fd, &st) < 0) { perror(argv[1]); return 1; }
+	if (st.st_size == 0) { puts("0"); return 0; }     /* mmap of length 0 fails */
+
+	const char *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (p == MAP_FAILED) { perror("mmap"); return 1; }
+	close(fd);                                         /* mapping keeps the file referenced */
+
+	madvise((void *)p, st.st_size, MADV_SEQUENTIAL);   /* hint: aggressive read-ahead */
+	long lines = 0;
+	for (off_t i = 0; i < st.st_size; i++)
+		lines += p[i] == '\n';
+	munmap((void *)p, st.st_size);
+	printf("%ld\n", lines);
+	return 0;
+}
+```
+
+For writable shared file mappings call `msync(addr, len, MS_SYNC)` to flush dirty pages to storage (the equivalent of `fsync` for the mapped range).
+
+## Mapping device memory
+
+Drivers can implement the `mmap` file operation to expose hardware buffers or registers. From user space it looks the same:
+
+```c title="Access a video frame buffer exposed by a driver"
+int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+size_t len = 1920 * 1080 * 4;
+uint32_t *fb = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+fb[100 * 1920 + 200] = 0x00ff0000;     /* set one pixel red (XRGB8888) */
+```
+
+<Callout type="warning">
+Mapping `/dev/mem` to poke SoC registers from user space works for quick experiments but bypasses the kernel's ownership of hardware, is blocked by `CONFIG_STRICT_DEVMEM` for most RAM/IO regions, and is unacceptable in products. Use a proper driver, **UIO** (`/dev/uioN`) or **VFIO**.
+</Callout>
+
+## Useful flags and calls
+
+| Flag / call | Purpose |
+|---|---|
+| `MAP_FIXED_NOREPLACE` | Map at a specific address without clobbering existing mappings |
+| `MAP_POPULATE` | Pre-fault all pages now (avoid later page faults on RT paths) |
+| `MAP_LOCKED` / `mlock()` | Keep pages resident (no swap/eviction) |
+| `MAP_HUGETLB` | Use huge pages (fewer TLB misses) |
+| `mprotect()` | Change permissions (e.g. guard pages, JIT) |
+| `madvise(MADV_DONTNEED)` | Drop pages (anonymous: next access gets zeros) |
+| `mremap()` | Grow/shrink/move a mapping |
+
+## Inspecting mappings
+
+```console
+$ cat /proc/self/maps | head -5
+aaaab3c40000-aaaab3c48000 r-xp 00000000 b3:02 1311  /usr/bin/cat        ← code (file, private)
+aaaab3c58000-aaaab3c59000 rw-p 00008000 b3:02 1311  /usr/bin/cat        ← data (COW)
+aaaac6a21000-aaaac6a42000 rw-p 00000000 00:00 0     [heap]
+ffff8c9b0000-ffff8cb40000 r-xp 00000000 b3:02 2043  /usr/lib/libc.so.6
+ffffd3e10000-ffffd3e31000 rw-p 00000000 00:00 0     [stack]
+```
+
+Columns: address range, permissions (`p` private / `s` shared), file offset, device, inode, path.
+
+```bash
+pmap -x PID                          # summary with RSS per mapping
+grep -E 'Rss|Pss|Swap' /proc/PID/smaps_rollup   # total resident / proportional memory
+cat /proc/PID/status | grep -E 'VmRSS|VmSize|VmLck'
+```
+
+**RSS** counts shared pages fully in each process; **PSS** divides shared pages among sharers — better for "how much memory does my product use".
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `SIGBUS` on access | File truncated after mapping, or device memory not accessible |
+| `EINVAL` from mmap | Offset not page-aligned, length 0, or incompatible flags |
+| `EACCES` | `PROT_WRITE` + `MAP_SHARED` on an fd opened read-only |
+| Random latency spikes in RT thread | Page faults on first touch — use `MAP_POPULATE` and `mlockall()` |
+| Writes to mapped file lost after power cut | Missing `msync(MS_SYNC)` |

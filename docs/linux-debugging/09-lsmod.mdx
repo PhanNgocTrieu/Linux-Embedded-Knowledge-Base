@@ -1,0 +1,79 @@
+---
+title: lsmod
+description: Listing loaded kernel modules with lsmod — reading the size and used-by columns, the /proc/modules and /sys/module sources, module state and taint flags, and quick checks that a driver is loaded and bound.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Interpret lsmod output and its data sources.
+  - Inspect module parameters, holders and sections in /sys/module.
+  - Distinguish loaded modules from built-in drivers and bound devices.
+related:
+  - linux-debugging/modprobe
+  - linux-debugging/rmmod
+  - linux-debugging/insmod
+  - linux-debugging/sysfs
+references:
+  - lsmod(8) manual page (kmod) — https://man7.org/linux/man-pages/man8/lsmod.8.html
+  - Linux kernel documentation, "Tainted kernels" — https://docs.kernel.org/admin-guide/tainted-kernels.html
+---
+
+## Overview
+
+`lsmod` prints the modules currently loaded, formatted from `/proc/modules`. It answers "is the module loaded?" — but remember that **loaded ≠ bound**: a driver module may be loaded without handling any device, and many drivers are built into the kernel and never appear in lsmod.
+
+## Output
+
+```bash
+lsmod | head
+# Module                  Size  Used by
+# usb_f_ncm              32768  2
+# u_ether                24576  1 usb_f_ncm
+# libcomposite           81920  14 usb_f_ncm
+# dwc3                  184320  0
+```
+
+| Column | Meaning |
+|---|---|
+| Module | Module name (dashes become underscores) |
+| Size | Memory used by the module's code and data |
+| Used by | Reference count, then dependent modules |
+
+```mermaid
+flowchart LR
+  P["/proc/modules<br/>name size refcnt deps state address"] --> L["lsmod"]
+  S["/sys/module/NAME/<br/>parameters, holders, refcnt,<br/>sections, initstate, taint"] --> X["manual inspection"]
+```
+
+## /sys/module
+
+```bash
+ls /sys/module/usb_f_ncm/
+cat /sys/module/usb_f_ncm/initstate     # live / coming / going
+cat /sys/module/usb_f_ncm/refcnt
+ls /sys/module/usb_f_ncm/holders/
+cat /sys/module/usb_f_ncm/taint         # e.g. O for out-of-tree
+ls /sys/module/usbcore/parameters/      # also exists for built-ins with parameters
+```
+
+Built-in drivers appear in `/sys/module` only if they have parameters or a `version`; check `/lib/modules/$(uname -r)/modules.builtin` for the full list.
+
+## Is the driver loaded and bound?
+
+```bash
+lsmod | grep -w cdc_ncm                                  # loaded as module?
+grep -w cdc_ncm /lib/modules/$(uname -r)/modules.builtin # or built in?
+ls /sys/bus/usb/drivers/cdc_ncm/                         # bound devices appear as symlinks
+```
+
+## Taint flags
+
+`cat /proc/sys/kernel/tainted` (bitmask) or `/sys/module/*/taint` shows why the kernel is "tainted": `P` proprietary module, `O` out-of-tree, `E` unsigned, `W` warning occurred, `D` oops occurred. Oops reports print these flags; maintainers may ask you to reproduce without proprietary modules.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Module missing in lsmod but driver works | Built-in driver |
+| Module listed but device not handled | Not bound — check `/sys/bus/.../drivers/NAME` |
+| Dash vs underscore confusion | `lsmod` shows `usb_f_ncm`; file is `usb_f_ncm.ko`; modprobe accepts both |

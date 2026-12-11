@@ -1,0 +1,172 @@
+---
+title: fork() and exec()
+description: The two-step Unix process model in depth — what fork() duplicates, what execve() replaces and keeps, the loader and ELF startup, and the classic patterns built on them.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - State precisely what is inherited, shared or reset by fork() and by execve().
+  - Explain how execve() loads an ELF binary and its dynamic loader.
+  - Implement redirection and pipelines with fork, dup2 and exec.
+  - Avoid the classic pitfalls (threads + fork, stdio buffers, fd leaks).
+related:
+  - linux-system-programming/process-creation
+  - linux-system-programming/pipes
+  - linux-fundamentals/command-line
+  - linux-fundamentals/file-descriptors
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 24 "Process Creation", Ch. 27 "Program Execution"
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 8.3 "fork Function", Ch. 8.10 "exec Functions"
+  - execve(2) — https://man7.org/linux/man-pages/man2/execve.2.html
+  - fs/exec.c and fs/binfmt_elf.c in the kernel source tree
+---
+
+## Overview
+
+- `fork()` creates a **new process** that is an almost exact copy of the caller.
+- `execve()` **replaces the program** running in the current process with a new one, keeping the same PID.
+
+Combined, they let the parent prepare the child's environment (file descriptors, working directory, credentials, signal masks) *between* the two calls, using ordinary system calls — the reason Unix shells are so simple.
+
+## What fork() does
+
+```mermaid
+flowchart LR
+  subgraph Before["Parent (PID 100)"]
+    PM["memory (pages)"]
+    PF["fd table: 0,1,2,3"]
+  end
+  Before -->|"fork()"| After
+  subgraph After["After fork"]
+    direction TB
+    subgraph P["Parent PID 100<br/>fork() returns 200"]
+      PM2["page tables → shared pages (read-only, COW)"]
+      PF2["fd table copy"]
+    end
+    subgraph C["Child PID 200<br/>fork() returns 0"]
+      CM2["page tables → same pages (COW)"]
+      CF2["fd table copy<br/>(same open file descriptions)"]
+    end
+  end
+```
+
+| Inherited by the child | Not inherited / reset |
+|---|---|
+| Memory contents (copy-on-write) | PID, parent PID |
+| Open file descriptors (sharing offsets) | Pending signals, timers (`alarm`, POSIX timers) |
+| Signal dispositions and mask | Record locks (`fcntl` locks) |
+| Credentials, cwd, umask, rlimits, environment | Memory locks (`mlock`) |
+| Scheduling policy, CPU affinity, cgroup, namespaces | Only the **calling thread** is duplicated |
+
+## What execve() does
+
+`execve(path, argv, envp)`:
+
+1. Opens the file and checks execute permission.
+2. Reads the header and finds a **binfmt handler**: ELF (`fs/binfmt_elf.c`), scripts with `#!` (`binfmt_script`), or registered `binfmt_misc` formats (e.g. QEMU user emulation for cross-arch binaries).
+3. Discards the old address space and builds a new one: maps the ELF segments, sets up the stack with `argv`, `envp` and the **auxiliary vector** (`AT_PHDR`, `AT_ENTRY`, `AT_RANDOM`, `AT_SYSINFO_EHDR` for the vDSO).
+4. If the ELF has a `PT_INTERP` segment (dynamically linked), maps the **dynamic loader** (`/lib/ld-linux-aarch64.so.1`) and starts *it* instead; the loader maps shared libraries, applies relocations, and jumps to `_start` → `__libc_start_main` → `main()`.
+
+| Kept across exec | Reset across exec |
+|---|---|
+| PID, PPID, credentials (unless setuid bit) | Memory, code, heap, stack |
+| Open fds **without** `FD_CLOEXEC` | fds **with** `FD_CLOEXEC` are closed |
+| cwd, umask, rlimits, signal mask, pending signals | Caught signal handlers → reset to default (ignored stay ignored) |
+| Scheduling settings, cgroup | All other threads are destroyed |
+
+```mermaid
+sequenceDiagram
+  participant Sh as Shell (child after fork)
+  participant K as Kernel execve
+  participant LD as ld-linux (dynamic loader)
+  participant App as app main()
+  Sh->>K: execve("/usr/bin/app", argv, envp)
+  K->>K: binfmt_elf: parse headers, map PT_LOAD segments
+  K->>K: map vDSO, build stack (argc, argv, envp, auxv)
+  K->>LD: start at loader entry (PT_INTERP)
+  LD->>LD: map libc.so, libusb.so... relocate, run constructors
+  LD->>App: jump to _start → __libc_start_main → main()
+```
+
+## Implementation: redirection and a two-command pipeline
+
+```c title="pipeline.c — equivalent of: dmesg | grep usb > usb.log"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void die(const char *m) { perror(m); exit(1); }
+
+int main(void)
+{
+	int p[2];
+	if (pipe2(p, O_CLOEXEC) < 0) die("pipe2");
+
+	pid_t a = fork();
+	if (a < 0) die("fork");
+	if (a == 0) {                              /* writer: dmesg */
+		dup2(p[1], STDOUT_FILENO);             /* dup2 clears CLOEXEC on the new fd */
+		execlp("dmesg", "dmesg", (char *)NULL);
+		_exit(127);
+	}
+
+	pid_t b = fork();
+	if (b < 0) die("fork");
+	if (b == 0) {                              /* reader: grep > file */
+		int out = open("usb.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		if (out < 0) _exit(126);
+		dup2(p[0], STDIN_FILENO);
+		dup2(out, STDOUT_FILENO);
+		execlp("grep", "grep", "-i", "usb", (char *)NULL);
+		_exit(127);
+	}
+
+	close(p[0]);                               /* parent must close both ends, */
+	close(p[1]);                               /* otherwise grep never sees EOF */
+	int st;
+	waitpid(a, &st, 0);
+	waitpid(b, &st, 0);
+	return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+```
+
+**Execution sequence:** the parent creates a pipe, forks two children, each child rewires fds 0/1 with `dup2()` and execs its program. The original pipe fds are `O_CLOEXEC`, so they disappear at exec; only the `dup2`'d copies remain. The parent closes its copies so that when `dmesg` exits, the last write end closes and `grep` sees end-of-file.
+
+## The exec family
+
+| Function | Path search (`PATH`) | Args as | Env |
+|---|---|---|---|
+| `execl` | no | list | inherited |
+| `execlp` | yes | list | inherited |
+| `execle` | no | list | explicit |
+| `execv` | no | array | inherited |
+| `execvp` | yes | array | inherited |
+| `execve` | no | array | explicit (the real syscall) |
+| `fexecve`/`execveat` | — | array | explicit; exec by fd |
+
+## Pitfalls
+
+- **fork() in a multithreaded program** — only the calling thread exists in the child, but mutexes held by other threads stay locked forever. Between `fork()` and `exec()` call only *async-signal-safe* functions (no `malloc`, no `printf`).
+- **Duplicated output** — unflushed stdio buffers are copied; `fflush(NULL)` before `fork()`, use `_exit()` in children.
+- **Descriptor leaks** — open everything with `O_CLOEXEC`.
+- **Exec failure** — always handle the return of `exec*()`; exit with 127 (not found) / 126 (not executable) like shells do.
+
+## Testing
+
+```bash
+gcc -Wall pipeline.c -o pipeline && ./pipeline && wc -l usb.log
+strace -f -e trace=pipe2,clone,dup3,execve,wait4 ./pipeline
+readelf -l /usr/bin/ls | grep -A1 INTERP     # dynamic loader requested by a binary
+LD_DEBUG=libs /usr/bin/true 2>&1 | head      # watch the loader resolve libraries
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `exec format error` (ENOEXEC) | Binary for another architecture (x86 binary on Arm board) or missing `#!` |
+| `No such file or directory` for a file that exists | The **dynamic loader** in `PT_INTERP` is missing (e.g. glibc binary on a musl rootfs) |
+| Pipeline hangs forever | A process still holds the pipe's write end open |

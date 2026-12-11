@@ -1,0 +1,106 @@
+---
+title: lsusb
+description: Inspecting USB devices with lsusb — listing devices and topology, verbose descriptor dumps, filtering by bus/device or VID:PID, interpreting speeds, classes and drivers, and how lsusb relates to sysfs and usbfs.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - List USB devices and their topology with drivers and speeds.
+  - Dump and interpret descriptors with lsusb -v.
+  - Filter output by VID:PID or bus/device number.
+  - Understand where lsusb gets its information.
+related:
+  - linux-debugging/usb-devices
+  - linux-debugging/usb-debugging
+  - usb-development/usb-descriptors
+  - usb-development/usb-hub
+references:
+  - lsusb(8) manual page (usbutils) — https://man7.org/linux/man-pages/man8/lsusb.8.html
+  - usbutils project — https://github.com/gregkh/usbutils
+  - Linux USB ID repository — http://www.linux-usb.org/usb-ids.html
+---
+
+## Overview
+
+`lsusb` (from **usbutils**) lists USB buses and devices. It reads sysfs and usbfs (`/dev/bus/usb`) and resolves vendor/product names from the `usb.ids` database. It is the quickest answer to "does the kernel see my device, at what speed, with which driver?".
+
+## Where data comes from
+
+```mermaid
+flowchart LR
+  LS["lsusb"] --> SYS["/sys/bus/usb/devices/*<br/>(idVendor, speed, driver links)"]
+  LS --> FS["/dev/bus/usb/BBB/DDD<br/>(raw descriptors, needs root for some)"]
+  LS --> IDS["usb.ids / hwdb<br/>(names)"]
+```
+
+## Basic listing
+
+```bash
+lsusb
+# Bus 002 Device 001: ID 1d6b:0003 Linux Foundation 3.0 root hub
+# Bus 001 Device 004: ID 0bda:8153 Realtek Semiconductor Corp. RTL8153 Gigabit Ethernet Adapter
+# Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub
+lsusb -d 0bda:8153          # filter by VID:PID
+lsusb -s 001:004            # filter by bus:device
+```
+
+`Device` numbers are assigned by software and increase on every (re)enumeration — a device that keeps getting new numbers is disconnecting/reconnecting.
+
+## Topology tree
+
+```bash
+lsusb -t
+# /:  Bus 001.Port 001: Dev 001, Class=root_hub, Driver=xhci-hcd/1p, 480M
+#     |__ Port 001: Dev 002, If 0, Class=Hub, Driver=hub/4p, 480M
+#         |__ Port 002: Dev 004, If 0, Class=Vendor Specific Class, Driver=r8152, 480M
+#         |__ Port 003: Dev 005, If 0, Class=Human Interface Device, Driver=usbhid, 12M
+lsusb -tv                    # adds VID:PID and names
+```
+
+| Speed column | Meaning |
+|---|---|
+| `1.5M` | Low Speed |
+| `12M` | Full Speed |
+| `480M` | High Speed |
+| `5000M` / `10000M` / `20000M` | SuperSpeed / SuperSpeed+ (Gen 2, Gen 2x2) |
+
+`Driver=` per interface shows what bound; empty means no driver.
+
+## Descriptor dump
+
+```bash
+sudo lsusb -v -d 0bda:8153 | less
+```
+
+Key places to look:
+
+| Section | Check |
+|---|---|
+| Device Descriptor | `bcdUSB`, `bDeviceClass`, `bMaxPacketSize0`, `idVendor/idProduct`, `bNumConfigurations` |
+| Configuration Descriptor | `MaxPower`, `bmAttributes` (Self Powered, Remote Wakeup) |
+| Interface Descriptor | Class/SubClass/Protocol per interface and altsetting |
+| Endpoint Descriptor | Address (IN/OUT), Transfer Type, `wMaxPacketSize`, `bInterval` |
+| Binary Object Store | LPM, SuperSpeed capabilities |
+| Device Status | Self/bus powered, remote wakeup enabled |
+
+Without root, some fields (strings, device status) may read `can't get device qualifier` or be missing.
+
+## Practical checks
+
+```bash
+# Is my USB 3 device running at USB 3?
+lsusb -t | grep -B1 -A0 r8152
+# Which driver handles each interface of a composite device?
+lsusb -t -s 001:004 2>/dev/null || lsusb -t
+# Raw descriptor bytes (alternative to -v)
+xxd /sys/bus/usb/devices/1-1.2/descriptors | head
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Device not listed | Not enumerated — check dmesg, power, cable, controller role |
+| Listed at `480M` but should be SuperSpeed | USB 2-only cable/port, lane/mux problem, device fallback |
+| Names show as blank or "Device" | Outdated `usb.ids` — `update-usbids` or hwdb update |
+| `lsusb: command not found` on target | Install usbutils (BusyBox has a minimal `lsusb` applet with fewer options) |

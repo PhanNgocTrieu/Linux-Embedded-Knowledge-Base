@@ -1,0 +1,104 @@
+---
+title: trace-cmd
+description: Driving ftrace with trace-cmd — recording and reporting traces, selecting events and function filters, recording on embedded targets and analyzing on a host, listen/agent mode over the network, KernelShark visualization, and trace-cmd recipes for USB and scheduling analysis.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Record ftrace data with trace-cmd instead of manual tracefs writes.
+  - Report and filter recorded traces.
+  - Capture traces on a target and analyze them on a host or in KernelShark.
+  - Apply trace-cmd to USB and latency investigations.
+related:
+  - linux-debugging/ftrace
+  - linux-debugging/perf
+  - linux-debugging/usb-debugging
+  - linux-debugging/performance-analysis
+references:
+  - trace-cmd(1) manual page — https://www.trace-cmd.org/Documentation/trace-cmd/trace-cmd.1.html
+  - trace-cmd-record(1) and trace-cmd-report(1) — https://www.trace-cmd.org/
+  - KernelShark documentation — https://kernelshark.org/
+---
+
+## Overview
+
+`trace-cmd` is the command-line front end to [ftrace](/docs/linux-debugging/ftrace). It configures tracefs, reads the per-CPU **binary** buffers efficiently into a `trace.dat` file, and restores tracefs afterwards. The file can be analyzed later — on the device or on a workstation — with `trace-cmd report` or graphically with **KernelShark**.
+
+## Workflow
+
+```mermaid
+flowchart LR
+  R["trace-cmd record<br/>-e events -p tracer -l filters<br/>(on target)"] --> F["trace.dat<br/>(binary, per-CPU + metadata)"]
+  F --> REP["trace-cmd report<br/>(text, filters)"]
+  F --> KS["KernelShark<br/>(timeline GUI)"]
+  F --> PY["libtraceevent / Python<br/>scripts"]
+```
+
+## Recording
+
+```bash
+sudo trace-cmd list -e | grep -E 'dwc3|xhci|typec'          # available events
+sudo trace-cmd record -e dwc3 -e gadget -e typec sleep 20     # events while plugging a cable
+sudo trace-cmd record -p function_graph -l 'dwc3_*' -l 'usb_gadget_*' -- ./reproduce.sh
+sudo trace-cmd record -e sched_switch -e sched_wakeup -P "$(pidof usb-manager)"
+sudo trace-cmd record -e irq -e 'xhci-hcd:*' -b 20000 -o usb.dat     # bigger buffer, named file
+```
+
+Useful options: `-e` events, `-p` plugin/tracer, `-l` function filter, `-g` graph function, `-P` pid, `-F` follow the command's children only, `-b` buffer size (KB per CPU), `-o` output, `-M` CPU mask.
+
+## Reporting
+
+```bash
+trace-cmd report | head -40
+trace-cmd report -F 'dwc3_ctrl_req'                     # only one event
+trace-cmd report -F 'sched_switch: prev_comm == "usb-manager"'
+trace-cmd report --cpu 0
+trace-cmd report -l                                      # latency format (irqs-off, preempt flags)
+trace-cmd stat                                           # current tracefs state
+sudo trace-cmd reset                                     # restore defaults, free buffers
+```
+
+## Target → host analysis
+
+Record on a small target, analyze elsewhere:
+
+```bash
+# target
+trace-cmd record -e dwc3 -o /tmp/dwc3.dat sleep 15
+scp /tmp/dwc3.dat host:
+# host (needs no access to the target kernel; metadata is in the file)
+trace-cmd report dwc3.dat | less
+kernelshark dwc3.dat
+```
+
+Network mode, when the target has little storage:
+
+```bash
+host$   trace-cmd listen -p 12345 -D
+target$ trace-cmd record -N host:12345 -e xhci-hcd sleep 10
+```
+
+## Recipes
+
+```bash
+# Gadget enumeration problems: control requests, EP0 state, connect/disconnect
+sudo trace-cmd record -e dwc3:dwc3_ctrl_req -e dwc3:dwc3_ep0 -e dwc3:dwc3_event -e gadget sleep 30
+
+# Role switching: Type-C + role switch + controller
+sudo trace-cmd record -e typec -e 'tcpm*' -e dwc3 -p function -l 'usb_role_switch_*' -l '__dwc3_set_mode' sleep 30
+
+# Why is my thread late? scheduling around one process
+sudo trace-cmd record -e sched -P "$(pidof hmi)" sleep 5
+trace-cmd report | grep -E 'sched_switch|sched_wakeup' | head
+```
+
+Event names differ between kernels and SoCs — always check `trace-cmd list -e` on the target first.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `trace-cmd: No such file or directory opening tracefs` | tracefs not mounted / ftrace disabled in kernel config |
+| `CPU N: lost events` in report | Increase `-b`, reduce events, record to faster storage |
+| Empty report | Wrong event names; reproduce happened outside the recording window |
+| Report on host shows unknown events | Use a trace-cmd version recent enough for the file format |

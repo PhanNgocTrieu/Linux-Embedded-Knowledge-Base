@@ -1,0 +1,128 @@
+---
+title: USB NCM
+description: CDC Network Control Model in depth — NTB aggregation (NTH, NDP, datagrams), NTB parameter negotiation, 16- vs 32-bit formats, the cdc_ncm host driver and f_ncm gadget, Windows/macOS/Linux interoperability, tuning for throughput, and NCM in automotive phone-connectivity products.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain NCM's Transfer Block format and why aggregation improves throughput.
+  - Follow the NTB parameter negotiation between host and device.
+  - Configure an NCM gadget that works with Linux, macOS and Windows hosts.
+  - Tune and debug NCM performance and interoperability.
+related:
+  - usb-development/usb-cdc
+  - usb-development/usb-ecm
+  - usb-development/usb-gadget
+  - usb-development/usb-manager-architecture
+  - embedded-linux/networking
+references:
+  - USB-IF, Universal Serial Bus Communications Class Subclass Specification for Network Control Model Devices, Revision 1.0 (Errata 1)
+  - drivers/net/usb/cdc_ncm.c and drivers/usb/gadget/function/f_ncm.c in the kernel source tree
+  - Microsoft, "USB NCM class driver (UsbNcm.sys)" documentation — https://learn.microsoft.com/windows-hardware/drivers/network/usb-ncm-driver
+---
+
+## Overview
+
+**NCM** (Network Control Model, 2010) carries Ethernet frames over USB like ECM, but **packs many frames into one USB transfer** called an NTB (NCM Transfer Block). Fewer, larger transfers mean far fewer interrupts and much higher throughput, especially at High Speed and SuperSpeed. NCM is supported by Linux, macOS, Windows 10 (2004+) and Windows 11 in-box, and is the modern default for "Ethernet over USB" gadgets — including phone-to-car-head-unit connections where the head unit (as gadget or host) exchanges IP traffic with a phone.
+
+## NTB format
+
+```mermaid
+flowchart LR
+  subgraph NTB["One NTB (single bulk transfer, e.g. 16 KiB)"]
+    NTH["NTH16<br/>signature NCMH,<br/>sequence, block length,<br/>NDP index"] --> D1["Datagram 1<br/>(Ethernet frame)"]
+    D1 --> D2["Datagram 2"]
+    D2 --> D3["Datagram 3"]
+    D3 --> NDP["NDP16<br/>signature NCM0,<br/>(index, length) pairs ...,<br/>0, 0 terminator"]
+  end
+```
+
+| Part | Purpose |
+|---|---|
+| **NTH** (Transfer Header) | Signature, header length, sequence number, total block length, offset of first NDP |
+| **NDP** (Datagram Pointer table) | List of (offset, length) for each datagram; may chain to another NDP |
+| **Datagrams** | Ethernet frames, aligned according to negotiated `wNdpOutAlignment`/divisor/remainder |
+
+16-bit (`NTH16`/`NDP16`, blocks ≤ 64 KiB) and 32-bit (`NTH32`/`NDP32`) formats exist; most implementations use 16-bit.
+
+## Negotiation
+
+```mermaid
+sequenceDiagram
+  participant H as Host (cdc_ncm)
+  participant D as Device (f_ncm)
+  H->>D: GET_NTB_PARAMETERS
+  D-->>H: formats supported, dwNtbInMaxSize, dwNtbOutMaxSize, alignments, max datagrams
+  H->>D: SET_NTB_INPUT_SIZE (IN block size host will accept)
+  opt
+    H->>D: SET_NTB_FORMAT (16 or 32 bit), SET_CRC_MODE, SET_MAX_DATAGRAM_SIZE
+  end
+  H->>D: SET_INTERFACE(data, alt 1)
+  D-->>H: NETWORK_CONNECTION (connected), CONNECTION_SPEED_CHANGE
+  Note over H,D: traffic flows as NTBs
+```
+
+## Aggregation trade-off
+
+The sender holds frames briefly to fill an NTB. Both Linux implementations flush on a timer or when full:
+
+- **Host `cdc_ncm`**: `tx_timer_usecs` (default 400 µs) and `tx_max`/`rx_max` sizes, adjustable via sysfs:
+  ```bash
+  ls /sys/class/net/enx*/cdc_ncm/      # rx_max tx_max tx_timer_usecs min_tx_pkt ndp_to_end
+  echo 16384 | sudo tee /sys/class/net/enx022282ffff01/cdc_ncm/rx_max
+  ```
+- **Gadget `f_ncm`**: aggregates TX into NTBs with a short timer; RX parses NTBs from the host.
+
+Larger NTBs → higher throughput, slightly more latency; for latency-sensitive traffic (audio/control) keep timers short.
+
+## Gadget configuration for all hosts
+
+```bash
+G=/sys/kernel/config/usb_gadget/g1
+mkdir -p $G/functions/ncm.usb0
+echo 02:22:82:ff:ff:01 > $G/functions/ncm.usb0/host_addr
+echo 02:22:82:ff:ff:02 > $G/functions/ncm.usb0/dev_addr
+cat $G/functions/ncm.usb0/max_segment_size 2>/dev/null   # jumbo frames support (6.x kernels)
+# Windows binds UsbNcm automatically only with an MS OS descriptor compatible ID:
+echo 1 > $G/os_desc/use; echo 0xcd > $G/os_desc/b_vendor_code; echo MSFT100 > $G/os_desc/qw_sign
+echo WINNCM > $G/functions/ncm.usb0/os_desc/interface.ncm/compatible_id
+ln -s $G/configs/c.1 $G/os_desc/
+ln -s $G/functions/ncm.usb0 $G/configs/c.1/
+```
+
+<Callout type="version">
+The `max_segment_size` attribute of `f_ncm` (MTU up to ~15 KiB) was added in the 6.x series; check `ls functions/ncm.usb0` on your kernel. The `WINNCM` compatible ID is understood by Windows 10 version 2004 and later.
+</Callout>
+
+## Host drivers
+
+| Host OS | Driver | Notes |
+|---|---|---|
+| Linux | `cdc_ncm` (+ `huawei_cdc_ncm`, `cdc_mbim` reuse its code) | usbnet-based |
+| macOS | Built-in NCM support | Works without extra descriptors |
+| Windows 10 2004+/11 | `UsbNcm.sys` | Needs `WINNCM` compatible ID or class match |
+
+## Automotive example
+
+A head unit acting as **USB device** to a phone, or as **host** to a phone that switches into a gadget mode, uses NCM to carry IP traffic for projection protocols. The USB manager selects the role (via role switch), composes the gadget (NCM + vendor FunctionFS interface), assigns IP addresses (often IPv6 link-local), and starts the projection service when the link comes up — see [USB Manager Architecture](/docs/usb-development/usb-manager-architecture).
+
+## Measuring and debugging
+
+```bash
+iperf3 -s                          # board
+iperf3 -c 192.168.7.2 -t 20        # host
+ethtool -S usb0 2>/dev/null; ip -s link show usb0
+cat /sys/class/udc/*/current_speed
+echo 'file f_ncm.c +p' > /sys/kernel/debug/dynamic_debug/control
+echo 'module cdc_ncm +p' | sudo tee /sys/kernel/debug/dynamic_debug/control   # host side
+# Wireshark on the host's usbmon shows NTH16/NDP16 structures (NCM dissector)
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Throughput similar to ECM | Very small `tx_max`/`rx_max`, timer too short, CPU-bound gadget |
+| Windows "Code 10" | Missing compatible ID / wrong descriptors / old Windows |
+| Packets dropped with large MTU | MTU larger than negotiated max datagram size |
+| `cdc_ncm: bind() failure` | Malformed functional descriptors from device firmware |

@@ -1,0 +1,163 @@
+---
+title: Process Scheduler
+description: How the Linux scheduler decides which task runs — scheduling classes, EEVDF (successor of CFS), real-time and deadline policies, run queues, preemption models, load balancing and latency tuning for embedded systems.
+difficulty: Advanced
+kernelVersion: "6.12 LTS (EEVDF since 6.6)"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe the scheduling classes and their priority order.
+  - Explain the main ideas of CFS and EEVDF (virtual runtime, lag, deadlines).
+  - Understand when preemption happens and what the preemption models change.
+  - Measure and tune scheduling latency for real-time workloads.
+related:
+  - linux-fundamentals/process-management
+  - linux-system-programming/threads
+  - linux-kernel/kernel-synchronization
+  - linux-debugging/performance-analysis
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 4 "Process Scheduling"
+  - Wolfgang Mauerer, Professional Linux Kernel Architecture — Ch. 2 "Process Management and Scheduling"
+  - Linux kernel documentation, "EEVDF Scheduler" — https://docs.kernel.org/scheduler/sched-eevdf.html
+  - Linux kernel documentation, "CFS Scheduler" — https://docs.kernel.org/scheduler/sched-design-CFS.html
+  - Linux kernel documentation, "Deadline Task Scheduling" — https://docs.kernel.org/scheduler/sched-deadline.html
+  - kernel/sched/core.c, fair.c, rt.c, deadline.c in the kernel source tree
+---
+
+## Overview
+
+The **scheduler** decides, on each CPU, which runnable task executes next and for how long. It must balance conflicting goals: throughput, fairness, interactive responsiveness, real-time guarantees, and energy efficiency on big.LITTLE SoCs. Linux solves this with **scheduling classes** stacked by priority, each with its own algorithm.
+
+## Scheduling classes
+
+```mermaid
+flowchart TB
+  PICK["pick_next_task() on a CPU"] --> STOP{"stop class<br/>(migration/N)"}
+  STOP -- "none runnable" --> DL{"deadline class<br/>SCHED_DEADLINE"}
+  DL -- "none" --> RT{"real-time class<br/>SCHED_FIFO / SCHED_RR"}
+  RT -- "none" --> FAIR{"fair class<br/>SCHED_NORMAL / BATCH / IDLE (EEVDF)"}
+  FAIR -- "none" --> IDLE["idle class<br/>(CPU idle loop, cpuidle)"]
+```
+
+A task from a higher class always runs before any task from a lower class. Within a class, the class's algorithm decides.
+
+| Class | Policies | Algorithm |
+|---|---|---|
+| deadline | `SCHED_DEADLINE` | Earliest Deadline First + Constant Bandwidth Server (runtime/deadline/period) |
+| rt | `SCHED_FIFO`, `SCHED_RR` | Fixed priority 1–99; FIFO runs until it blocks/yields; RR adds a time slice |
+| fair | `SCHED_NORMAL` (`SCHED_OTHER`), `SCHED_BATCH`, `SCHED_IDLE` | EEVDF (6.6+), weighted by nice value |
+
+## The fair class: from CFS to EEVDF
+
+**CFS** (2.6.23–6.5) gave each task a **virtual runtime** (`vruntime`): real runtime scaled by the task's weight (derived from its nice value; each nice step ≈ 10% CPU share difference). The task with the smallest `vruntime` (leftmost in a red-black tree) ran next.
+
+**EEVDF** (Earliest Eligible Virtual Deadline First), merged in 6.6, keeps weighted fairness but makes latency explicit:
+- Each task has a **lag**: how much service it is owed compared to an ideal fair share. Tasks with lag ≥ 0 are **eligible**.
+- Each task gets a **virtual deadline** = eligible time + requested slice / weight.
+- Among eligible tasks, the one with the **earliest virtual deadline** runs.
+
+Shorter slices → earlier deadlines → lower latency, without needing CFS's many heuristics. The default base slice is `/sys/kernel/debug/sched/base_slice_ns` (0.75 ms scaled by log2 of the CPU count, so about 3 ms on an 8-CPU system).
+
+## Architecture: run queues and preemption
+
+```mermaid
+flowchart LR
+  subgraph CPU0["CPU 0 runqueue (struct rq)"]
+    D0["dl_rq"]
+    R0["rt_rq (bitmap of 100 prio lists)"]
+    C0["cfs_rq (rbtree ordered by deadline)"]
+  end
+  subgraph CPU1["CPU 1 runqueue"]
+    D1["dl_rq"]
+    R1["rt_rq"]
+    C1["cfs_rq"]
+  end
+  WAKE["try_to_wake_up(task)<br/>select CPU, enqueue"] --> CPU0
+  WAKE --> CPU1
+  LB["Load balancer<br/>(periodic + idle balance,<br/>sched domains: cores, clusters)"] <--> CPU0
+  LB <--> CPU1
+  TICK["scheduler_tick / hrtick"] --> CPU0
+```
+
+**When does a context switch happen?**
+1. The running task **blocks** (waits for I/O, a mutex, sleeps) → calls `schedule()` voluntarily.
+2. A higher-priority task becomes runnable (wakeup) or the current task's slice expires → the kernel sets `TIF_NEED_RESCHED`.
+3. The flag is acted on at the next **preemption point**: return from interrupt/syscall to user space, or — depending on the preemption model — inside the kernel.
+
+### Preemption models (`CONFIG_PREEMPT_*`)
+
+| Model | Kernel code preemptible? | Typical use |
+|---|---|---|
+| `PREEMPT_NONE` | No (only at explicit `cond_resched()`) | Servers, throughput |
+| `PREEMPT_VOLUNTARY` | At `might_sleep()` points | Desktops (historic default) |
+| `PREEMPT` | Yes, except in spinlock/IRQ-off regions | Low-latency desktops, embedded |
+| `PREEMPT_DYNAMIC` | Selectable at boot (`preempt=none/voluntary/full`) | Distribution kernels |
+| `PREEMPT_RT` | Almost everywhere: spinlocks become sleeping rt_mutexes, IRQ handlers threaded | Hard real-time (merged in mainline 6.12) |
+
+## Implementation: setting policies from user space
+
+```c title="rt_task.c"
+#define _GNU_SOURCE
+#include <sched.h>
+#include <stdio.h>
+#include <sys/mman.h>
+
+int main(void)
+{
+	struct sched_param sp = { .sched_priority = 80 };
+	if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0) {    /* needs CAP_SYS_NICE */
+		perror("sched_setscheduler");
+		return 1;
+	}
+	mlockall(MCL_CURRENT | MCL_FUTURE);   /* avoid page faults on the RT path */
+	/* periodic control loop using clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...) */
+	return 0;
+}
+```
+
+`SCHED_DEADLINE` uses `sched_setattr()` with runtime/deadline/period, e.g. 2 ms of CPU every 10 ms; admission control refuses configurations that would overload the CPUs.
+
+## Kernel-side view
+
+```c
+/* Classic wait pattern used throughout drivers (simplified) */
+set_current_state(TASK_INTERRUPTIBLE);
+while (!condition) {
+	schedule();                         /* give up the CPU until woken */
+	if (signal_pending(current))
+		break;
+	set_current_state(TASK_INTERRUPTIBLE);
+}
+__set_current_state(TASK_RUNNING);
+```
+
+Driver code normally uses higher-level helpers (`wait_event_interruptible()`, completions, mutexes) that wrap this pattern. Kernel threads in long loops must call `cond_resched()` on non-preemptible kernels.
+
+## Linux commands
+
+```bash
+chrt -p PID                              # policy and priority
+chrt -f 80 ./control-loop                # run with SCHED_FIFO 80
+chrt -d --sched-runtime 2000000 --sched-deadline 10000000 --sched-period 10000000 0 ./task
+cat /proc/PID/sched                      # per-task scheduler statistics
+cat /sys/kernel/debug/sched/debug | head # run queues (debugfs)
+cat /proc/sys/kernel/sched_rt_runtime_us # RT throttling (950000 = 95%)
+perf sched record -- sleep 5; perf sched latency   # wakeup latency per task
+cyclictest -m -p 90 -i 1000 -t -D 60     # measure worst-case scheduling latency (rt-tests)
+```
+
+## Tuning for embedded real-time
+
+1. Use `PREEMPT_RT` or at least `PREEMPT` for latency-sensitive products.
+2. Isolate CPUs for RT work: `isolcpus=`, `nohz_full=`, `rcu_nocbs=` kernel parameters, or cpusets.
+3. Set IRQ affinity (`/proc/irq/N/smp_affinity_list`) so device interrupts land on non-RT cores.
+4. Avoid priority inversion: PI mutexes in user space; rt_mutex in kernel.
+5. Measure with `cyclictest` under realistic load (`stress-ng`), not idle.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| System freezes when an RT task loops | RT task starves everything; RT throttling only leaves 5%; fix the task |
+| Occasional latency spikes of several ms | Non-preemptible kernel section, long IRQ-off region, SMIs/firmware, page faults |
+| `sched_setscheduler: Operation not permitted` | Needs `CAP_SYS_NICE` or `RLIMIT_RTPRIO` (systemd: `LimitRTPRIO=`) |
+| Poor performance on big.LITTLE | Energy-aware placement; check `uclamp` and cpufreq governor |

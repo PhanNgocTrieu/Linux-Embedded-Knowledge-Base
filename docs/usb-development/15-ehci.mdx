@@ -1,0 +1,98 @@
+---
+title: EHCI
+description: The Enhanced Host Controller Interface for USB 2.0 High Speed — periodic and asynchronous schedules, queue heads and transfer descriptors, companion controllers and transaction translators, the Linux ehci-hcd driver and platform glue, and EHCI on embedded SoCs.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe EHCI's asynchronous and periodic schedules and their data structures.
+  - Understand companion controllers versus integrated transaction translators.
+  - Configure ehci-hcd on SoCs through ehci-platform or vendor glue (e.g. ChipIdea).
+  - Inspect EHCI state through debugfs.
+related:
+  - usb-development/usb-host-controller
+  - usb-development/ohci
+  - usb-development/xhci
+  - usb-development/usb-hub
+references:
+  - Intel, Enhanced Host Controller Interface Specification for Universal Serial Bus, Revision 1.0
+  - drivers/usb/host/ehci-hcd.c, ehci-q.c, ehci-sched.c in the kernel source tree
+  - Linux kernel documentation, "EHCI driver" — https://docs.kernel.org/usb/ehci.html
+---
+
+## Overview
+
+**EHCI** (2002) is the standard register interface for **USB 2.0 High-Speed** host controllers. It handles only High-Speed devices directly; Low/Full-Speed devices are handled by **companion controllers** (UHCI/OHCI) on PCs, or by an **integrated transaction translator** (TT) in SoC controllers (ChipIdea, Synopsys) — the "EHCI with TT" design common in embedded systems. EHCI is still found in many embedded SoCs (i.MX6/7, older Allwinner, AM335x, Raspberry Pi 1–3 uses DWC2 instead).
+
+## Architecture
+
+```mermaid
+flowchart TB
+  SW["ehci-hcd"] --> OPREG["Operational registers<br/>USBCMD, USBSTS, USBINTR,<br/>FRINDEX, PERIODICLISTBASE,<br/>ASYNCLISTADDR, PORTSC[n]"]
+  OPREG --> AS["Asynchronous schedule<br/>(circular list of Queue Heads)<br/>control + bulk"]
+  OPREG --> PS["Periodic schedule<br/>(frame list: 1024 pointers)<br/>interrupt + isochronous"]
+  AS --> QH1["QH (endpoint)"] --> QTD1["qTD → qTD → qTD<br/>(buffers up to 20 KB each)"]
+  PS --> FL["frame list entry"] --> ITD["iTD / siTD (isochronous)"]
+  FL --> QHI["interrupt QH"]
+```
+
+| Structure | Purpose |
+|---|---|
+| **QH** (Queue Head) | One per endpoint: device address, endpoint, max packet, current/next qTD, split info |
+| **qTD** (queue element Transfer Descriptor) | A chunk of a transfer: up to 5 buffer pages (≈20 KiB), status, toggle |
+| **iTD** | High-Speed isochronous transfers (8 microframes) |
+| **siTD** | Split isochronous for FS devices behind TTs |
+| **Frame list** | 1024 (or fewer) entries, one per 1 ms frame, pointing to periodic structures |
+
+The controller walks the async list continuously and the periodic list once per microframe; software adds/removes QHs and qTDs and the controller writes back status.
+
+## Companion controllers vs integrated TT
+
+- **PC chipsets**: `PORTSC.PORT_OWNER` hands a port to the companion UHCI/OHCI when a non-HS device connects. Linux needs both drivers; `ehci-hcd` must load before `ohci-hcd`/`uhci-hcd` (the kernel warns otherwise).
+- **SoC "EHCI with TT"**: the controller contains a TT, so FS/LS devices work without companions — common with ChipIdea (`ci_hdrc`) controllers on i.MX.
+
+## Linux driver structure
+
+| File | Content |
+|---|---|
+| `ehci-hcd.c` | Core: init, IRQ, root hub, `hc_driver` |
+| `ehci-q.c` | Async schedule (control/bulk) |
+| `ehci-sched.c` | Periodic schedule (interrupt/iso), bandwidth |
+| `ehci-hub.c` | Root hub emulation, port control, suspend/resume |
+| `ehci-platform.c` | Generic platform glue (DT `generic-ehci`) |
+| `ehci-pci.c` | PCI glue |
+| `drivers/usb/chipidea/host.c` | ChipIdea dual-role glue using ehci-hcd |
+
+```dts title="Generic platform EHCI in DT"
+usb@1c14000 {
+	compatible = "allwinner,sun8i-h3-ehci", "generic-ehci";
+	reg = <0x01c14000 0x100>;
+	interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>;
+	clocks = <&ccu CLK_BUS_EHCI1>, <&ccu CLK_BUS_OHCI1>;
+	resets = <&ccu RST_BUS_EHCI1>, <&ccu RST_BUS_OHCI1>;
+	phys = <&usbphy 1>;
+	phy-names = "usb";
+	status = "okay";
+};
+```
+
+Note the OHCI clock/reset listed in the EHCI node: on such SoCs the EHCI and its companion OHCI share a port and must be clocked together.
+
+## Inspecting EHCI
+
+```bash
+ls /sys/kernel/debug/usb/ehci/*/          # async  bandwidth  periodic  registers
+cat /sys/kernel/debug/usb/ehci/*/registers
+cat /sys/kernel/debug/usb/ehci/*/async     # current QHs and qTDs
+cat /sys/kernel/debug/usb/ehci/*/periodic
+cat /sys/kernel/debug/usb/ehci/*/bandwidth
+```
+
+## Common problems
+
+| Message | Cause |
+|---|---|
+| `Warning! ehci_hcd should always be loaded before uhci_hcd and ohci_hcd, not after` | Module load order on PC-style systems |
+| FS keyboard not detected on SoC EHCI port | No companion controller and no TT — need OHCI node enabled or a HS hub |
+| `fatal error` / `force halt; handshake ... failed` | Controller hang, often clocks or PHY |
+| Iso audio glitches through hubs | TT periodic scheduling limits |

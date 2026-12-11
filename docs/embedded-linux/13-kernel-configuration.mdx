@@ -1,0 +1,110 @@
+---
+title: Kernel Configuration for Embedded
+description: Configuring and maintaining a kernel for an embedded product — mainline vs vendor BSP kernels, starting from defconfigs, config fragments, size and boot-time optimization, security hardening, and tracking LTS updates.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Choose between mainline, LTS and vendor BSP kernels for a product.
+  - Derive a minimal product defconfig and manage it with fragments.
+  - Apply size, boot time and security-related configuration choices.
+  - Keep the product kernel updated with stable/LTS releases.
+related:
+  - linux-kernel/kernel-configuration
+  - linux-kernel/kconfig
+  - embedded-linux/yocto-project
+  - embedded-linux/buildroot
+references:
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 4 "Configuring and Building the Kernel"
+  - The Linux Kernel Archives, "Releases" (LTS list) — https://www.kernel.org/category/releases.html
+  - Kernel Self Protection Project, recommended settings — https://kspp.github.io/Recommended_Settings
+  - Linux kernel documentation, "Kconfig make config" — https://docs.kernel.org/kbuild/kconfig.html
+---
+
+## Overview
+
+The generic mechanics of `make menuconfig` and Kconfig are covered in [Kernel Configuration](/docs/linux-kernel/kernel-configuration). In a product, the questions are different: **which kernel tree**, how to keep the configuration **reviewable and minimal**, and how to keep it **maintained** for 10+ years.
+
+## Choosing a kernel tree
+
+| Option | Pros | Cons |
+|---|---|---|
+| Mainline / stable LTS (e.g. 6.12.y) | Security fixes, community support, upstream drivers | SoC features may be incomplete (GPU, VPU, NPU) |
+| Vendor BSP kernel (e.g. `linux-imx` lf-6.12.y) | All SoC features, vendor support | Thousands of out-of-tree patches, slower fixes, harder upgrades |
+| Vendor kernel + upstream LTS merges | Compromise most products use | Ongoing merge effort |
+
+LTS kernels are announced on kernel.org; the last kernel of each year usually becomes LTS (6.1, 6.6, 6.12). The Civil Infrastructure Platform (CIP) maintains selected kernels (e.g. 6.1, 6.12) for 10 years.
+
+## Lifecycle of a product config
+
+```mermaid
+flowchart LR
+  D["SoC defconfig<br/>(arch/arm64/configs/defconfig<br/>or vendor imx_v8_defconfig)"] --> M["menuconfig:<br/>disable unused, set =y for boot path"]
+  M --> S["make savedefconfig<br/>→ myboard_defconfig"]
+  S --> F["Fragments for features<br/>usb.cfg, debug.cfg, security.cfg"]
+  F --> B["Build system merges<br/>(merge_config.sh / Yocto / Buildroot)"]
+  B --> V["Verify .config<br/>(options really set?)"]
+```
+
+```bash
+./scripts/kconfig/merge_config.sh -m arch/arm64/configs/defconfig myboard.cfg usb.cfg
+make ARCH=arm64 olddefconfig
+./scripts/kconfig/diffconfig .config.old .config
+grep -E 'CONFIG_USB_DWC3_DUAL_ROLE|CONFIG_TYPEC_TCPM' .config   # did the fragment apply?
+```
+
+Fragments can be silently ignored if dependencies are not met — always check the final `.config`.
+
+## Built-in vs module
+
+| Build as `=y` | Build as `=m` |
+|---|---|
+| Storage, filesystem and drivers needed to mount root (without initramfs) | Optional/hotplug hardware (USB class drivers, Wi-Fi) |
+| Console UART, early PMIC/regulators/clocks | Functions loaded on demand (USB gadget functions) |
+| Anything needed for the boot-time-critical feature (rear camera) | Large drivers rarely used |
+
+## Size and boot-time options
+
+| Option | Effect |
+|---|---|
+| `CONFIG_CC_OPTIMIZE_FOR_SIZE` | Smaller kernel, slightly slower |
+| `CONFIG_KERNEL_LZ4` / uncompressed `Image` | Faster decompression vs smaller image |
+| Disable `CONFIG_DEBUG_INFO`, `CONFIG_KALLSYMS_ALL` in production | Size (keep vmlinux with debug info for crash analysis) |
+| `CONFIG_MODULES=n` | No module loading attack surface, smaller (fixed hardware) |
+| `quiet` + `loglevel=` on the command line | Less console output (serial printing is slow!) |
+
+## Security hardening
+
+```text title="security.cfg (examples; verify against your kernel version)"
+CONFIG_STRICT_KERNEL_RWX=y
+CONFIG_RANDOMIZE_BASE=y
+CONFIG_STACKPROTECTOR_STRONG=y
+CONFIG_HARDENED_USERCOPY=y
+CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+CONFIG_SECURITY_LOCKDOWN_LSM=y
+CONFIG_MODULE_SIG=y
+CONFIG_MODULE_SIG_FORCE=y
+CONFIG_DM_VERITY=y
+# CONFIG_DEVMEM is not set
+# CONFIG_DEBUG_FS is not set   (keep it in development builds)
+```
+
+Tools: `kconfig-hardened-check` (now `kernel-hardening-checker`) compares a `.config` against KSPP recommendations.
+
+## Keeping current
+
+```bash
+git remote add stable https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+git fetch stable linux-6.12.y
+git merge v6.12.NN          # or rebase product patches onto it
+```
+
+Track your out-of-tree patches as a clean series (or in Yocto/Buildroot patch directories) so merges stay manageable. Run automated regression tests (boot, USB enumeration, suspend/resume) after each update.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Fragment option missing from `.config` | Unmet `depends on` — check with menuconfig search (`/`) |
+| Boot works with defconfig, fails with minimized config | Disabled a driver needed for a supplier (clock, regulator, PHY, power domain) |
+| Product kernel stuck on old version | Too many vendor patches; plan upstreaming/minimizing early |

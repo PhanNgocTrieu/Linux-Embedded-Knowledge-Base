@@ -1,0 +1,133 @@
+---
+title: USB Endpoint
+description: Endpoints as the data channels of USB — numbering and direction, endpoint zero, max packet size and short packets, zero-length packets, data toggles, halts and clear-feature, SuperSpeed bursts and streams, and endpoint handling in host and gadget drivers.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain endpoint addressing, direction and the special role of endpoint 0.
+  - Understand max packet size, short packets and when a zero-length packet is required.
+  - Handle endpoint halts (STALL) correctly on host and device sides.
+  - Configure and use endpoints in host drivers and gadget functions.
+related:
+  - usb-development/usb-interface
+  - usb-development/usb-transfer-types
+  - usb-development/usb-descriptors
+  - usb-development/usb-function-driver
+references:
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 5.3 "USB Communication Flow", Ch. 8.5 "Transaction Packet Sequences"
+  - Linux kernel documentation, "USB Request Block (URB)" — https://docs.kernel.org/driver-api/usb/URB.html
+  - include/linux/usb/gadget.h (struct usb_ep) in the kernel source tree
+---
+
+## Overview
+
+An **endpoint** is a uniquely addressable portion of a device that is the source or sink of data. The host addresses traffic as *(device address, endpoint number, direction)*. Each endpoint has a fixed **transfer type** and **max packet size** from its descriptor.
+
+## Addressing
+
+- Endpoint numbers 0–15; each number can have an IN and an OUT endpoint → up to 32 endpoints per device.
+- `bEndpointAddress`: bit 7 = direction (1 = IN, device-to-host), bits 3..0 = number. `0x81` = EP1 IN, `0x02` = EP2 OUT.
+- **Endpoint 0** is bidirectional, always control type, exists in every device and is not described by an endpoint descriptor. It is used for enumeration and class/vendor requests.
+
+## Max packet size
+
+| Type | Full Speed | High Speed | SuperSpeed |
+|---|---|---|---|
+| Control (EP0) | 8, 16, 32, 64 | 64 | 512 |
+| Bulk | 8–64 | 512 | 1024 (+ burst up to 16) |
+| Interrupt | ≤ 64 | ≤ 1024 (×3 per µframe) | ≤ 1024 (+ burst up to 3) |
+| Isochronous | ≤ 1023 | ≤ 1024 (×3 per µframe) | ≤ 1024 (burst × Mult) |
+
+## Short packets and ZLPs
+
+A transfer of N bytes is sent as packets of max size; the **last packet is short** (less than max). A short packet tells the receiver "the transfer ends here". Problem: if N is an exact multiple of the max packet size, the receiver cannot tell the transfer has ended — the sender must append a **zero-length packet (ZLP)** if the protocol requires an end marker.
+
+```mermaid
+flowchart LR
+  T1["Transfer 1000 B, maxpacket 512"] --> P1["512"] --> P2["488 (short → end)"]
+  T2["Transfer 1024 B, maxpacket 512"] --> Q1["512"] --> Q2["512"] --> Q3["0-byte ZLP → end"]
+```
+
+Linux:
+- Host: set `URB_ZERO_PACKET` in `urb->transfer_flags` for OUT transfers needing a ZLP.
+- Gadget: set `req->zero = 1` on IN requests.
+- Some classes avoid ZLPs by design (NCM pads transfers; `cdc_ncm` logs "NO ZLP").
+
+## Data toggle
+
+Bulk and interrupt transactions alternate DATA0/DATA1 PIDs; a receiver that sees a repeated toggle knows its previous ACK was lost and discards the duplicate. Toggles reset to DATA0 on `SET_CONFIGURATION`, `SET_INTERFACE` and `CLEAR_FEATURE(ENDPOINT_HALT)`. Toggle mismatch between host and device causes silently dropped packets — one reason why halts must be cleared through the proper API (which also resets the host side).
+
+## Halt (STALL)
+
+A device stalls an endpoint on errors (e.g. Mass Storage on a failed command). The host sees `-EPIPE` and must clear it:
+
+```c title="Host driver"
+if (urb->status == -EPIPE) {
+	/* from process context (e.g. a work item), not from the completion handler */
+	usb_clear_halt(udev, usb_rcvbulkpipe(udev, ep_in_addr));
+}
+```
+
+```c title="Gadget function"
+usb_ep_set_halt(ep);          /* send STALL to the host */
+usb_ep_clear_halt(ep);
+usb_ep_set_wedge(ep);         /* stays halted even if host sends CLEAR_FEATURE (used by mass storage) */
+```
+
+EP0 "protocol stalls" (unsupported request) are cleared automatically by the next SETUP.
+
+## Endpoints in a host driver
+
+```c
+struct usb_endpoint_descriptor *in, *out;
+int ret = usb_find_common_endpoints(intf->cur_altsetting, &in, &out, NULL, NULL);
+
+if (ret)
+	return ret;
+priv->in_pipe = usb_rcvbulkpipe(udev, usb_endpoint_num(in));
+priv->out_pipe = usb_sndbulkpipe(udev, usb_endpoint_num(out));
+priv->in_maxp = usb_endpoint_maxp(in);
+```
+
+Helpers: `usb_endpoint_is_bulk_in()`, `usb_endpoint_xfer_int()`, `usb_endpoint_maxp_mult()`, `usb_endpoint_dir_in()`.
+
+## Endpoints in a gadget function
+
+```c
+/* bind(): pick hardware endpoints matching descriptors */
+ep_in = usb_ep_autoconfig(cdev->gadget, &fs_in_desc);
+ep_out = usb_ep_autoconfig(cdev->gadget, &fs_out_desc);
+/* set_alt(): enable for the negotiated speed */
+config_ep_by_speed(cdev->gadget, f, ep_in);
+usb_ep_enable(ep_in);
+/* transfer */
+req = usb_ep_alloc_request(ep_in, GFP_KERNEL);
+req->buf = buf; req->length = len; req->complete = my_complete;
+usb_ep_queue(ep_in, req, GFP_ATOMIC);
+```
+
+`usb_ep_autoconfig` matches the descriptor's type and size to a free hardware endpoint of the UDC and fills in the endpoint number.
+
+## SuperSpeed bursts and streams
+
+- **Burst**: the host/device may send up to `bMaxBurst + 1` packets before an ACK — key for 5/10 Gbit/s throughput.
+- **Streams** (bulk only): multiple independent queues on one endpoint, identified by stream ID; used by **UAS** (USB Attached SCSI) to keep several commands in flight. Host drivers use `usb_alloc_streams()`.
+
+## Inspecting endpoints
+
+```bash
+ls -d /sys/bus/usb/devices/1-1:1.1/ep_*
+cat /sys/bus/usb/devices/1-1:1.1/ep_82/{type,direction,wMaxPacketSize,interval}
+ls /sys/kernel/debug/usb/xhci/*/devices/*/ep*   # xHCI per-endpoint rings (debugfs)
+ls /sys/kernel/debug/usb/*.usb/                # dwc3 debugfs (ep state, trb rings)
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Transfer never completes when length is a multiple of maxpacket | Missing ZLP |
+| `-EPIPE` repeatedly | Device stalls — protocol error; clear halt and fix command |
+| Data duplicated/missing after reset of one side | Toggle mismatch — use `usb_clear_halt`/`usb_reset_endpoint` |
+| `usb_ep_autoconfig` returns NULL | UDC has no free endpoint of that type/size — too many functions |

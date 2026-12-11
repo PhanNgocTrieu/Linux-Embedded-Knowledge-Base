@@ -1,0 +1,140 @@
+---
+title: Root Filesystem
+description: Building a minimal root filesystem — required directories, init, libraries and the dynamic loader, device nodes with devtmpfs, configuration files, filesystem image formats (ext4, squashfs, UBIFS, erofs), read-only roots with overlays, and initramfs.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - List the minimum contents a root filesystem needs to boot.
+  - Install shared libraries and the dynamic loader from a toolchain sysroot.
+  - Choose a filesystem format for the storage technology.
+  - Build an initramfs and a read-only rootfs with writable overlay.
+related:
+  - embedded-linux/busybox
+  - embedded-linux/buildroot
+  - linux-fundamentals/filesystem-hierarchy
+  - embedded-linux/kernel-boot-process
+  - embedded-linux/firmware-update
+references:
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 5 "Building a Root Filesystem"
+  - Karim Yaghmour et al., Building Embedded Linux Systems, 2nd ed. — Ch. 6 "Root Filesystem Content"
+  - Linux kernel documentation, "Ramfs, rootfs and initramfs" — https://docs.kernel.org/filesystems/ramfs-rootfs-initramfs.html
+  - Filesystem Hierarchy Standard 3.0 — https://refspecs.linuxfoundation.org/fhs.shtml
+---
+
+## Overview
+
+The **root filesystem** (rootfs) contains everything in user space: the init program, shell, libraries, configuration and your application. The kernel mounts it at `/` and executes init from it. Its minimum is surprisingly small — a few megabytes — and understanding it by hand makes Buildroot and Yocto output understandable.
+
+## Minimum contents
+
+```mermaid
+flowchart TB
+  R["/"] --> BIN["/bin, /sbin<br/>busybox + symlinks"]
+  R --> LIB["/lib<br/>ld-linux-aarch64.so.1, libc.so.6, libm..."]
+  R --> ETC["/etc<br/>inittab, fstab, passwd, group, init.d"]
+  R --> DEV["/dev<br/>(devtmpfs, mounted by kernel or init)"]
+  R --> PROC["/proc, /sys, /run, /tmp<br/>(empty mount points)"]
+  R --> HOME["/root, /home, /var"]
+  R --> USR["/usr/bin, /usr/lib<br/>application"]
+```
+
+| Item | Why |
+|---|---|
+| `init` (`/sbin/init`) | First process; BusyBox init, systemd, or your own |
+| Shell | Scripts, debugging |
+| C library + dynamic loader | Every dynamically linked program needs `ld-linux-*.so` and `libc.so.6` (glibc) or `ld-musl-*.so.1` (musl) |
+| `/dev` | Device nodes; with `CONFIG_DEVTMPFS` the kernel creates them automatically |
+| `/proc`, `/sys` | Mount points for pseudo-filesystems |
+| `/etc` config | `inittab`/units, `fstab`, `passwd`/`group`, hostname |
+
+## Building one by hand
+
+```bash title="Staging a minimal rootfs"
+mkdir -p rootfs/{bin,sbin,etc,proc,sys,dev,lib,usr/bin,usr/sbin,tmp,root,var,run}
+# 1. BusyBox (see BusyBox page) installs into rootfs/
+make -C busybox CROSS_COMPILE=aarch64-linux-gnu- CONFIG_PREFIX=$PWD/rootfs install
+# 2. Libraries: find what busybox needs
+aarch64-linux-gnu-readelf -d rootfs/bin/busybox | grep NEEDED
+aarch64-linux-gnu-readelf -l rootfs/bin/busybox | grep interpreter
+SYSROOT=$(aarch64-linux-gnu-gcc -print-sysroot)
+cp -a $SYSROOT/lib/ld-linux-aarch64.so.1 $SYSROOT/lib/libc.so.6 $SYSROOT/lib/libm.so.6 rootfs/lib/
+# 3. Minimal /etc
+cat > rootfs/etc/inittab <<'EOF'
+::sysinit:/etc/init.d/rcS
+::askfirst:-/bin/sh
+::ctrlaltdel:/sbin/reboot
+EOF
+mkdir -p rootfs/etc/init.d
+cat > rootfs/etc/init.d/rcS <<'EOF'
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mdev -s 2>/dev/null
+EOF
+chmod +x rootfs/etc/init.d/rcS
+```
+
+Ownership matters: files must belong to root on the target. Build tools use `fakeroot` (or the image generator's device table) so you do not need to be root on the host.
+
+## Image formats
+
+| Format | Storage | Properties |
+|---|---|---|
+| ext4 | eMMC, SD, USB, NVMe (block devices) | Read-write, journaled, standard |
+| squashfs | Any block device | Compressed, **read-only**, small — ideal for A/B rootfs |
+| erofs | Block devices | Read-only, compressed, fast random access (Android uses it) |
+| UBIFS (on UBI) | Raw NAND | Wear leveling and bad-block handling via UBI |
+| JFFS2 | Small NOR flash | Legacy |
+| cpio (initramfs) | In RAM | Unpacked into tmpfs at boot |
+
+```bash
+mkfs.ext4 -d rootfs -L rootfs rootfs.ext4 256M        # populate from directory
+mksquashfs rootfs rootfs.squashfs -comp zstd -all-root
+```
+
+## Read-only root with writable overlay
+
+Products commonly mount the rootfs read-only (protects against power loss, enables image-based updates and dm-verity) and put changes elsewhere:
+
+```mermaid
+flowchart LR
+  RO["/ (squashfs, read-only)"] --> OV["overlayfs on /etc<br/>lowerdir=/etc (RO)<br/>upperdir=/data/etc"]
+  RW["/data (ext4, read-write)"] --> OV
+  TMP["/var/volatile, /tmp (tmpfs)"]
+```
+
+```bash
+mount -t overlay overlay -o lowerdir=/etc,upperdir=/data/overlay/etc,workdir=/data/overlay/.work /etc
+```
+
+## initramfs
+
+An **initramfs** is a cpio archive unpacked into a RAM-based root at boot. It is either built into the kernel (`CONFIG_INITRAMFS_SOURCE`) or loaded by the bootloader. Use it to: set up dm-verity/encryption, choose an A/B slot, run factory tests, or as the entire rootfs for small systems.
+
+```bash
+cd rootfs && find . | cpio -H newc -o --owner root:root | gzip > ../initramfs.cpio.gz
+mkimage -A arm64 -O linux -T ramdisk -d ../initramfs.cpio.gz ../uRamdisk    # legacy U-Boot wrapper (optional)
+```
+
+## Testing
+
+```bash
+# Check architecture of binaries
+file rootfs/bin/busybox          # ELF 64-bit LSB executable, ARM aarch64 ...
+# Test in QEMU user mode on the host
+qemu-aarch64 -L rootfs rootfs/bin/busybox uname -m
+# Full-system test
+qemu-system-aarch64 -M virt -cpu cortex-a53 -m 512 -kernel Image -initrd initramfs.cpio.gz \
+  -append "console=ttyAMA0 rdinit=/sbin/init" -nographic
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `Kernel panic - not syncing: No working init found` | init missing, not executable, or its dynamic loader/libraries missing |
+| `/bin/sh: not found` although the file exists | ELF interpreter path (`ld-linux-...`) missing in `/lib` |
+| `can't open /dev/ttyXX` | devtmpfs not mounted; console device missing |
+| Filesystem corrupted after power cut | Read-write ext4 without proper shutdown; move to RO root + data partition |

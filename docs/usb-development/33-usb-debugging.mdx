@@ -1,0 +1,130 @@
+---
+title: USB Debugging
+description: A systematic USB debugging method for host and gadget sides — reading kernel logs, lsusb and sysfs, usbmon with Wireshark, dynamic debug, xHCI/DWC3/gadget tracepoints, debugfs, hardware analyzers, and a symptom-driven checklist from no-detect to poor throughput.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Apply a layered method to isolate USB problems (electrical, enumeration, driver, application).
+  - Capture and analyze USB traffic with usbmon and Wireshark.
+  - Use dynamic debug, tracepoints and debugfs for xHCI, DWC3 and gadget internals.
+  - Resolve the most common USB failure symptoms.
+related:
+  - linux-debugging/usb-debugging
+  - usb-development/usb-enumeration
+  - usb-development/xhci
+  - usb-development/usb-gadget
+  - linux-debugging/ftrace
+references:
+  - Linux kernel documentation, "USB Monitoring (usbmon)" — https://docs.kernel.org/usb/usbmon.html
+  - Wireshark Wiki, "CaptureSetup/USB" — https://wiki.wireshark.org/CaptureSetup/USB
+  - Linux kernel documentation, "Dynamic debug" — https://docs.kernel.org/admin-guide/dynamic-debug-howto.html
+  - Jan Axelson, USB Complete, 5th ed. — Ch. 17 "Testing and Debugging"
+---
+
+## Overview
+
+USB problems span hardware (VBUS, signal integrity), protocol (enumeration), kernel drivers (host controller, class, gadget) and applications. Debug in **layers from the bottom up**: there is no point analyzing a class driver when the device never enumerates.
+
+## Layered method
+
+```mermaid
+flowchart TB
+  L1["1. Electrical / power<br/>VBUS present? cable data-capable?<br/>port power, over-current, PHY clocks"] --> L2
+  L2["2. Link & enumeration<br/>dmesg 'new ... USB device'? speed correct?<br/>errors -71/-110 during descriptor reads"] --> L3
+  L3["3. Driver binding<br/>lsusb -t Driver=? modalias, module loaded?"] --> L4
+  L4["4. Data transfer<br/>usbmon: URBs, status codes, stalls, timing"] --> L5
+  L5["5. Subsystem / application<br/>netdev up? /dev node? permissions? app logic"]
+```
+
+## Host-side toolbox
+
+```bash
+dmesg -w                                  # live kernel log while plugging
+lsusb; lsusb -t; lsusb -v -d VID:PID      # devices, topology/drivers/speeds, descriptors
+usb-devices                               # summary per device incl. drivers
+udevadm monitor --kernel --udev --property --subsystem-match=usb
+udevadm info -a /sys/bus/usb/devices/1-1  # attributes for udev rules
+cat /sys/kernel/debug/usb/devices         # legacy one-file summary
+```
+
+## usbmon + Wireshark
+
+```bash
+sudo modprobe usbmon
+lsusb | grep 0104            # find bus number, e.g. Bus 001
+sudo wireshark -i usbmon1 -k # or: sudo tshark -i usbmon1 -w capture.pcapng
+# Text interface without Wireshark:
+sudo cat /sys/kernel/debug/usb/usbmon/1u
+```
+
+Reading a capture:
+- Filter `usb.device_address == 5` or `usb.idVendor == 0x1d6b`.
+- Look at **URB status** (`-EPIPE` stall, `-EPROTO`), **GET_DESCRIPTOR** sequences during enumeration, and timing gaps.
+- usbmon shows URBs at the HCD boundary, not individual bus packets (NAKs are invisible) — use a hardware analyzer for packet-level and electrical issues.
+
+## Dynamic debug and tracepoints
+
+```bash
+# Verbose logs from specific code
+echo 'module usbcore +p'  > /sys/kernel/debug/dynamic_debug/control
+echo 'module xhci_hcd +p' > /sys/kernel/debug/dynamic_debug/control
+echo 'file drivers/usb/dwc3/* +p' > /sys/kernel/debug/dynamic_debug/control
+
+# Tracepoints (low overhead, very detailed)
+cd /sys/kernel/tracing
+ls events | grep -E 'xhci|dwc3|gadget|usb|typec|ucsi|tcpm'
+echo 1 > events/xhci-hcd/enable           # host controller
+echo 1 > events/dwc3/enable               # DWC3: ep queue, TRBs, events, ctrl requests
+echo 1 > events/gadget/enable             # UDC core: usb_ep_queue, usb_gadget_connect ...
+cat trace_pipe | tee /tmp/usb-trace.txt
+```
+
+DWC3 trace events decode control requests (`dwc3_ctrl_req`), endpoint commands and every TRB — invaluable for gadget-side enumeration problems.
+
+## debugfs
+
+| Path | Content |
+|---|---|
+| `/sys/kernel/debug/usb/xhci/<dev>/` | Registers, command/event rings, per-device endpoint rings, port status |
+| `/sys/kernel/debug/usb/<dwc3 dev>/` | `mode`, `link_state`, `regdump`, per-endpoint `trb_ring`, `tx_fifo_size` |
+| `/sys/kernel/debug/usb/ehci/`, `ohci/` | Schedules and registers |
+| `/sys/kernel/debug/usb/tcpm-*/log` | Type-C state machine history |
+| `/sys/kernel/debug/usb/usbmon/` | usbmon text interface |
+
+## Gadget-side checklist
+
+```bash
+cat /sys/class/udc/*/state            # expected 'configured' when connected to a host
+cat /sys/class/udc/*/current_speed
+cat /sys/kernel/config/usb_gadget/*/UDC
+cat /sys/class/usb_role/*/role        # must be 'device'
+cat /sys/class/typec/port0/data_role  # Type-C boards
+```
+
+## Symptom guide
+
+| Symptom | Layer | Checks |
+|---|---|---|
+| Nothing in dmesg on plug | 1 | VBUS (multimeter), cable with data lines, controller role/host mode, port power, PHY probe |
+| `device descriptor read/64, error -71` | 1–2 | Signal integrity, PHY tuning, hub/cable, device firmware |
+| `error -110` on descriptor read | 2 | Device not answering EP0 (gadget not bound, UDC IRQ/clock issue) |
+| Device at wrong speed | 1–2 | HS chirp failure, USB 3 lanes/mux/orientation, cable USB 2-only |
+| Enumerates, no driver | 3 | `modalias`, `modinfo`, kernel config, blacklist |
+| Driver bound, no data | 4 | usbmon: are URBs submitted? stalls? altsetting selected? |
+| Random disconnects | 1 | Power budget, over-current, EMI, LPM quirk, autosuspend |
+| Slow throughput | 4 | Queue depth, transfer sizes, CPU load, UAS vs BOT, NCM sizes |
+| Fails after system resume | PM | reset_resume handling, controller re-init, quirks |
+
+## Tools summary
+
+| Tool | Layer |
+|---|---|
+| Multimeter, oscilloscope, USB power meter | Electrical |
+| Hardware protocol analyzer (Beagle, Ellisys, LeCroy) | Packets, timing, chirp |
+| dmesg, lsusb, usb-devices, udevadm | Enumeration, binding |
+| usbmon + Wireshark | URB traffic |
+| ftrace events, dynamic debug, debugfs | Driver internals |
+| libusb test programs, `usbtest` + `g_zero` | Controlled functional tests |
+
+See also [Linux Debugging: USB Debugging](/docs/linux-debugging/usb-debugging) for a command-oriented quick reference.

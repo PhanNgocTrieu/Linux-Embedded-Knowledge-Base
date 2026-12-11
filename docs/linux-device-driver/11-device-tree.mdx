@@ -1,0 +1,272 @@
+---
+title: Device Tree
+description: Describing non-discoverable hardware — DTS syntax, nodes and properties, addressing (reg, ranges), phandles, interrupts, clocks and GPIO specifiers, bindings and schema validation, overlays, and how drivers read the tree.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Read and write DTS files including includes, labels, overrides and phandles.
+  - Understand addressing with reg, #address-cells, #size-cells and ranges.
+  - Connect devices to interrupt, clock, GPIO, PHY and graph (port/endpoint) providers.
+  - Validate bindings with dt-schema and read properties from drivers with the fwnode/OF APIs.
+related:
+  - linux-device-driver/platform-driver
+  - embedded-linux/device-tree-integration
+  - linux-device-driver/i2c-driver
+  - usb-development/usb-role-switch
+  - usb-development/usb-phy
+references:
+  - Devicetree Specification v0.4 — https://www.devicetree.org/specifications/
+  - Linux kernel documentation, "Open Firmware and Devicetree" — https://docs.kernel.org/devicetree/index.html
+  - Linux kernel documentation, "Writing Devicetree Bindings in json-schema" — https://docs.kernel.org/devicetree/bindings/writing-schema.html
+  - John Madieu, Linux Device Driver Development, 2nd ed. — Ch. 6 (Device tree section)
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 3 "Introducing Device Trees"
+---
+
+## Overview
+
+On PCs, firmware (ACPI) and discoverable buses (PCI, USB) tell the kernel what hardware exists. On Arm, RISC-V and PowerPC embedded systems, most SoC blocks and board components **cannot be discovered**. The **device tree** is a data structure, passed by the bootloader, that describes this hardware: which peripherals exist, at what addresses, with which interrupts, clocks, GPIOs and connections. One kernel binary can thus support many boards — only the `.dtb` changes.
+
+## Why is it needed?
+
+Before device trees (Arm before ~3.x), every board had a C "board file" in `arch/arm/mach-*` with hard-coded platform devices. Thousands of near-duplicate files made the Arm tree unmaintainable. The device tree moves **hardware description** out of the kernel into data, leaving drivers generic.
+
+The device tree describes **hardware**, not configuration policy: "this USB controller is dual-role and its role switch is connected to this Type-C connector" — not "start in host mode at boot" (although a few properties like `dr_mode` blur that line).
+
+## Architecture: from source to driver
+
+```mermaid
+flowchart LR
+  DTSI1["imx8mp.dtsi<br/>(SoC: all IP blocks,<br/>most status='disabled')"] --> DTS
+  DTSI2["imx8mp-evk.dtsi<br/>(module/SoM)"] --> DTS
+  H["include/dt-bindings/*.h<br/>(GPIO flags, IRQ types, clock IDs)"] --> DTS
+  DTS["board.dts<br/>(enables + configures)"] -->|"cpp + dtc"| DTB["board.dtb<br/>(flattened binary)"]
+  DTB -->|"bootloader loads,<br/>may fix up (memory, MAC, bootargs)"| K["Kernel: unflatten → struct device_node tree"]
+  K --> PF["of_platform_populate():<br/>platform devices"]
+  K --> BUSES["I2C/SPI/USB controllers<br/>create child devices"]
+  K --> SYS["/sys/firmware/devicetree/base<br/>(/proc/device-tree)"]
+  PF --> DRV["drivers match 'compatible'"]
+```
+
+## DTS syntax essentials
+
+```dts title="board.dts"
+/dts-v1/;
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include "imx8mp.dtsi"                       /* SoC description */
+
+/ {
+	model = "Demo Board";
+	compatible = "demo,board", "fsl,imx8mp"; /* most specific first */
+
+	chosen {
+		stdout-path = &uart2;                /* console for earlycon */
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x0 0x80000000>;   /* 2 GiB (2 address cells, 2 size cells) */
+	};
+
+	reg_usb_vbus: regulator-usb-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb_vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio1 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&uart2 {                                     /* reference by label: modify existing node */
+	status = "okay";
+};
+
+&i2c3 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	tcpc@50 {                                /* node name: generic-name@unit-address */
+		compatible = "nxp,ptn5110", "tcpci";
+		reg = <0x50>;
+		interrupt-parent = <&gpio4>;
+		interrupts = <19 IRQ_TYPE_LEVEL_LOW>;
+	};
+};
+```
+
+| Element | Meaning |
+|---|---|
+| `node-name@unit-address { }` | A device; unit address must match the first `reg` address |
+| `label: node` | Label to reference the node elsewhere (`&label`) |
+| `compatible` | List of strings, most specific first; drivers match on these |
+| `reg` | Address/size pairs in the parent's address space |
+| `status` | `"okay"` enables, `"disabled"` disables the node |
+| `<...>` | Cells (32-bit values); `"..."` strings; `[..]` bytes |
+| `&label` / phandle | Reference to another node (provider) |
+| `/delete-node/`, `/delete-property/` | Remove inherited content |
+
+## Addressing
+
+```dts
+soc@0 {
+	compatible = "simple-bus";
+	#address-cells = <1>;                   /* children's reg: 1 cell address */
+	#size-cells = <1>;                      /*                 1 cell size */
+	ranges = <0x0 0x0 0x0 0x3e000000>;      /* child addr → parent addr, size */
+
+	usb@38100000 {
+		reg = <0x38100000 0x10000>;
+	};
+};
+
+i2c@30a40000 {
+	#address-cells = <1>;
+	#size-cells = <0>;                      /* I2C devices have an address but no size */
+	sensor@48 { reg = <0x48>; };
+};
+```
+
+`ranges` translates child addresses to the parent bus; an empty `ranges;` means identity mapping. `dma-ranges` does the same for DMA addresses.
+
+## Provider/consumer bindings (specifiers)
+
+Many resources follow the pattern: the provider declares `#xxx-cells`, consumers reference it with a phandle plus that many cells.
+
+| Resource | Provider | Consumer property |
+|---|---|---|
+| Interrupts | `interrupt-controller; #interrupt-cells = <2>;` | `interrupts = <19 IRQ_TYPE_LEVEL_LOW>;` (+ `interrupt-parent`) or `interrupts-extended` |
+| GPIO | `gpio-controller; #gpio-cells = <2>;` | `reset-gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;` |
+| Clocks | `#clock-cells = <1>;` | `clocks = <&clk IMX8MP_CLK_USB_ROOT>; clock-names = "bus";` |
+| Resets | `#reset-cells = <1>;` | `resets = <&src 3>;` |
+| Regulators | regulator node | `vbus-supply = <&reg_usb_vbus>;` |
+| PHY | `#phy-cells = <0>;` | `phys = <&usb3_phy0>, <&usb3_phy0>; phy-names = "usb2-phy", "usb3-phy";` |
+| Pin control | pinctrl groups | `pinctrl-names = "default"; pinctrl-0 = <&pinctrl_usb>;` |
+
+## Graph bindings: connecting USB controller, connector and role switch
+
+Complex connections (display pipelines, camera links, Type-C) use **ports and endpoints** (OF graph):
+
+```dts title="Type-C connector linked to a dual-role controller"
+&usb_dwc3_0 {
+	dr_mode = "otg";
+	usb-role-switch;                          /* this controller registers a role switch */
+	status = "okay";
+
+	port {
+		usb3_drd_sw: endpoint {
+			remote-endpoint = <&typec_dr_sw>;
+		};
+	};
+};
+
+&tcpc {
+	connector {
+		compatible = "usb-c-connector";
+		label = "USB-C";
+		power-role = "dual";
+		data-role = "dual";
+		try-power-role = "sink";
+		source-pdos = <PDO_FIXED(5000, 900, PDO_FIXED_USB_COMM)>;
+		sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)>;
+		op-sink-microwatt = <15000000>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			port@0 {                          /* port 0: USB 2.0/3.x data role */
+				reg = <0>;
+				typec_dr_sw: endpoint {
+					remote-endpoint = <&usb3_drd_sw>;
+				};
+			};
+		};
+	};
+};
+```
+
+The Type-C port manager finds the role switch by following the graph, then calls `usb_role_switch_set_role()` when the cable orientation/data role is negotiated. See [USB Role Switch](/docs/usb-development/usb-role-switch) and [Type-C](/docs/usb-development/type-c).
+
+## Bindings and validation
+
+Every `compatible` used upstream must be documented by a **binding** in `Documentation/devicetree/bindings/`, written in YAML (json-schema). Validate your DTS against them:
+
+```bash
+pip install dtschema yamllint
+make ARCH=arm64 dt_binding_check DT_SCHEMA_FILES=usb/snps,dwc3.yaml   # check a binding
+make ARCH=arm64 CHECK_DTBS=y freescale/imx8mp-evk.dtb                 # check a DTB
+```
+
+## Reading the tree from a driver
+
+```c
+#include <linux/property.h>     /* firmware-agnostic (DT + ACPI): preferred */
+#include <linux/of.h>           /* DT-specific */
+
+u32 period = 500;
+device_property_read_u32(dev, "blink-period-ms", &period);           /* optional, keeps default */
+bool otg = device_property_read_bool(dev, "usb-role-switch");
+const char *mode;
+if (!device_property_read_string(dev, "dr_mode", &mode)) { /* "host", "peripheral", "otg" */ }
+
+struct device_node *np = of_get_child_by_name(dev->of_node, "connector");
+if (np) {
+	/* ... */
+	of_node_put(np);            /* OF iterators/getters take references: release them */
+}
+
+/* iterate children */
+struct fwnode_handle *child;
+device_for_each_child_node(dev, child) {
+	u32 reg;
+	if (fwnode_property_read_u32(child, "reg", &reg))
+		continue;
+}
+```
+
+## Overlays
+
+A **device tree overlay** (`.dtbo`) modifies a base tree — used for add-on boards (HATs, capes, display modules). Overlays are usually applied by the bootloader (U-Boot `fdt apply`) before the kernel starts.
+
+```dts title="add-sensor.dtso"
+/dts-v1/;
+/plugin/;
+
+&i2c3 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	sensor@48 {
+		compatible = "demo,tmp-sensor";
+		reg = <0x48>;
+	};
+};
+```
+
+```bash
+dtc -@ -I dts -O dtb -o add-sensor.dtbo add-sensor.dtso
+# U-Boot: fdt addr ${fdt_addr_r}; fdt resize 8192; load mmc 0:1 ${loadaddr} add-sensor.dtbo; fdt apply ${loadaddr}
+```
+The base DTB must be compiled with symbols (`dtc -@`, or `DTC_FLAGS=-@`) so labels can be resolved.
+
+## Linux commands
+
+```bash
+ls /sys/firmware/devicetree/base/                     # live tree as seen by the kernel
+cat /sys/firmware/devicetree/base/model; echo
+dtc -I fs -O dts /sys/firmware/devicetree/base > live.dts 2>/dev/null   # decompile live tree
+dtc -I dtb -O dts board.dtb > board.dts                # decompile a DTB
+fdtdump board.dtb | less
+grep -r . /sys/bus/platform/devices/*/of_node/compatible 2>/dev/null | head
+cat /sys/kernel/debug/devices_deferred                 # nodes whose drivers wait for providers
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Driver never probes | `status = "disabled"` in dtsi not overridden; `compatible` typo; node under wrong parent |
+| `dtc` warning `unit_address_vs_reg` | Unit address does not match `reg` |
+| Interrupt never fires | Wrong `interrupt-parent`, wrong trigger cell, pinctrl not applied |
+| `-EPROBE_DEFER` forever | Referenced provider (clock, regulator, PHY) disabled or its driver missing |
+| Changes have no effect | Bootloader loads a different DTB (check `/sys/firmware/devicetree/base/model`) |

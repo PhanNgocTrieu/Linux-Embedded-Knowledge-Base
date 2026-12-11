@@ -1,0 +1,133 @@
+---
+title: USB Host Controller
+description: Host controllers and their Linux drivers — the evolution UHCI/OHCI/EHCI/xHCI, the HCD abstraction (usb_hcd and hc_driver), companion controllers, platform glue for SoC controllers like DWC3, and how URBs become hardware descriptors.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Compare the host controller interface standards and their roles.
+  - Understand the HCD abstraction and how the USB core drives a controller.
+  - Describe how SoC controllers are instantiated through platform glue drivers.
+  - Debug host controller issues with debugfs and logs.
+related:
+  - usb-development/ehci
+  - usb-development/ohci
+  - usb-development/xhci
+  - usb-development/usb-core
+  - usb-development/usb-drd
+references:
+  - Linux kernel documentation, "USB Host Controller APIs" — https://docs.kernel.org/driver-api/usb/usb.html#host-controller-apis
+  - Intel, eXtensible Host Controller Interface for Universal Serial Bus (xHCI) Specification, Rev 1.2
+  - Intel, Enhanced Host Controller Interface Specification for USB, Rev 1.0
+  - include/linux/usb/hcd.h in the kernel source tree
+---
+
+## Overview
+
+A **host controller** is the hardware that turns the host's transfer requests into bus traffic. Standardized register interfaces ("HCIs") allow one generic OS driver per family. Linux implements each as a **host controller driver (HCD)** registered with the USB core through `struct hc_driver`.
+
+## HCI generations
+
+| Interface | Speeds | Origin | Linux driver | Notes |
+|---|---|---|---|---|
+| UHCI | LS/FS | Intel | `uhci-hcd` | Software-heavy scheduling; legacy PCs |
+| OHCI | LS/FS | Compaq/Microsoft/NSC | `ohci-hcd` (+ `ohci-platform`, `ohci-pci`) | More done in hardware; common on older SoCs |
+| EHCI | HS only | Intel | `ehci-hcd` (+ platform/PCI glue) | Needs a companion (UHCI/OHCI) or integrated TT for LS/FS devices |
+| xHCI | LS/FS/HS/SS/SS+ | Intel | `xhci-hcd` (+ `xhci-plat-hcd`, `xhci-pci`) | One controller for all speeds; hardware manages device slots and rings |
+
+```mermaid
+flowchart LR
+  subgraph Legacy["USB 2.0 era (pre-2010)"]
+    E["EHCI<br/>(HS)"] -.->|"port routing to companion<br/>for LS/FS devices"| O["OHCI/UHCI<br/>(LS/FS)"]
+  end
+  subgraph Modern["USB 3.x era"]
+    X["xHCI<br/>(all speeds,<br/>2 root hubs: USB2 + USB3)"]
+  end
+  Legacy -->|"replaced by"| Modern
+```
+
+Details per controller: [EHCI](/docs/usb-development/ehci), [OHCI](/docs/usb-development/ohci), [xHCI](/docs/usb-development/xhci).
+
+## The HCD abstraction
+
+```c title="include/linux/usb/hcd.h (selected hc_driver operations)"
+struct hc_driver {
+	const char *description;
+	size_t hcd_priv_size;
+	irqreturn_t (*irq)(struct usb_hcd *hcd);
+	int flags;                           /* HCD_USB2, HCD_USB3, HCD_SHARED, HCD_BH ... */
+	int (*reset)(struct usb_hcd *hcd);
+	int (*start)(struct usb_hcd *hcd);
+	void (*stop)(struct usb_hcd *hcd);
+	int (*urb_enqueue)(struct usb_hcd *hcd, struct urb *urb, gfp_t mem_flags);
+	int (*urb_dequeue)(struct usb_hcd *hcd, struct urb *urb, int status);
+	void (*endpoint_disable)(struct usb_hcd *hcd, struct usb_host_endpoint *ep);
+	int (*hub_status_data)(struct usb_hcd *hcd, char *buf);       /* root hub */
+	int (*hub_control)(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
+			   u16 wIndex, char *buf, u16 wLength);
+	int (*bus_suspend)(struct usb_hcd *);
+	int (*bus_resume)(struct usb_hcd *);
+	/* xHCI-specific: alloc_dev, address_device, check_bandwidth, add_endpoint ... */
+};
+```
+
+Flow of one URB:
+
+```mermaid
+sequenceDiagram
+  participant CD as Class driver
+  participant CORE as usbcore (hcd.c)
+  participant HCD as HCD (e.g. xhci)
+  participant HW as Controller HW
+  CD->>CORE: usb_submit_urb(urb)
+  CORE->>CORE: checks, DMA-map buffer (usb_hcd_map_urb_for_dma)
+  CORE->>HCD: hc_driver.urb_enqueue
+  HCD->>HW: write TRBs to transfer ring, ring doorbell
+  HW->>HW: execute transactions on the bus
+  HW->>HCD: event ring entry + interrupt
+  HCD->>CORE: usb_hcd_giveback_urb (often via BH/tasklet)
+  CORE->>CD: urb->complete(urb)
+```
+
+The **root hub** is emulated: the core sends hub class requests to `hub_control`, which the HCD translates into port register accesses, so the hub driver handles root ports exactly like external hub ports.
+
+## SoC controllers: glue + core
+
+On SoCs, the controller IP (Synopsys DWC3, Cadence CDNS3, ChipIdea, MUSB) is wrapped by vendor-specific logic (clocks, resets, PHY interface, wakeup). Linux mirrors this with layered drivers:
+
+```mermaid
+flowchart TB
+  DT["DT: usb@38100000 (glue node)<br/>└ usb@38100000 dwc3 child"] --> GLUE["Glue driver<br/>(dwc3-imx8mp, dwc3-qcom, dwc3-of-simple)"]
+  GLUE --> DWC3["dwc3 core driver<br/>(mode: host / device / otg)"]
+  DWC3 -->|"host role"| XP["creates 'xhci-hcd' platform device<br/>→ xhci-plat-hcd → xhci-hcd"]
+  DWC3 -->|"device role"| GAD["dwc3 gadget (UDC)"]
+  DWC3 --> PHY["generic PHY (usb2-phy, usb3-phy)"]
+```
+
+The DWC3 controller contains an xHCI-compatible host; in host role the dwc3 driver registers an `xhci-hcd` platform device and the generic `xhci-plat` driver takes over.
+
+```bash
+ls /sys/bus/platform/devices/ | grep -iE 'usb|xhci|dwc3'
+readlink /sys/bus/platform/devices/xhci-hcd.1.auto/driver
+cat /sys/bus/usb/devices/usb1/{product,manufacturer,speed}
+```
+
+## Debugging host controllers
+
+```bash
+dmesg | grep -iE 'xhci|ehci|ohci|dwc3'
+ls /sys/kernel/debug/usb/                 # xhci/, ehci/, ohci/, dwc3 dirs
+cat /sys/kernel/debug/usb/xhci/*/reg-cap  # xHCI capability registers
+echo 'module xhci_hcd +p' | sudo tee /sys/kernel/debug/dynamic_debug/control
+# tracing xHCI internals
+echo 1 | sudo tee /sys/kernel/tracing/events/xhci-hcd/enable
+```
+
+## Common problems
+
+| Message | Meaning |
+|---|---|
+| `xhci-hcd: xHCI host not responding to stop endpoint command` | Controller hang — often firmware/silicon issue; HCD declares host dead |
+| `HC died; cleaning up` | Controller removed from bus or fatal error |
+| `ehci-pci: port X: unable to enumerate` | See enumeration debugging |
+| `Host halt failed` / `xHCI host controller not responding, assume dead` | Clocks/power to controller cut (PM bug) |

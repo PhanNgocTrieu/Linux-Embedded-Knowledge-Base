@@ -1,0 +1,111 @@
+---
+title: USB CDC
+description: The Communications Device Class family — communication and data interfaces, functional descriptors (header, union, call management, ethernet), subclasses ACM, ECM, NCM, EEM, MBIM, notifications, and the Linux host drivers and gadget functions for each.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe the structure of a CDC function with communication and data interfaces.
+  - Decode CDC functional descriptors and notifications.
+  - Map CDC subclasses to their purposes and Linux drivers.
+  - Set up a CDC ACM serial gadget and use it from the host.
+related:
+  - usb-development/usb-ecm
+  - usb-development/usb-ncm
+  - usb-development/usb-rndis
+  - usb-development/usb-class-driver
+  - usb-development/usb-gadget
+references:
+  - USB-IF, Universal Serial Bus Class Definitions for Communications Devices, Revision 1.2
+  - USB-IF, Universal Serial Bus Communications Class Subclass Specification for PSTN Devices, Revision 1.2 (ACM)
+  - include/uapi/linux/usb/cdc.h in the kernel source tree
+  - drivers/usb/class/cdc-acm.c and drivers/usb/gadget/function/f_acm.c in the kernel source tree
+---
+
+## Overview
+
+The **Communications Device Class (CDC)** standardizes modems, serial adapters, network adapters and mobile broadband devices. It is the most important class family for embedded Linux gadgets: **ACM** gives a serial console over USB, **ECM/NCM** give Ethernet over USB.
+
+## Structure of a CDC function
+
+```mermaid
+flowchart TB
+  IAD["Interface Association (class 0x02)"] --> CI["Communication interface<br/>class 0x02, subclass (ACM 0x02 / ECM 0x06 / NCM 0x0D)"]
+  IAD --> DI["Data interface<br/>class 0x0A"]
+  CI --> FD["Functional descriptors (CS_INTERFACE):<br/>Header, Union, Call Mgmt, ACM / Ethernet / NCM"]
+  CI --> NE["Interrupt IN endpoint<br/>(notifications)"]
+  DI --> A0["alt 0: no endpoints (ECM/NCM)"]
+  DI --> A1["alt 1: bulk IN + bulk OUT (data)"]
+```
+
+| Functional descriptor | Content |
+|---|---|
+| **Header** | CDC spec version (`bcdCDC`) — must come first |
+| **Union** | Master (communication) interface number → slave (data) interface numbers |
+| **Call Management** | (ACM) whether call management is done over data interface |
+| **ACM** | Supported line coding/break capabilities |
+| **Ethernet Networking** | MAC address string index, statistics, `wMaxSegmentSize`, multicast filters |
+| **NCM** | NCM version and network capabilities |
+
+## Subclasses
+
+| Subclass | Code | Use | Linux host | Linux gadget |
+|---|---|---|---|---|
+| ACM (Abstract Control Model) | 0x02 | Virtual serial port / modem AT commands | `cdc_acm` → `/dev/ttyACM*` | `f_acm` → `/dev/ttyGS*` |
+| ECM (Ethernet Control Model) | 0x06 | Ethernet frames, one per transfer | `cdc_ether` | `f_ecm` |
+| NCM (Network Control Model) | 0x0D | Aggregated Ethernet frames (NTBs) | `cdc_ncm` | `f_ncm` |
+| EEM (Ethernet Emulation Model) | 0x0C | Simple Ethernet with in-band framing | `cdc_eem` | `f_eem` |
+| MBIM | 0x0E | Mobile broadband (LTE/5G modems) | `cdc_mbim` + `cdc-wdm` | — |
+| WDM | 0x09 | Device management channel | `cdc-wdm` | — |
+
+## Notifications
+
+The communication interface's interrupt endpoint carries notifications with the same 8-byte header as a SETUP packet:
+
+| Notification | Used by | Meaning |
+|---|---|---|
+| `NETWORK_CONNECTION` (0x00) | ECM/NCM | Link up/down → netdev carrier |
+| `CONNECTION_SPEED_CHANGE` (0x2A) | ECM/NCM | Up/down bit rates |
+| `SERIAL_STATE` (0x20) | ACM | DCD/DSR/break/ring and error bits |
+| `RESPONSE_AVAILABLE` (0x01) | WDM/MBIM | Encapsulated response ready |
+
+Class requests on EP0 configure the function: ACM `SET_LINE_CODING` (baud/format — meaningless for virtual ports but sent by terminal programs), `SET_CONTROL_LINE_STATE` (DTR/RTS); ECM `SET_ETHERNET_PACKET_FILTER`; NCM `GET_NTB_PARAMETERS`, `SET_NTB_INPUT_SIZE`.
+
+## Practical: serial console over USB (ACM gadget)
+
+```bash title="Board"
+G=/sys/kernel/config/usb_gadget/g1
+mkdir -p $G/functions/acm.gs0 && ln -s $G/functions/acm.gs0 $G/configs/c.1/
+# (after the rest of the gadget is set up and bound)
+systemctl start serial-getty@ttyGS0.service      # login prompt over USB
+```
+
+```bash title="Host"
+dmesg | tail      # cdc_acm 1-1:1.2: ttyACM0: USB ACM device
+picocom /dev/ttyACM0      # baud rate setting is irrelevant for virtual ACM
+```
+
+```mermaid
+sequenceDiagram
+  participant T as Host terminal
+  participant A as cdc_acm (host)
+  participant F as f_acm (gadget)
+  participant G as getty on ttyGS0
+  T->>A: open /dev/ttyACM0
+  A->>F: SET_LINE_CODING, SET_CONTROL_LINE_STATE (DTR=1)
+  F->>G: tty connect/carrier
+  T->>A: write login name
+  A->>F: bulk OUT
+  F->>G: tty input
+  G->>F: password prompt, bulk IN
+  F->>A: data
+  A->>T: read
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `/dev/ttyACM0` appears but no output | No process reading/writing `ttyGS0`, or gadget function not in active configuration |
+| ModemManager grabs `ttyACM0` and sends AT commands | Add udev `ENV{ID_MM_DEVICE_IGNORE}="1"` for your VID/PID |
+| CDC device not recognized on older Windows | Needs INF (pre-Windows 10) — Windows 10+ has `usbser.sys` for ACM and `UsbNcm` for NCM |

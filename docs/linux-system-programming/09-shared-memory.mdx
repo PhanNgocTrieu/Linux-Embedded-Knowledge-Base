@@ -1,0 +1,172 @@
+---
+title: Shared Memory
+description: The fastest IPC — POSIX shared memory objects, System V segments and memfd — how the kernel maps the same pages into several processes, and how to synchronize a shared ring buffer correctly.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Create and map POSIX shared memory objects and memfd regions.
+  - Explain how shared mappings work at the page-table level.
+  - Synchronize producers and consumers with process-shared mutexes or semaphores.
+  - Pass shared memory between processes through file descriptors.
+related:
+  - linux-system-programming/ipc
+  - linux-system-programming/memory-mapping
+  - linux-system-programming/mutex-and-semaphore
+  - linux-kernel/virtual-memory
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 48 "System V Shared Memory", Ch. 54 "POSIX Shared Memory"
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 15.9 "Shared Memory"
+  - shm_overview(7) — https://man7.org/linux/man-pages/man7/shm_overview.7.html
+  - memfd_create(2) — https://man7.org/linux/man-pages/man2/memfd_create.2.html
+---
+
+## Overview
+
+With **shared memory**, two or more processes map the same physical pages into their address spaces. A store by one process is immediately visible to the others — no system call, no copy. It is the backbone of high-bandwidth embedded pipelines: camera frames, audio buffers, sensor fusion data between processes.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph A["Process A (producer)"]
+    VA["virtual 0x7f12_3400_0000"]
+  end
+  subgraph B["Process B (consumer)"]
+    VB["virtual 0x7f88_1000_0000"]
+  end
+  subgraph K["Kernel"]
+    SHM["tmpfs inode /dev/shm/frames<br/>(page cache pages)"]
+  end
+  VA -->|"page table entries"| P["Physical pages<br/>frame 0x8a000.. 0x8a0ff"]
+  VB -->|"page table entries"| P
+  SHM --- P
+```
+
+- POSIX shared memory objects are files in a **tmpfs** mounted at `/dev/shm`. `shm_open()` opens one; `mmap(MAP_SHARED)` maps it.
+- The same physical page may appear at **different virtual addresses** in each process — store **offsets**, never raw pointers, inside shared memory.
+- Pages are allocated lazily on first touch (page fault) and counted as `Shmem` in `/proc/meminfo`.
+
+## Mechanisms compared
+
+| API | Name / handle | Notes |
+|---|---|---|
+| `shm_open` + `ftruncate` + `mmap` | `/name` in `/dev/shm` | POSIX, recommended for named sharing |
+| `memfd_create` + `mmap` | Anonymous fd | Pass fd via Unix socket (`SCM_RIGHTS`); supports **sealing** (`F_SEAL_SHRINK`, `F_SEAL_WRITE`) |
+| `mmap(MAP_SHARED \| MAP_ANONYMOUS)` before `fork` | None | Parent/child only |
+| `shmget` + `shmat` | Integer key | System V legacy |
+| DMA-BUF fds | fd from a driver | Hardware buffers (GPU, camera, display) shared zero-copy |
+
+## Implementation: shared ring buffer between processes
+
+```c title="shm_common.h"
+#include <pthread.h>
+#include <stdint.h>
+#define SHM_NAME "/sensor-ring"
+#define SLOTS 128
+
+struct sample { uint64_t ts_ns; int32_t value; };
+
+struct ring {
+	pthread_mutex_t lock;          /* PTHREAD_PROCESS_SHARED */
+	pthread_cond_t  ready;         /* PTHREAD_PROCESS_SHARED */
+	uint32_t head, tail;           /* indexes, not pointers */
+	struct sample data[SLOTS];
+};
+```
+
+```c title="producer.c"
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+#include "shm_common.h"
+
+int main(void)
+{
+	int fd = shm_open(SHM_NAME, O_CREAT | O_RDWR | O_CLOEXEC, 0660);
+	if (fd < 0 || ftruncate(fd, sizeof(struct ring)) < 0) { perror("shm"); return 1; }
+
+	struct ring *r = mmap(NULL, sizeof(*r), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (r == MAP_FAILED) { perror("mmap"); return 1; }
+	close(fd);                                  /* mapping stays valid */
+
+	pthread_mutexattr_t ma;  pthread_condattr_t ca;
+	pthread_mutexattr_init(&ma);
+	pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+	pthread_mutexattr_setrobust(&ma, PTHREAD_MUTEX_ROBUST);
+	pthread_condattr_init(&ca);
+	pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+	pthread_mutex_init(&r->lock, &ma);
+	pthread_cond_init(&r->ready, &ca);
+	r->head = r->tail = 0;
+
+	for (int i = 0; ; i++) {
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		pthread_mutex_lock(&r->lock);
+		r->data[r->head % SLOTS] = (struct sample){ ts.tv_sec * 1000000000ull + ts.tv_nsec, i };
+		r->head++;
+		if (r->head - r->tail > SLOTS)          /* overwrite oldest when full */
+			r->tail = r->head - SLOTS;
+		pthread_cond_signal(&r->ready);
+		pthread_mutex_unlock(&r->lock);
+		usleep(10000);
+	}
+}
+```
+
+```c title="consumer.c (core loop)"
+int fd = shm_open(SHM_NAME, O_RDWR | O_CLOEXEC, 0);
+struct ring *r = mmap(NULL, sizeof(*r), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+for (;;) {
+	pthread_mutex_lock(&r->lock);
+	while (r->tail == r->head)
+		pthread_cond_wait(&r->ready, &r->lock);
+	struct sample s = r->data[r->tail % SLOTS];
+	r->tail++;
+	pthread_mutex_unlock(&r->lock);
+	printf("ts=%llu value=%d\n", (unsigned long long)s.ts_ns, s.value);
+}
+```
+
+Build with `gcc -O2 -pthread producer.c -o producer` (older glibc needs `-lrt` for `shm_open`).
+
+**Function relationships:** the producer creates and sizes the object, maps it, initializes the process-shared mutex and condition variable *once*, then appends samples under the lock and signals. The consumer maps the same object and waits on the condition variable. Because both use indices modulo `SLOTS`, addresses inside the region never matter.
+
+<Callout type="warning">
+Initialization race: the consumer must not use the mutex before the producer initialized it. Real code adds a "magic/ready" field set last (with a release barrier), or lets a single owner create the object before starting consumers (e.g. with systemd ordering).
+</Callout>
+
+## Lock-free variant (single producer, single consumer)
+
+With exactly one writer and one reader, C11 atomics avoid locks:
+
+```c
+#include <stdatomic.h>
+/* producer */  r->data[h % SLOTS] = s;  atomic_store_explicit(&r->head, h + 1, memory_order_release);
+/* consumer */  uint32_t h = atomic_load_explicit(&r->head, memory_order_acquire);  /* then read slots < h */
+```
+
+The release/acquire pair guarantees that the consumer sees the slot data before it sees the new `head`. Arm CPUs reorder memory accesses aggressively — without these barriers the code may work on x86 and fail on Arm.
+
+## Linux commands
+
+```bash
+ls -l /dev/shm                         # POSIX objects
+grep -E 'Shmem|ShmemHugePages' /proc/meminfo
+pmap -x $(pgrep consumer) | grep sensor   # mapping in the consumer
+ipcs -m                                 # System V segments
+df -h /dev/shm                          # tmpfs size limit (default 50% RAM)
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `SIGBUS` when accessing the mapping | Object smaller than mapping — `ftruncate()` missing |
+| Pointer inside shared struct crashes in other process | Different mapping addresses — store offsets |
+| Data appears stale/out-of-order on Arm only | Missing memory barriers in lock-free code |
+| `/dev/shm` fills up | Objects never `shm_unlink()`ed after crashes |
+| Consumer hangs forever after producer crash | Mutex held by dead process — use robust mutex and handle `EOWNERDEAD` |

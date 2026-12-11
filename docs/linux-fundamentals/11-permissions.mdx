@@ -1,0 +1,134 @@
+---
+title: Permissions
+description: Users, groups and the Unix permission model — rwx bits, setuid/setgid/sticky, umask, ACLs, capabilities, and how device-node permissions are managed on embedded systems.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Read and set file permissions in symbolic and octal form.
+  - Explain how the kernel decides whether an access is allowed.
+  - Use capabilities instead of running services as root.
+  - Give a non-root service access to a device node safely.
+related:
+  - linux-fundamentals/filesystem-hierarchy
+  - linux-fundamentals/udev
+  - linux-system-services/udev-rules
+  - linux-system-services/service-management
+references:
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 2.17 "File Modes and Permissions", Ch. 7.9 "Users"
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 9 "Process Credentials", Ch. 15 "File Attributes", Ch. 39 "Capabilities"
+  - capabilities(7) manual page — https://man7.org/linux/man-pages/man7/capabilities.7.html
+  - credentials(7) manual page — https://man7.org/linux/man-pages/man7/credentials.7.html
+---
+
+## Overview
+
+Linux is a multi-user system. Every process runs with a set of **credentials** (user ID, group IDs, capabilities), and every file has an **owner**, a **group** and **permission bits**. On each `open()`, `execve()` or similar call the kernel compares the two and allows or denies the access. On embedded products this model is the first line of defence: the HMI should not be able to rewrite the bootloader partition.
+
+## Core concepts
+
+### Permission bits
+```console
+$ ls -l /dev/ttyACM0 /usr/bin/passwd /tmp -d
+crw-rw----  1 root dialout 166, 0 Dec 11 10:00 /dev/ttyACM0
+-rwsr-xr-x  1 root root     59976 Feb  6  2024 /usr/bin/passwd
+drwxrwxrwt 12 root root       300 Dec 11 10:05 /tmp
+```
+
+```text
+ c  rw-  rw-  ---
+ │   │    │    └─ others: no access
+ │   │    └────── group (dialout): read, write
+ │   └─────────── owner (root): read, write
+ └─────────────── type: character device
+```
+
+| Bit | On a file | On a directory |
+|---|---|---|
+| `r` (4) | read content | list names |
+| `w` (2) | modify content | create/delete/rename entries |
+| `x` (1) | execute | enter (`cd`), access entries by name |
+| setuid `s` (4000) | run with file owner's UID | — |
+| setgid `s` (2000) | run with file group's GID | new files inherit directory's group |
+| sticky `t` (1000) | — | only owner may delete own files (`/tmp`) |
+
+Octal form: `chmod 0750 app` = owner rwx, group r-x, others none.
+
+### umask
+New files get mode `0666 & ~umask`, directories `0777 & ~umask`. With umask `022` → files `644`, directories `755`. Services can set `UMask=` in their systemd unit.
+
+## How the kernel checks access
+
+```mermaid
+flowchart TB
+  S["open('/dev/ttyACM0', O_RDWR) by process<br/>fsuid=1000, groups=(1000, 20 dialout)"] --> R{"fsuid == 0 and<br/>CAP_DAC_OVERRIDE?"}
+  R -- yes --> OK["Allowed"]
+  R -- no --> O{"fsuid == file owner?"}
+  O -- yes --> OB["Use owner bits"]
+  O -- no --> G{"file group in<br/>process groups?"}
+  G -- yes --> GB["Use group bits"]
+  G -- no --> OT["Use 'other' bits"]
+  OB & GB & OT --> ACL["POSIX ACL entries<br/>(if present)"] --> LSM["LSM hooks<br/>(SELinux, AppArmor, Smack)"]
+  LSM --> D{"all checks pass?"}
+  D -- yes --> OK
+  D -- no --> E["-EACCES / -EPERM"]
+```
+
+Important detail: only **one** class (owner, group or other) is used — if you are the owner but the owner bits deny access, group bits are not consulted. Linux Security Modules (SELinux, AppArmor, Smack — the latter common in automotive, e.g. Tizen/AGL) can deny access even when the Unix bits allow it.
+
+## Capabilities: splitting root
+
+Traditional root (UID 0) bypasses every check. Capabilities divide that power into ~40 units, so a service gets only what it needs:
+
+| Capability | Allows |
+|---|---|
+| `CAP_NET_ADMIN` | Configure interfaces, routes, firewall |
+| `CAP_NET_BIND_SERVICE` | Bind ports below 1024 |
+| `CAP_NET_RAW` | Raw sockets (ping, packet capture) |
+| `CAP_SYS_ADMIN` | Many admin operations (mount, …) — avoid, it is "the new root" |
+| `CAP_SYS_MODULE` | Load kernel modules |
+| `CAP_SYS_NICE` | Raise priority, set RT scheduling |
+| `CAP_SYS_RAWIO` | Raw I/O port and `/dev/mem` access |
+| `CAP_DAC_OVERRIDE` | Bypass file permission checks |
+
+In a systemd unit:
+```ini
+[Service]
+User=usbmgr
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+```
+
+## Device node permissions
+
+Device nodes are created by the kernel in `devtmpfs` (root:root, mode from the driver), then **udev** adjusts owner, group and mode by rules:
+
+```text title="/etc/udev/rules.d/70-usb-serial.rules"
+# Give the 'dialout' group access to a specific USB CDC-ACM device
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2fe3", ATTRS{idProduct}=="0100", GROUP="dialout", MODE="0660", SYMLINK+="mydevice"
+```
+
+Then add the service user to the group (`usermod -aG dialout usbmgr`) or use `SupplementaryGroups=dialout` in the unit. See [udev Rules](/docs/linux-system-services/udev-rules).
+
+## Linux commands
+
+```bash
+id                              # your uid, gid, groups
+stat -c '%A %a %U:%G %n' file   # symbolic + octal mode, owner
+chmod u+x,go-w script.sh; chmod 0640 secret.conf
+chown app:app /var/lib/app -R
+getfacl file; setfacl -m u:usbmgr:rw /dev/ttyACM0
+getcap /usr/bin/ping; setcap cap_net_raw+ep ./mytool
+grep Cap /proc/PID/status; capsh --decode=0000000000003000
+find / -perm -4000 -type f 2>/dev/null   # audit setuid binaries
+```
+
+## Common problems
+
+| Symptom | Cause / fix |
+|---|---|
+| `Permission denied` on `/dev/...` as normal user | Missing group membership or udev rule; log out/in after `usermod` |
+| Works as root, fails as service user | Missing capability; check with `strace -f -e trace=%file,%process` for EACCES/EPERM |
+| `Operation not permitted` even as root | Capability dropped by systemd `CapabilityBoundingSet`, or LSM denial — check audit log / `dmesg` |
+| Script not executable after copying from Windows/FAT | FAT has no Unix modes; mount with `fmask`/`dmask` or `chmod` after copying |

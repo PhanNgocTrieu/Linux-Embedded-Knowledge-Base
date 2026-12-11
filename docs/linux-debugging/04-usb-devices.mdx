@@ -1,0 +1,85 @@
+---
+title: usb-devices
+description: Using the usb-devices script and the underlying sysfs files to get a compact per-device summary — topology lines, speeds, power, configurations, interfaces and bound drivers — plus the legacy /sys/kernel/debug/usb/devices format.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Read the usb-devices output format (T, D, P, S, C, I, E lines).
+  - Identify bound drivers and power settings for each interface.
+  - Fall back to sysfs when tools are not installed on the target.
+related:
+  - linux-debugging/lsusb
+  - linux-debugging/usb-debugging
+  - linux-debugging/sysfs
+  - usb-development/usb-architecture
+references:
+  - usb-devices(1) manual page (usbutils) — https://man7.org/linux/man-pages/man1/usb-devices.1.html
+  - Linux kernel ABI documentation, sysfs-bus-usb — https://docs.kernel.org/admin-guide/abi-testing.html
+---
+
+## Overview
+
+`usb-devices` is a small shell script from usbutils that walks `/sys/bus/usb/devices` and prints a compact block per device in the format of the old `/proc/bus/usb/devices` file. It shows the information you usually need in one view: topology, speed, IDs, power, configurations, interfaces and **drivers**.
+
+## Output format
+
+```text
+T:  Bus=01 Lev=02 Prnt=02 Port=01 Cnt=01 Dev#=  4 Spd=480  MxCh= 0
+D:  Ver= 2.10 Cls=00(>ifc ) Sub=00 Prot=00 MxPS=64 #Cfgs=  2
+P:  Vendor=0bda ProdID=8153 Rev=31.00
+S:  Manufacturer=Realtek
+S:  Product=USB 10/100/1000 LAN
+S:  SerialNumber=000001
+C:  #Ifs= 1 Cfg#= 1 Atr=a0 MxPwr=350mA
+I:  If#= 0 Alt= 0 #EPs= 3 Cls=ff(vend.) Sub=ff Prot=00 Driver=r8152
+```
+
+| Line | Content |
+|---|---|
+| `T:` | Topology: bus, level (depth), parent device, port, speed (`Spd=` Mbit/s), max children |
+| `D:` | Device descriptor: USB version, class, EP0 max packet, number of configurations |
+| `P:` | Vendor/Product ID, device release |
+| `S:` | Strings |
+| `C:` | Active configuration (`*` in some versions): interfaces, attributes, max power |
+| `I:` | Interface: number, altsetting, endpoints, class, **bound driver** |
+| `E:` | Endpoints (in the debugfs version) |
+
+```mermaid
+flowchart LR
+  T["T: where is it?"] --> D["D/P/S: what is it?"]
+  D --> C["C: which config, how much power?"]
+  C --> I["I: which interfaces, which driver?"]
+```
+
+## Usage
+
+```bash
+usb-devices
+usb-devices | grep -B5 'Driver=(none)'       # interfaces without a driver
+usb-devices | awk '/^T:/{t=$0} /Driver=/{print t; print}'
+sudo cat /sys/kernel/debug/usb/devices        # kernel-generated, includes E: endpoint lines
+```
+
+## Without usbutils on the target
+
+```bash
+for d in /sys/bus/usb/devices/[0-9]*-[0-9]*; do
+  case "$d" in *:*) continue;; esac
+  printf '%s %s:%s speed=%s %s\n' "${d##*/}" "$(cat $d/idVendor)" "$(cat $d/idProduct)" \
+    "$(cat $d/speed)" "$(cat $d/product 2>/dev/null)"
+  for i in "$d":*; do
+    [ -e "$i/bInterfaceClass" ] || continue
+    printf '   if %s class=%s driver=%s\n' "${i##*:}" "$(cat $i/bInterfaceClass)" \
+      "$(basename "$(readlink $i/driver)" 2>/dev/null)"
+  done
+done
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `Driver=(none)` | No matching driver loaded — check `modalias`, kernel config |
+| `MxPwr` high and device unstable on bus-powered hub | Power budget exceeded |
+| `/sys/kernel/debug/usb/devices` missing | debugfs not mounted (`mount -t debugfs none /sys/kernel/debug`) or `CONFIG_DEBUG_FS` off |

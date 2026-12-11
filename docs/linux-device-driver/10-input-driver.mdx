@@ -1,0 +1,177 @@
+---
+title: Input Driver
+description: The Linux input subsystem — input_dev, event types and codes, reporting events, evdev, the gpio-keys driver, writing a button/rotary driver, and testing with evtest and libinput.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain the input subsystem layers (drivers, input core, handlers).
+  - Register an input device and report key, relative and absolute events.
+  - Configure buttons via gpio-keys in the device tree without writing code.
+  - Test input devices with evtest and understand how USB HID devices reach the same interface.
+related:
+  - linux-device-driver/gpio-driver
+  - linux-device-driver/interrupt-handling
+  - usb-development/usb-hid
+  - linux-device-driver/device-tree
+references:
+  - Sreekrishnan Venkateswaran, Essential Linux Device Drivers — Ch. 7 "Input Drivers"
+  - Linux kernel documentation, "Input Subsystem" — https://docs.kernel.org/input/input.html
+  - Linux kernel documentation, "Creating an input device driver" — https://docs.kernel.org/input/input-programming.html
+  - include/uapi/linux/input-event-codes.h, drivers/input/keyboard/gpio_keys.c in the kernel source tree
+---
+
+## Overview
+
+The **input subsystem** unifies keyboards, mice, touchscreens, buttons, rotary encoders, joysticks and steering-wheel controls. Every input driver produces the same kind of events (`struct input_event`: type, code, value, timestamp), and user space reads them from `/dev/input/eventN` regardless of whether the device is a GPIO button, an I2C touch controller or a USB HID keyboard.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Drivers["Input device drivers"]
+    D1["gpio-keys (buttons)"]
+    D2["I2C touchscreen (goodix, edt-ft5x06)"]
+    D3["usbhid → hid-input"]
+    D4["rotary-encoder"]
+  end
+  CORE["Input core<br/>(drivers/input/input.c)<br/>struct input_dev, event filtering"]
+  subgraph Handlers["Handlers"]
+    EV["evdev → /dev/input/eventN"]
+    KBD["keyboard handler → VT console"]
+  end
+  D1 & D2 & D3 & D4 -->|"input_report_*(), input_sync()"| CORE
+  CORE --> EV --> US["libinput / Qt / Wayland compositor / your app"]
+  CORE --> KBD
+```
+
+## Event model
+
+| Type | Codes (examples) | Value |
+|---|---|---|
+| `EV_KEY` | `KEY_ENTER`, `KEY_VOLUMEUP`, `BTN_LEFT`, `BTN_TOUCH` | 1 press, 0 release, 2 autorepeat |
+| `EV_REL` | `REL_X`, `REL_Y`, `REL_WHEEL` | Relative movement |
+| `EV_ABS` | `ABS_X`, `ABS_Y`, `ABS_MT_POSITION_X`, `ABS_MT_SLOT` | Absolute position (touch, joystick) |
+| `EV_SW` | `SW_LID`, `SW_HEADPHONE_INSERT` | Switch state |
+| `EV_SYN` | `SYN_REPORT` | End of a consistent group of events |
+
+Events are grouped into **frames** terminated by `SYN_REPORT` (`input_sync()`); consumers apply a whole frame atomically (e.g. X and Y of the same touch).
+
+## No code needed: gpio-keys
+
+For buttons wired to GPIOs, the generic `gpio-keys` driver handles debounce, interrupts and wakeup:
+
+```dts
+gpio-keys {
+	compatible = "gpio-keys";
+
+	key-volume-up {
+		label = "Volume Up";
+		linux,code = <KEY_VOLUMEUP>;          /* from dt-bindings/input/input.h */
+		gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+		debounce-interval = <20>;
+	};
+
+	key-power {
+		label = "Power";
+		linux,code = <KEY_POWER>;
+		gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+		wakeup-source;                        /* can wake the system from suspend */
+	};
+};
+```
+
+## Implementation: custom input driver (rotary knob over I2C)
+
+```c title="demo_knob.c (essentials)"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/i2c.h>
+#include <linux/input.h>
+#include <linux/interrupt.h>
+#include <linux/module.h>
+
+struct demo_knob {
+	struct i2c_client *client;
+	struct input_dev *input;
+};
+
+/* Threaded IRQ: I2C reads sleep */
+static irqreturn_t demo_knob_irq(int irq, void *data)
+{
+	struct demo_knob *k = data;
+	s32 delta = i2c_smbus_read_byte_data(k->client, 0x10);   /* signed steps since last read */
+	s32 btn   = i2c_smbus_read_byte_data(k->client, 0x11);
+
+	if (delta < 0 || btn < 0)
+		return IRQ_NONE;
+	input_report_rel(k->input, REL_DIAL, (s8)delta);
+	input_report_key(k->input, KEY_ENTER, btn & 1);
+	input_sync(k->input);                                    /* end of frame */
+	return IRQ_HANDLED;
+}
+
+static int demo_knob_probe(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	struct demo_knob *k;
+	int ret;
+
+	k = devm_kzalloc(dev, sizeof(*k), GFP_KERNEL);
+	if (!k)
+		return -ENOMEM;
+	k->client = client;
+
+	k->input = devm_input_allocate_device(dev);
+	if (!k->input)
+		return -ENOMEM;
+	k->input->name = "Demo rotary knob";
+	k->input->id.bustype = BUS_I2C;
+	input_set_capability(k->input, EV_REL, REL_DIAL);       /* declare what we report */
+	input_set_capability(k->input, EV_KEY, KEY_ENTER);
+
+	ret = devm_request_threaded_irq(dev, client->irq, NULL, demo_knob_irq,
+					IRQF_ONESHOT, "demo-knob", k);
+	if (ret)
+		return ret;
+
+	return input_register_device(k->input);                  /* /dev/input/eventN appears */
+}
+
+static const struct of_device_id demo_knob_of_match[] = {
+	{ .compatible = "demo,knob" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, demo_knob_of_match);
+
+static struct i2c_driver demo_knob_driver = {
+	.driver = { .name = "demo-knob", .of_match_table = demo_knob_of_match },
+	.probe = demo_knob_probe,
+};
+module_i2c_driver(demo_knob_driver);
+MODULE_LICENSE("GPL");
+```
+
+### Explanation
+- `devm_input_allocate_device()` + `input_register_device()` — a managed input device is unregistered automatically on unbind.
+- `input_set_capability()` declares event types/codes; the core drops events the device did not declare.
+- The interrupt is **threaded** because reading the chip over I2C sleeps; `client->irq` is filled from the DT `interrupts` property.
+- For touchscreens use the multi-touch helpers (`input_mt_init_slots()`, `input_mt_slot()`, `input_mt_report_slot_state()`) and `touchscreen_parse_properties()`.
+
+## Testing
+
+```bash
+cat /proc/bus/input/devices          # name, handlers (event3), capabilities bitmaps
+ls -l /dev/input/by-path/ /dev/input/by-id/
+sudo evtest /dev/input/event3        # decode events live
+sudo libinput debug-events           # how the compositor will see them
+sudo udevadm info /dev/input/event3  # ID_INPUT_KEY=1, ID_INPUT_TOUCHSCREEN=1 ...
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Events appear in driver debug but not in evtest | Capability not declared, or `input_sync()` missing |
+| Key stuck "pressed" | Release event (value 0) never reported (missed edge) |
+| Touch coordinates inverted/rotated | Use DT `touchscreen-inverted-x`, `touchscreen-swapped-x-y` properties |
+| Button does not wake the system | Missing `wakeup-source` or IRQ not wake-capable |

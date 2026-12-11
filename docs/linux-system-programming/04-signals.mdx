@@ -1,0 +1,181 @@
+---
+title: Signals
+description: Asynchronous notifications to processes — signal generation and delivery inside the kernel, dispositions, sigaction, masks, async-signal safety, signalfd, and real-time signals.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain how a signal is generated, kept pending and delivered.
+  - Install handlers safely with sigaction() and write async-signal-safe handlers.
+  - Use signal masks and signalfd to handle signals synchronously in an event loop.
+  - Handle SIGTERM/SIGINT for clean shutdown of a service.
+related:
+  - linux-system-programming/process-creation
+  - linux-system-programming/threads
+  - linux-system-programming/poll-select-epoll
+  - linux-fundamentals/process-management
+references:
+  - 'Michael Kerrisk, The Linux Programming Interface — Ch. 20 "Signals: Fundamental Concepts", Ch. 21 "Signal Handlers", Ch. 22 "Signals: Advanced Features"'
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 10 "Signals"
+  - signal(7) — https://man7.org/linux/man-pages/man7/signal.7.html
+  - signal-safety(7) — https://man7.org/linux/man-pages/man7/signal-safety.7.html
+  - kernel/signal.c in the kernel source tree
+---
+
+## Overview
+
+A **signal** is a small asynchronous notification sent to a process or thread: "you divided by zero", "your child exited", "the user pressed Ctrl-C", "please terminate". Signals interrupt the normal flow of execution, which makes them powerful and dangerous at the same time.
+
+## Definition
+
+> A signal is a numbered event (1–31 standard, 34–64 real-time on Linux) that the kernel records as *pending* for a task and delivers when that task next returns to user mode, causing a default action, being ignored, or invoking a user handler.
+
+## Common signals
+
+| Signal | No. (Arm/x86) | Default | Typical source |
+|---|---|---|---|
+| `SIGHUP` | 1 | Terminate | Terminal closed; by convention "reload config" for daemons |
+| `SIGINT` | 2 | Terminate | Ctrl-C |
+| `SIGQUIT` | 3 | Core dump | Ctrl-\\ |
+| `SIGILL` | 4 | Core dump | Illegal instruction |
+| `SIGABRT` | 6 | Core dump | `abort()`, failed `assert()` |
+| `SIGBUS` | 7 | Core dump | Bad memory access (e.g. truncated `mmap`ed file) |
+| `SIGFPE` | 8 | Core dump | Arithmetic error |
+| `SIGKILL` | 9 | Terminate | Cannot be caught, blocked or ignored |
+| `SIGSEGV` | 11 | Core dump | Invalid memory access |
+| `SIGPIPE` | 13 | Terminate | Write to a pipe/socket with no reader |
+| `SIGALRM` | 14 | Terminate | `alarm()` timer |
+| `SIGTERM` | 15 | Terminate | Polite termination request (systemd, `kill`) |
+| `SIGCHLD` | 17 | Ignore | Child stopped or exited |
+| `SIGCONT` / `SIGSTOP` | 18 / 19 | Continue / Stop | Job control; `SIGSTOP` cannot be caught |
+| `SIGUSR1/2` | 10 / 12 | Terminate | Application-defined |
+| `SIGRTMIN`…`SIGRTMAX` | 34…64 | Terminate | Real-time signals: queued, carry data |
+
+## Architecture: generation and delivery
+
+```mermaid
+sequenceDiagram
+  participant S as Sender (kill / kernel)
+  participant K as Kernel (kernel/signal.c)
+  participant T as Target task
+  S->>K: kill(pid, SIGTERM) / fault / child exit
+  K->>K: send_signal(): check permission,<br/>add to pending set, choose thread
+  K->>T: set TIF_SIGPENDING, wake if sleeping (S state)
+  Note over T: task returns to user mode<br/>(syscall exit / interrupt exit)
+  T->>K: exit_to_user_mode: do_signal()
+  K->>K: dequeue signal not in blocked mask
+  alt handler installed
+    K->>T: build signal frame on user stack,<br/>set PC = handler
+    T->>T: handler runs
+    T->>K: rt_sigreturn() restores context
+  else default action
+    K->>K: terminate / core dump / stop / ignore
+  end
+```
+
+Key points:
+- Signals are **delivered only when the task returns to user mode**. A task in `D` state (uninterruptible sleep) does not handle signals until it wakes — that is why `kill -9` can appear to "not work".
+- Standard signals are **not queued**: if `SIGCHLD` arrives twice while blocked, it is delivered once. Always reap children in a loop.
+- **Process-directed** signals (from `kill()`) go to any thread that does not block them; **thread-directed** signals (faults, `pthread_kill()`, `tgkill()`) go to a specific thread.
+
+## Implementation: clean shutdown handler
+
+```c title="graceful.c"
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t stop_requested;
+
+static void on_signal(int sig)
+{
+	(void)sig;
+	stop_requested = 1;            /* only set a flag: async-signal-safe */
+}
+
+int main(void)
+{
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_signal;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0;               /* no SA_RESTART: let sleep()/read() return EINTR */
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT,  &sa, NULL);
+	signal(SIGPIPE, SIG_IGN);      /* handle EPIPE from write() instead of dying */
+
+	while (!stop_requested) {
+		/* do work ... */
+		sleep(1);
+	}
+	fprintf(stderr, "shutting down cleanly\n");   /* safe here: outside the handler */
+	return 0;
+}
+```
+
+### Async-signal safety
+A handler can interrupt the program **anywhere**, including inside `malloc()` or `printf()` while they hold internal locks. Calling those functions from the handler can deadlock or corrupt state. Inside handlers use only functions listed in `signal-safety(7)` (`write()`, `_exit()`, `sem_post()`, …) and set `volatile sig_atomic_t` flags.
+
+## Synchronous handling with signalfd
+
+The cleanest design for daemons: **block** the signals and read them as data from a file descriptor in the main event loop.
+
+```c title="signalfd loop"
+#include <sys/signalfd.h>
+#include <signal.h>
+#include <unistd.h>
+#include <stdio.h>
+
+int main(void)
+{
+	sigset_t mask;
+	sigemptyset(&mask);
+	sigaddset(&mask, SIGTERM);
+	sigaddset(&mask, SIGINT);
+	sigaddset(&mask, SIGCHLD);
+	sigprocmask(SIG_BLOCK, &mask, NULL);    /* must block first (in all threads) */
+
+	int sfd = signalfd(-1, &mask, SFD_CLOEXEC);
+	for (;;) {
+		struct signalfd_siginfo si;
+		if (read(sfd, &si, sizeof(si)) != sizeof(si))
+			continue;
+		if (si.ssi_signo == SIGCHLD) {
+			/* reap children with waitpid(-1, ..., WNOHANG) in a loop */
+		} else {
+			printf("got signal %u from pid %u, exiting\n", si.ssi_signo, si.ssi_pid);
+			break;
+		}
+	}
+	return 0;
+}
+```
+
+Add `sfd` to an `epoll` set together with sockets and device fds — see [Poll, Select and Epoll](/docs/linux-system-programming/poll-select-epoll).
+
+## Signals and threads
+
+- Signal **dispositions** (handlers) are per process; **masks** are per thread.
+- Common pattern: block all signals in `main()` before creating threads (threads inherit the mask), then handle them in one dedicated thread with `sigwait()` or `signalfd`.
+
+## Linux commands
+
+```bash
+kill -l                              # list signal names/numbers
+kill -TERM 1234; kill -USR1 1234
+grep -E 'Sig(Pnd|Blk|Ign|Cgt)' /proc/1234/status   # pending/blocked/ignored/caught bitmasks
+strace -e trace=none -e signal=all -p 1234         # watch signals arriving
+systemctl kill -s SIGHUP myservice
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Daemon dies silently when client disconnects | `SIGPIPE` default action — ignore it and handle `EPIPE` |
+| Random deadlock in handler | Non-async-signal-safe function (`printf`, `malloc`) called in handler |
+| Some `SIGCHLD` lost | Standard signals are not queued — loop `waitpid(..., WNOHANG)` |
+| `kill -9` does nothing | Process in `D` state inside a driver or NFS |
+| `signalfd` never readable | Signal not blocked in **every** thread, so it was delivered to a handler/default action instead |

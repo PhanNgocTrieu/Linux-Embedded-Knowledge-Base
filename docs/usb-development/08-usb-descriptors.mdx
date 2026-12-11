@@ -1,0 +1,141 @@
+---
+title: USB Descriptors
+description: All the standard USB descriptors and their fields — device, configuration, interface, endpoint, string, interface association, BOS and SuperSpeed companion — plus class-specific descriptors, how Linux parses and exposes them, and how gadgets build them.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Read and interpret each standard descriptor field by field.
+  - Understand the hierarchy returned by GET_DESCRIPTOR(CONFIGURATION).
+  - Locate descriptors in Linux structures and decode them with lsusb -v.
+  - Know which descriptors gadget functions provide for each speed.
+related:
+  - usb-development/usb-enumeration
+  - usb-development/usb-configuration
+  - usb-development/usb-interface
+  - usb-development/usb-endpoint
+  - usb-development/usb-function-driver
+references:
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 9.5–9.6 "Descriptors"
+  - Universal Serial Bus 3.2 Specification — Ch. 9.6 (BOS, SuperSpeed Endpoint Companion)
+  - include/uapi/linux/usb/ch9.h in the kernel source tree
+  - 'Jan Axelson, USB Complete, 5th ed. — Ch. 5 "Control Transfers: Structured Requests for Critical Data" (descriptors)'
+---
+
+## Overview
+
+**Descriptors** are data structures a device returns to describe itself. Every descriptor starts with `bLength` and `bDescriptorType`, so the host can walk a buffer of concatenated descriptors without knowing every type. Linux defines them in `include/uapi/linux/usb/ch9.h`, shared by host and gadget code.
+
+## Hierarchy
+
+```mermaid
+flowchart TB
+  DD["Device descriptor (18 bytes)"] --> CD["Configuration descriptor (9)<br/>wTotalLength covers all below"]
+  DD --> BOS["BOS descriptor + capabilities<br/>(USB 2.0 ext, SuperSpeed, SS+)"]
+  DD --> SD["String descriptors<br/>(index 0 = language IDs)"]
+  CD --> IAD["Interface Association (8)<br/>groups interfaces of one function"]
+  CD --> ID0["Interface descriptor (9) if 0 alt 0"]
+  ID0 --> CS0["Class-specific descriptors<br/>(e.g. CDC header, union, ethernet)"]
+  ID0 --> ED1["Endpoint descriptor (7)"]
+  ED1 --> SSC["SuperSpeed EP companion (6)"]
+  CD --> ID1["Interface descriptor if 1 alt 0 / alt 1"]
+  ID1 --> ED2["Endpoint descriptors"]
+```
+
+`GET_DESCRIPTOR(CONFIGURATION)` returns the configuration descriptor **followed by** all interface, endpoint and class-specific descriptors of that configuration in one buffer.
+
+## Device descriptor
+
+| Field | Example | Meaning |
+|---|---|---|
+| `bcdUSB` | `0x0320` | Spec version (2.00, 2.10, 3.20) |
+| `bDeviceClass`/`SubClass`/`Protocol` | `0xEF/0x02/0x01` | Class at device level; `0x00` = per interface; `0xEF/02/01` = IAD composite |
+| `bMaxPacketSize0` | 64 (HS), 9 → 512 (SS, as exponent) | EP0 max packet size |
+| `idVendor` / `idProduct` | `0x1d6b` / `0x0104` | VID assigned by USB-IF, PID by vendor |
+| `bcdDevice` | `0x0612` | Device release number |
+| `iManufacturer`/`iProduct`/`iSerialNumber` | 1/2/3 | String indexes |
+| `bNumConfigurations` | 1 | Number of configurations |
+
+## Configuration descriptor
+
+| Field | Meaning |
+|---|---|
+| `wTotalLength` | Total bytes of this configuration's descriptor set |
+| `bNumInterfaces` | Interfaces in this configuration |
+| `bConfigurationValue` | Value for `SET_CONFIGURATION` |
+| `bmAttributes` | Bit 6 self-powered, bit 5 remote wakeup (bit 7 always 1) |
+| `bMaxPower` | Max current in 2 mA units (USB 2), 8 mA units (SuperSpeed) |
+
+## Interface descriptor
+
+| Field | Meaning |
+|---|---|
+| `bInterfaceNumber`, `bAlternateSetting` | Identity and alternate setting |
+| `bNumEndpoints` | Endpoints excluding EP0 |
+| `bInterfaceClass`/`SubClass`/`Protocol` | e.g. `0x02/0x0D/0x00` = CDC NCM control; `0x08/0x06/0x50` = Mass Storage SCSI BOT |
+| `iInterface` | String index |
+
+## Endpoint descriptor
+
+| Field | Meaning |
+|---|---|
+| `bEndpointAddress` | Bits 3..0 number, bit 7 direction (1 = IN): `0x81` = EP1 IN |
+| `bmAttributes` | Bits 1..0 type: 0 control, 1 isochronous, 2 bulk, 3 interrupt (+ sync/usage bits for iso) |
+| `wMaxPacketSize` | Bits 10..0 size; bits 12..11 extra transactions per microframe (HS high-bandwidth) |
+| `bInterval` | Polling interval (interrupt/iso) — encoding depends on speed |
+
+**SuperSpeed Endpoint Companion**: `bMaxBurst` (0–15 → 1–16 packets per burst), `bmAttributes` (max streams for bulk, Mult for iso), `wBytesPerInterval`.
+
+## Interface Association Descriptor (IAD)
+
+Groups consecutive interfaces belonging to one function (CDC NCM has a control and a data interface; UVC has control + streaming). Required so hosts (especially Windows) load one driver for the group. Devices using IADs set device class `0xEF/0x02/0x01`.
+
+## BOS descriptor
+
+The **Binary device Object Store** (USB 2.01+ and 3.x) lists device capabilities: USB 2.0 Extension (LPM support), SuperSpeed USB capability (supported speeds, U1/U2 exit latencies), SuperSpeed Plus, Container ID, Platform capabilities (e.g. Microsoft OS 2.0 descriptors, WebUSB).
+
+## Class-specific descriptors
+
+Classes add descriptors with type `0x24` (CS_INTERFACE) or `0x25` (CS_ENDPOINT). CDC example: Header, Union (control interface → data interface), Ethernet Networking (MAC address string index, max segment size), NCM functional descriptor. HID uses a HID descriptor pointing to the **report descriptor**.
+
+## Reading descriptors on Linux
+
+```bash
+lsusb -v -d 1d6b:0104 2>/dev/null | less
+# Raw binary: device descriptor + all configuration descriptors
+xxd /sys/bus/usb/devices/1-1/descriptors | head
+cat /sys/bus/usb/devices/1-1/bMaxPower
+cat /sys/bus/usb/devices/1-1:1.0/ep_81/{bEndpointAddress,bmAttributes,wMaxPacketSize,bInterval,type,interval}
+```
+
+In a host driver:
+
+```c
+struct usb_device *udev = interface_to_usbdev(intf);
+struct usb_host_interface *alt = intf->cur_altsetting;
+struct usb_endpoint_descriptor *ep_in, *ep_out;
+
+dev_info(&intf->dev, "VID %04x PID %04x, %u endpoints\n",
+	 le16_to_cpu(udev->descriptor.idVendor),
+	 le16_to_cpu(udev->descriptor.idProduct),
+	 alt->desc.bNumEndpoints);
+
+/* helper finds the first bulk IN and bulk OUT endpoints in this altsetting */
+if (usb_find_common_endpoints(alt, &ep_in, &ep_out, NULL, NULL))
+	return -ENODEV;
+```
+
+Descriptors are little-endian; use `le16_to_cpu()` for 16-bit fields.
+
+## Descriptors in gadgets
+
+Function drivers supply **per-speed** descriptor arrays (`fs_descriptors`, `hs_descriptors`, `ss_descriptors`, `ssp_descriptors`); the composite framework picks the set matching the connection speed and fills in the device descriptor from configfs attributes (`idVendor`, `bcdDevice`, strings). See [USB Function Driver](/docs/usb-development/usb-function-driver).
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Windows Code 10 / driver not loaded for composite gadget | Missing IAD or wrong device class |
+| Device works at HS, fails at SS | Missing/invalid SuperSpeed companion descriptors |
+| `config 1 interface 0 altsetting 0 endpoint 0x81 has invalid maxpacket 1024` | Endpoint size not legal for the speed — kernel clamps it |
+| `bMaxPower` warnings, device not configured on bus-powered hub | Requested current exceeds port budget |

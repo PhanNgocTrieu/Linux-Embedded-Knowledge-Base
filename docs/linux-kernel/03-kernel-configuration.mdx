@@ -1,0 +1,120 @@
+---
+title: Kernel Configuration
+description: How the kernel is configured — .config, defconfigs, menuconfig and friends, y/m/n choices, configuration fragments, and how to find, enable and verify options.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain the role of .config, defconfig files and Kconfig.
+  - Use menuconfig, olddefconfig, savedefconfig and merge_config.sh.
+  - Decide between built-in (y) and module (m) for a driver.
+  - Find the option for a feature and verify it in a running kernel.
+related:
+  - linux-kernel/kconfig
+  - linux-kernel/kernel-makefile
+  - linux-kernel/kernel-compilation
+  - embedded-linux/kernel-configuration
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 2 "Configuring the Kernel"
+  - Linux kernel documentation, "Kconfig make config" — https://docs.kernel.org/kbuild/kconfig.html
+  - Linux kernel documentation, "Kconfig Language" — https://docs.kernel.org/kbuild/kconfig-language.html
+  - scripts/kconfig/merge_config.sh in the kernel source tree
+---
+
+## Overview
+
+The kernel supports thousands of features and drivers, but any given product needs only a small subset. **Configuration** selects that subset before compilation. The result is a single text file, `.config`, containing lines like `CONFIG_USB_XHCI_HCD=y`. Every option is defined in a `Kconfig` file next to the code it controls — see [Kconfig](/docs/linux-kernel/kconfig).
+
+## Why is it needed?
+
+- **Size and boot time** — an embedded kernel can be a few MB instead of tens of MB.
+- **Attack surface** — disabled code cannot be exploited.
+- **Hardware fit** — only the SoC's drivers, with the right options (e.g. `CONFIG_USB_DWC3_DUAL_ROLE`).
+- **Behaviour** — preemption model, timer frequency, debug features.
+
+## Architecture: from Kconfig to build
+
+```mermaid
+flowchart LR
+  KC["Kconfig files<br/>(option definitions,<br/>dependencies)"] --> TOOL
+  DEF["arch/arm64/configs/defconfig<br/>or vendor_defconfig"] --> TOOL
+  FR["Fragments<br/>usb.cfg, debug.cfg"] --> TOOL
+  TOOL["scripts/kconfig<br/>(conf / mconf / nconf)"] --> CFG[".config"]
+  CFG --> AH["include/generated/autoconf.h<br/>(defines CONFIG_X as 1)"]
+  CFG --> AC["include/config/auto.conf<br/>(used by Makefiles)"]
+  AH --> C["C code: #ifdef / IS_ENABLED()"]
+  AC --> MK["Makefiles: obj-$(CONFIG_X) += x.o"]
+```
+
+`.config` is the single source of truth. The build converts it into a C header (for `#ifdef`) and a Makefile include (for `obj-$(CONFIG_...)`).
+
+## Option values
+
+| Value | Meaning | Result |
+|---|---|---|
+| `y` | Built in | Code linked into `vmlinux`; always present at boot |
+| `m` | Module | Built as `.ko` in `/lib/modules/$(uname -r)/`, loaded on demand |
+| `n` / not set | Disabled | `# CONFIG_X is not set` |
+| string/int/hex | Parameters | `CONFIG_HZ=250`, `CONFIG_CMDLINE="..."` |
+
+### Built-in or module?
+| Choose `y` when… | Choose `m` when… |
+|---|---|
+| Needed to mount the root filesystem (storage, filesystem) — unless you use an initramfs | Hardware is optional or hot-pluggable (USB class drivers) |
+| Needed very early (console, interrupt controller, clocks) | You want to reload it during development |
+| Boot time matters and module loading would be slower | Firmware must be loaded from the rootfs (`request_firmware`) after root is mounted |
+| You want a single, simple image | Keeps the kernel image small |
+
+## Configuration tools
+
+```bash
+export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+
+make defconfig                    # arch default (arch/arm64/configs/defconfig)
+make imx_v8_defconfig             # any file in arch/$ARCH/configs/ (vendor trees)
+make menuconfig                   # ncurses UI ('/' to search, '?' for help)
+make nconfig | xconfig | gconfig  # alternative UIs
+make olddefconfig                 # update an old .config: new options get defaults
+make savedefconfig                # write minimal 'defconfig' (only non-default values)
+make localmodconfig               # keep only modules currently loaded (desktop use)
+./scripts/config --enable USB_CONFIGFS_NCM --module USB_NET_CDC_NCM --disable DEBUG_INFO
+./scripts/kconfig/merge_config.sh -m .config usb.cfg debug.cfg && make olddefconfig
+```
+
+### Configuration fragments
+Keep product changes as small fragments instead of a full `.config` copy. This is exactly what Yocto (`.cfg` files in `SRC_URI`) and Buildroot (`BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES`) do:
+
+```text title="usb-gadget.cfg"
+CONFIG_USB_GADGET=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_NCM=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_ROLE_SWITCH=y
+CONFIG_USB_DWC3_DUAL_ROLE=y
+```
+
+## Finding an option
+
+1. In `menuconfig` press `/` and type a symbol name (`NCM`). The result shows the location in the menu, the **dependencies** (`Depends on:`) and what **selects** it.
+2. Search Kconfig files: `git grep -n "config USB_CONFIGFS_NCM" -- '*Kconfig*'`.
+3. From a driver file, look at the Makefile next to it: `obj-$(CONFIG_USB_F_NCM) += usb_f_ncm.o` tells you which symbol builds it.
+
+If an option is invisible or cannot be set, one of its `depends on` symbols is not satisfied.
+
+## Verify in a running kernel
+
+```bash
+zcat /proc/config.gz | grep -E 'USB_CONFIGFS_NCM|ROLE_SWITCH'   # needs CONFIG_IKCONFIG_PROC=y
+grep CONFIG_PREEMPT /boot/config-$(uname -r)
+modinfo usb_f_ncm                                              # is it a module?
+cat /lib/modules/$(uname -r)/modules.builtin | grep ncm        # or built in?
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Option set in `.config` disappears after build | Dependency not met; `olddefconfig` silently drops it — check with `menuconfig` search |
+| Driver is `=m` but root filesystem cannot mount | Storage driver must be `=y` or in initramfs |
+| Huge kernel with debug info | `CONFIG_DEBUG_INFO` enabled — fine for development, strip for production |
+| Vendor kernel `defconfig` differs from mainline | Use the vendor's defconfig as baseline and keep changes as fragments |

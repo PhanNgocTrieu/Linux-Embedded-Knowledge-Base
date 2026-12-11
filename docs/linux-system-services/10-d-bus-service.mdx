@@ -1,0 +1,232 @@
+---
+title: D-Bus Service
+description: Implementing a D-Bus service end to end — acquiring a bus name, exporting objects with sd-bus vtables, properties and change notification, asynchronous method handling, bus policy and credential checks, D-Bus activation with systemd, and testing.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Implement a D-Bus service with sd-bus including methods, properties and signals.
+  - Integrate the service with systemd (Type=dbus, activation) and an event loop.
+  - Secure the service with bus policy and caller credential checks.
+  - Test the service with busctl and automated clients.
+related:
+  - linux-system-services/d-bus-interface
+  - linux-system-services/d-bus-method
+  - linux-system-services/d-bus-signal
+  - linux-system-services/systemd-units
+  - usb-development/usb-manager-architecture
+references:
+  - sd-bus(3), sd_bus_add_object_vtable(3) manual pages — https://www.freedesktop.org/software/systemd/man/latest/sd_bus_add_object_vtable.html
+  - Lennart Poettering, "The new sd-bus API of systemd" — https://0pointer.net/blog/the-new-sd-bus-api-of-systemd.html
+  - D-Bus Specification, "Message Bus Starting Services (Activation)" — https://dbus.freedesktop.org/doc/dbus-specification.html
+---
+
+## Overview
+
+A **D-Bus service** is a process that owns a well-known name and exports objects. This page builds a small but complete service in C with **sd-bus** (part of libsystemd, small and well suited to embedded systems). The same structure applies with GDBus (GLib) or QtDBus.
+
+## Service structure
+
+```mermaid
+flowchart TB
+  MAIN["main()"] --> EV["sd_event loop"]
+  MAIN --> BUS["sd_bus_open_system()"]
+  BUS --> VT["sd_bus_add_object_vtable()<br/>/com/example/Demo1 → com.example.Demo1"]
+  BUS --> OM["sd_bus_add_object_manager() (optional)"]
+  BUS --> NAME["sd_bus_request_name('com.example.Demo1')"]
+  BUS --> ATT["sd_bus_attach_event()"]
+  EV --> HANDLERS["method handlers · property getters/setters ·<br/>timers · other fds (netlink, sockets)"]
+  HANDLERS --> EMIT["sd_bus_emit_signal / emit_properties_changed"]
+  MAIN --> NOTIFY["sd_notify READY=1 (or Type=dbus)"]
+```
+
+## Implementation
+
+```c title="demo-service.c"
+#include <errno.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <systemd/sd-bus.h>
+#include <systemd/sd-daemon.h>
+#include <systemd/sd-event.h>
+
+#define OBJ   "/com/example/Demo1"
+#define IFACE "com.example.Demo1"
+
+struct demo {
+	sd_bus *bus;
+	char mode[16];
+	uint32_t counter;
+};
+
+/* method: SetMode(s) */
+static int method_set_mode(sd_bus_message *m, void *userdata, sd_bus_error *err)
+{
+	struct demo *d = userdata;
+	const char *mode;
+	int r = sd_bus_message_read(m, "s", &mode);
+
+	if (r < 0)
+		return r;
+	if (strcmp(mode, "normal") && strcmp(mode, "service"))
+		return sd_bus_error_setf(err, SD_BUS_ERROR_INVALID_ARGS, "unknown mode '%s'", mode);
+
+	/* authorization example: only root (uid 0) may enter service mode */
+	if (!strcmp(mode, "service")) {
+		sd_bus_creds *creds = NULL;
+		uid_t uid;
+
+		r = sd_bus_query_sender_creds(m, SD_BUS_CREDS_EUID, &creds);
+		if (r < 0)
+			return r;
+		r = sd_bus_creds_get_euid(creds, &uid);
+		sd_bus_creds_unref(creds);
+		if (r < 0 || uid != 0)
+			return sd_bus_error_set(err, SD_BUS_ERROR_ACCESS_DENIED, "service mode requires root");
+	}
+
+	snprintf(d->mode, sizeof(d->mode), "%s", mode);
+	d->counter++;
+	sd_bus_emit_properties_changed(d->bus, OBJ, IFACE, "Mode", "Changes", NULL);
+	sd_bus_emit_signal(d->bus, OBJ, IFACE, "ModeSwitched", "s", d->mode);
+	return sd_bus_reply_method_return(m, "");
+}
+
+/* property getter for Mode */
+static int get_mode(sd_bus *bus, const char *path, const char *iface, const char *prop,
+		    sd_bus_message *reply, void *userdata, sd_bus_error *err)
+{
+	struct demo *d = userdata;
+
+	return sd_bus_message_append(reply, "s", d->mode);
+}
+
+static const sd_bus_vtable demo_vtable[] = {
+	SD_BUS_VTABLE_START(0),
+	SD_BUS_METHOD_WITH_ARGS("SetMode", SD_BUS_ARGS("s", mode), SD_BUS_NO_RESULT,
+				method_set_mode, SD_BUS_VTABLE_UNPRIVILEGED),
+	SD_BUS_PROPERTY("Mode", "s", get_mode, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+	SD_BUS_PROPERTY("Changes", "u", NULL, offsetof(struct demo, counter),
+			SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+	SD_BUS_SIGNAL_WITH_ARGS("ModeSwitched", SD_BUS_ARGS("s", mode), 0),
+	SD_BUS_VTABLE_END
+};
+
+int main(void)
+{
+	struct demo d = { .mode = "normal" };
+	sd_bus_slot *slot = NULL;
+	sd_event *ev = NULL;
+	int r;
+
+	r = sd_event_default(&ev);
+	if (r < 0)
+		return 1;
+	r = sd_bus_open_system(&d.bus);
+	if (r < 0)
+		return 1;
+	r = sd_bus_add_object_vtable(d.bus, &slot, OBJ, IFACE, demo_vtable, &d);
+	if (r < 0)
+		return 1;
+	r = sd_bus_request_name(d.bus, "com.example.Demo1", 0);
+	if (r < 0)
+		return 1;
+	sd_bus_attach_event(d.bus, ev, SD_EVENT_PRIORITY_NORMAL);
+	sd_notify(0, "READY=1");
+	r = sd_event_loop(ev);
+
+	sd_bus_slot_unref(slot);
+	sd_bus_flush_close_unref(d.bus);
+	sd_event_unref(ev);
+	return r < 0 ? 1 : 0;
+}
+```
+
+<Callout type="version">
+`SD_BUS_METHOD_WITH_ARGS`, `SD_BUS_ARGS` and `SD_BUS_SIGNAL_WITH_ARGS` (which add argument names to introspection) are available since systemd 246. Older versions use `SD_BUS_METHOD("SetMode", "s", "", ...)` and `SD_BUS_SIGNAL("ModeSwitched", "s", 0)`.
+</Callout>
+
+`SD_BUS_VTABLE_UNPRIVILEGED` allows unprivileged callers through sd-bus's own check; bus policy still applies, and the method performs its own credential check for the privileged mode.
+
+## Bus policy
+
+```xml title="/usr/share/dbus-1/system.d/com.example.Demo1.conf"
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="demo">
+    <allow own="com.example.Demo1"/>
+  </policy>
+  <policy context="default">
+    <allow send_destination="com.example.Demo1"
+           send_interface="org.freedesktop.DBus.Properties"/>
+    <allow send_destination="com.example.Demo1"
+           send_interface="org.freedesktop.DBus.Introspectable"/>
+    <allow send_destination="com.example.Demo1" send_interface="com.example.Demo1"/>
+  </policy>
+</busconfig>
+```
+
+For richer rules ("allow group `hmi` without password, others never"), call polkit's `CheckAuthorization` from the method handler.
+
+## systemd integration and activation
+
+```ini title="/usr/lib/systemd/system/demo.service"
+[Unit]
+Description=Demo D-Bus service
+[Service]
+Type=dbus
+BusName=com.example.Demo1
+User=demo
+ExecStart=/usr/bin/demo-service
+[Install]
+WantedBy=multi-user.target
+Alias=dbus-com.example.Demo1.service
+```
+
+```ini title="/usr/share/dbus-1/system-services/com.example.Demo1.service"
+[D-BUS Service]
+Name=com.example.Demo1
+Exec=/bin/false
+User=root
+SystemdService=dbus-com.example.Demo1.service
+```
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant B as Broker
+  participant SD as systemd
+  participant S as demo-service
+  C->>B: call com.example.Demo1 (no owner yet)
+  B->>SD: ActivationRequest(dbus-com.example.Demo1.service)
+  SD->>S: start unit (Type=dbus)
+  S->>B: RequestName(com.example.Demo1)
+  B->>S: deliver queued call
+  S-->>C: reply
+  Note over SD: unit becomes active when the name is acquired
+```
+
+`Exec=/bin/false` in the activation file ensures activation only happens through systemd.
+
+## Testing
+
+```bash
+gcc demo-service.c -o demo-service $(pkg-config --cflags --libs libsystemd)
+busctl --system introspect com.example.Demo1 /com/example/Demo1
+busctl --system call com.example.Demo1 /com/example/Demo1 com.example.Demo1 SetMode s service
+busctl --system get-property com.example.Demo1 /com/example/Demo1 com.example.Demo1 Mode
+busctl --system monitor com.example.Demo1
+# Automated tests: python-dbusmock to mock services that clients depend on,
+# or run the service against a private bus (dbus-daemon --session --print-address).
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `Failed to request name: Permission denied` (-EACCES) | Missing/incorrect bus policy `allow own` |
+| Activation does nothing | Activation file name/`Name=` mismatch or unit alias missing |
+| Clients hang | Handler blocks the event loop (I/O, sleep) — use async operations |
+| PropertiesChanged not emitted | Forgot `sd_bus_emit_properties_changed` or flag `EMITS_CHANGE` |

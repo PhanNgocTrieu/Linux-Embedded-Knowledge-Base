@@ -1,0 +1,119 @@
+---
+title: USB Introduction
+description: What USB is and why it dominates peripheral connectivity — history and versions from USB 1.1 to USB4, speeds, host/device asymmetry, connectors, power delivery, and a map of how Linux implements both sides of the bus.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain the design goals of USB and its host-centric model.
+  - Name USB versions, speeds and the marketing names that go with them.
+  - Distinguish connectors (Type-A/B/C) from protocols and speeds.
+  - Navigate the Linux USB stack from user space down to hardware at a high level.
+related:
+  - usb-development/usb-architecture
+  - usb-development/usb-protocol
+  - usb-development/type-c
+  - usb-development/usb-manager-architecture
+references:
+  - Universal Serial Bus Specification Revision 2.0 — https://www.usb.org/document-library/usb-20-specification
+  - Jan Axelson, USB Complete, 5th ed. — Ch. 1 "USB Basics"
+  - Linux kernel documentation, "Linux USB API" — https://docs.kernel.org/driver-api/usb/index.html
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 13 "USB Drivers"
+---
+
+## Overview
+
+**Universal Serial Bus (USB)** is a serial bus standard that replaced serial ports, parallel ports, PS/2 and many proprietary connectors with one hot-pluggable, self-describing, bus-powered interface. It connects keyboards, storage, cameras, network adapters, phones and car head units — and in embedded Linux, a single SoC often implements both a USB **host** (to read a USB stick) and a USB **device** (to appear as a network adapter to a phone or PC).
+
+## Design principles
+
+| Principle | Consequence |
+|---|---|
+| **Host-centric** | Exactly one host per bus schedules all traffic; devices only answer. No device-to-device traffic. |
+| **Self-describing** | Devices report what they are via **descriptors**; the host loads matching drivers automatically. |
+| **Hot-plug** | Attach/detach at any time; the host **enumerates** new devices. |
+| **Device classes** | Standard classes (HID, Mass Storage, CDC, Audio, Video) work with generic OS drivers — no vendor driver needed. |
+| **Bus power** | Devices can draw power from the cable (100/500/900 mA, up to 240 W with USB PD over Type-C). |
+| **Tiered star topology** | Up to 127 devices per host controller through hubs, up to 5 hub tiers. |
+
+## Versions and speeds
+
+| Spec | Year | Speed name | Signaling rate | Marketing name (current USB-IF) |
+|---|---|---|---|---|
+| USB 1.1 | 1998 | Low Speed / Full Speed | 1.5 / 12 Mbit/s | — |
+| USB 2.0 | 2000 | High Speed | 480 Mbit/s | USB 2.0 |
+| USB 3.0 / 3.1 Gen 1 / 3.2 Gen 1 | 2008 | SuperSpeed | 5 Gbit/s | USB 5Gbps |
+| USB 3.1 Gen 2 / 3.2 Gen 2 | 2013 | SuperSpeed+ | 10 Gbit/s | USB 10Gbps |
+| USB 3.2 Gen 2x2 | 2017 | SuperSpeed+ (2 lanes, Type-C) | 20 Gbit/s | USB 20Gbps |
+| USB4 (v1/v2) | 2019/2022 | — (tunneling architecture) | 20/40/80 Gbit/s | USB 40Gbps / 80Gbps |
+
+USB 3.x ports also contain a complete USB 2.0 bus on separate wires; a USB 3 device appears twice in the topology (a USB 2 and a SuperSpeed "shadow" port) — see [USB Hub](/docs/usb-development/usb-hub).
+
+## Connectors are not speeds
+
+```mermaid
+flowchart LR
+  subgraph Connectors
+    A["Type-A<br/>(host side, legacy)"]
+    B["Type-B, Mini-B, Micro-B<br/>(device side, legacy)"]
+    MAB["Micro-AB<br/>(OTG, ID pin)"]
+    C["Type-C<br/>(reversible, dual-role,<br/>CC pins, PD)"]
+  end
+  subgraph Protocols
+    U2["USB 2.0"]
+    U3["USB 3.x"]
+    U4["USB4 / Thunderbolt"]
+    ALT["Alternate modes<br/>(DisplayPort)"]
+  end
+  A --> U2 & U3
+  B --> U2 & U3
+  MAB --> U2
+  C --> U2 & U3 & U4 & ALT
+```
+
+A Type-C port may only support USB 2.0; a Type-A port may run 10 Gbit/s. Type-C adds **configuration channel (CC)** pins that negotiate power role, data role, orientation and power — the basis of modern dual-role devices — see [Type-C](/docs/usb-development/type-c).
+
+## Host, device and dual-role
+
+- **Host** — the PC, phone in host mode, or embedded board with a host controller (xHCI/EHCI). Linux side: USB core + host controller drivers + class drivers.
+- **Device** (peripheral, "gadget" in Linux) — the keyboard, flash drive, or an embedded board acting as a peripheral. Linux side: **gadget framework** + UDC driver + function drivers.
+- **Dual-role** — a controller that can be either (OTG, DRD). Smartphones and automotive head units switch roles depending on what is attached — see [USB DRD](/docs/usb-development/usb-drd) and [USB Role Switch](/docs/usb-development/usb-role-switch).
+
+## The Linux USB stack at a glance
+
+```mermaid
+flowchart TB
+  subgraph HostSide["Host side"]
+    HA["Applications<br/>(libusb, /dev/sda, eth, input)"] --> HCL["Class drivers<br/>(usb-storage, usbhid, cdc_ncm)"]
+    HCL --> CORE["USB core<br/>(enumeration, URBs, hubs)"]
+    CORE --> HCD["Host controller driver<br/>(xhci-hcd, ehci-hcd)"]
+  end
+  subgraph DevSide["Device side"]
+    DA["Applications / daemons<br/>(configfs setup, FunctionFS apps)"] --> FN["Function drivers<br/>(f_ncm, f_mass_storage, f_hid)"]
+    FN --> GC["Gadget core / composite"]
+    GC --> UDC["UDC driver<br/>(dwc3, chipidea, cdns3)"]
+  end
+  HCD --> PHY["USB PHY"]
+  UDC --> PHY
+  PHY --> HW["Connector / cable"]
+```
+
+On top of both sits, in products, a **USB manager** daemon that decides roles, configures gadgets and reports state to the system — see [USB Manager Architecture](/docs/usb-development/usb-manager-architecture).
+
+## Quick look on a Linux machine
+
+```bash
+lsusb                      # devices: bus, device number, VID:PID, name
+lsusb -t                   # topology tree with drivers and speeds
+ls /sys/bus/usb/devices/   # 1-0:1.0 (root hub interface), 1-1, 1-1:1.0 ...
+ls /sys/class/udc/         # device controllers available for gadgets (if any)
+dmesg | grep -i usb
+```
+
+## Learning path for this module
+
+1. Protocol foundations: [Architecture](/docs/usb-development/usb-architecture) → [Protocol](/docs/usb-development/usb-protocol) → [Enumeration](/docs/usb-development/usb-enumeration) → [Descriptors](/docs/usb-development/usb-descriptors) → [Transfer types](/docs/usb-development/usb-transfer-types).
+2. Linux host side: [USB Core](/docs/usb-development/usb-core) → [Host controllers](/docs/usb-development/usb-host-controller) (EHCI, OHCI, xHCI) → [Class drivers](/docs/usb-development/usb-class-driver).
+3. Linux device side: [Gadget](/docs/usb-development/usb-gadget) → [Function drivers](/docs/usb-development/usb-function-driver) → CDC/ECM/NCM/RNDIS/HID/Mass Storage.
+4. Hardware and roles: [PHY](/docs/usb-development/usb-phy) → [OTG](/docs/usb-development/usb-otg) → [DRD](/docs/usb-development/usb-drd) → [Role switch](/docs/usb-development/usb-role-switch) → [Type-C](/docs/usb-development/type-c).
+5. System: [Power management](/docs/usb-development/usb-power-management), [Debugging](/docs/usb-development/usb-debugging), [USB Manager](/docs/usb-development/usb-manager-architecture).

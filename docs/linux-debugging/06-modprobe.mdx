@@ -1,0 +1,106 @@
+---
+title: modprobe
+description: Loading kernel modules the smart way — dependency resolution with modules.dep, aliases and modalias autoloading, module parameters, configuration in modprobe.d (options, blacklist, install), removing modules, and debugging load failures.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Load and unload modules with automatic dependency handling.
+  - Pass and persist module parameters.
+  - Blacklist or replace drivers with modprobe.d configuration.
+  - Diagnose module loading failures.
+related:
+  - linux-debugging/insmod
+  - linux-debugging/rmmod
+  - linux-debugging/lsmod
+  - linux-kernel/kernel-module
+references:
+  - modprobe(8) manual page (kmod) — https://man7.org/linux/man-pages/man8/modprobe.8.html
+  - modprobe.d(5) manual page — https://man7.org/linux/man-pages/man5/modprobe.d.5.html
+  - depmod(8) manual page — https://man7.org/linux/man-pages/man8/depmod.8.html
+---
+
+## Overview
+
+`modprobe` (from **kmod**) loads a module **by name or alias**, first loading the modules it depends on, applying configured options. It is what udev uses to autoload drivers when a device appears, and what you should use instead of `insmod` in almost all cases.
+
+## How modprobe resolves a module
+
+```mermaid
+flowchart TB
+  REQ["modprobe usb:v0BDAp8153d3100dc00...<br/>(or a module name)"] --> AL["modules.alias(.bin)<br/>alias → module name (r8152)"]
+  AL --> CFG["/etc/modprobe.d, /usr/lib/modprobe.d<br/>options, blacklist, install, softdep"]
+  CFG --> DEP["modules.dep(.bin)<br/>r8152 needs mii, usbnet? ..."]
+  DEP --> LOAD["finit_module() each dependency, then the module"]
+  LOAD --> K["Kernel: module_init() → driver registers → devices probe"]
+```
+
+`depmod` generates `modules.dep`, `modules.alias`, `modules.symbols` and their binary indexes in `/lib/modules/$(uname -r)/` — run it after installing modules (kernel `make modules_install` does).
+
+## Common commands
+
+```bash
+sudo modprobe cdc_ncm                      # load with dependencies
+sudo modprobe -v g_ether                   # verbose: shows insmod commands
+modprobe -n -v dwc3                        # dry run
+sudo modprobe -r g_ether                   # remove module and unused dependencies
+modprobe -c | grep -i blacklist            # effective configuration
+modprobe --show-depends usb_f_ncm
+modinfo usb_f_ncm                          # info about a module (see below)
+```
+
+## Parameters
+
+```bash
+modinfo -p usbcore                         # list parameters
+sudo modprobe usbcore autosuspend=5        # at load time (if not yet loaded)
+cat /sys/module/usbcore/parameters/autosuspend
+echo 5 | sudo tee /sys/module/usbcore/parameters/autosuspend   # runtime (if writable)
+```
+
+For built-in drivers use the kernel command line: `usbcore.autosuspend=5`.
+
+## Configuration files
+
+```text title="/etc/modprobe.d/usb-product.conf"
+# persistent options
+options usbcore autosuspend=2
+options g_ether host_addr=02:22:82:ff:ff:01
+
+# never autoload these (still loadable explicitly with modprobe)
+blacklist rndis_host
+blacklist g_ether
+
+# prevent loading entirely, even explicitly or as dependency
+install usb_storage /bin/false
+
+# soft dependency: load xhci_pci_renesas before xhci_pci
+softdep xhci_pci pre: xhci_pci_renesas
+```
+
+Initramfs images contain their own copy of modprobe.d; regenerate the initramfs after changes for drivers loaded early.
+
+## Autoloading on hotplug
+
+The kernel sends `MODALIAS=usb:v...p...d...dc..dsc..dp..ic..isc..ip..in..` in the uevent; udev's default rules call the equivalent of `modprobe $MODALIAS`. Check:
+
+```bash
+cat /sys/bus/usb/devices/1-1:1.0/modalias
+modprobe -R "$(cat /sys/bus/usb/devices/1-1:1.0/modalias)"   # which module would be loaded
+```
+
+## Debugging load failures
+
+| Error | Cause |
+|---|---|
+| `FATAL: Module xyz not found in directory /lib/modules/6.12.x` | Not built/installed for this kernel, or depmod not run |
+| `Exec format error` / `disagrees about version of symbol` | Module built for another kernel version/config |
+| `Unknown symbol in module` | Dependency missing; module built against different symbols — check `dmesg` |
+| `Key was rejected by service` | Unsigned module with `CONFIG_MODULE_SIG_FORCE` / lockdown |
+| `Device or resource busy` on removal | Module in use (open device, gadget bound) |
+| `Operation not permitted` | Not root, or module loading disabled (`kernel.modules_disabled=1`) |
+
+```bash
+dmesg | tail
+modinfo -F vermagic xyz.ko; uname -r
+```

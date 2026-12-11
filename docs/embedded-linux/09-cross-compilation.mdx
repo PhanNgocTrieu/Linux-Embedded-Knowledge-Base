@@ -1,0 +1,157 @@
+---
+title: Cross Compilation
+description: Building software on one architecture for another — target triplets, sysroots, CROSS_COMPILE and ARCH for kernels, autotools/CMake/Meson cross files, pkg-config pitfalls, testing with QEMU user mode, and deploying to targets.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Understand build, host and target in GNU terminology and target triplets.
+  - Cross-compile the kernel, modules and user-space programs.
+  - Configure autotools, CMake and Meson for cross builds with the correct sysroot.
+  - Avoid common pitfalls with pkg-config and host contamination.
+related:
+  - embedded-linux/toolchain
+  - embedded-linux/buildroot
+  - embedded-linux/yocto-project
+  - linux-kernel/kernel-compilation
+references:
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 2 "Learning About Toolchains"
+  - Linux kernel documentation, "Building Linux with Clang/LLVM" — https://docs.kernel.org/kbuild/llvm.html
+  - CMake documentation, "cmake-toolchains(7)" — https://cmake.org/cmake/help/latest/manual/cmake-toolchains.7.html
+  - Meson documentation, "Cross compilation" — https://mesonbuild.com/Cross-compilation.html
+---
+
+## Overview
+
+Embedded targets are usually slower and smaller than a workstation, and may lack compilers and headers entirely. **Cross compilation** builds on a fast **build** machine (x86-64) code that runs on the **host** machine (GNU terminology for the target CPU, e.g. arm64).
+
+| GNU term | Meaning | Example |
+|---|---|---|
+| build | Where the compiler runs | x86_64-pc-linux-gnu |
+| host | Where the produced program runs | aarch64-linux-gnu |
+| target | (only for compilers) what the produced compiler generates code for | — |
+
+## Target triplet
+
+`arch-vendor-os-abi`, e.g.:
+- `aarch64-linux-gnu` — arm64, glibc
+- `aarch64-poky-linux` — Yocto-built toolchain
+- `arm-linux-gnueabihf` — 32-bit Arm, glibc, hard-float ABI
+- `aarch64-buildroot-linux-musl` — Buildroot, musl libc
+- `riscv64-linux-gnu`
+
+The toolchain tools are prefixed with the triplet: `aarch64-linux-gnu-gcc`, `-ld`, `-objdump`, `-gdb`.
+
+## Sysroot
+
+```mermaid
+flowchart LR
+  SRC["hello.c<br/>includes stdio.h"] --> CC["aarch64-linux-gnu-gcc<br/>--sysroot=/opt/sysroot"]
+  SYS["sysroot<br/>usr/include (target headers)<br/>usr/lib (target libs)"] --> CC
+  CC --> BIN["hello (ELF aarch64)"]
+  HOSTINC["/usr/include on build host<br/>(x86 headers)"] -. "must NOT be used" .-> CC
+```
+
+The **sysroot** is a directory mirroring the target's `/usr/include` and `/usr/lib`. The compiler searches headers and libraries only there; mixing host headers/libraries ("host contamination") produces subtle bugs or link errors.
+
+```bash
+aarch64-linux-gnu-gcc -print-sysroot
+aarch64-linux-gnu-gcc -v -E - </dev/null 2>&1 | sed -n '/search starts/,/End/p'
+```
+
+## Kernel and modules
+
+```bash
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image dtbs modules
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=$ROOTFS modules_install
+# Or with LLVM (one binary supports all architectures)
+make ARCH=arm64 LLVM=1 defconfig all
+# External module
+make -C $KDIR ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- M=$PWD modules
+```
+
+## User space with build systems
+
+```bash title="Plain Makefile / single file"
+aarch64-linux-gnu-gcc -O2 -o hello hello.c
+file hello      # ELF 64-bit LSB pie executable, ARM aarch64 ...
+```
+
+```bash title="Autotools"
+./configure --host=aarch64-linux-gnu --prefix=/usr
+make && make DESTDIR=$ROOTFS install
+```
+
+```cmake title="toolchain-aarch64.cmake"
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_SYSROOT /opt/sysroot-aarch64)
+set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)   # run host programs
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)    # libraries only from sysroot
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+```
+```bash
+cmake -B build -DCMAKE_TOOLCHAIN_FILE=toolchain-aarch64.cmake && cmake --build build
+```
+
+```ini title="aarch64.ini (Meson cross file)"
+[binaries]
+c = 'aarch64-linux-gnu-gcc'
+cpp = 'aarch64-linux-gnu-g++'
+strip = 'aarch64-linux-gnu-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+sys_root = '/opt/sysroot-aarch64'
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'cortex-a53'
+endian = 'little'
+```
+```bash
+meson setup build --cross-file aarch64.ini && ninja -C build
+```
+
+## pkg-config in cross builds
+
+pkg-config on the build machine would otherwise return host paths:
+
+```bash
+export PKG_CONFIG_SYSROOT_DIR=/opt/sysroot-aarch64
+export PKG_CONFIG_LIBDIR=/opt/sysroot-aarch64/usr/lib/pkgconfig:/opt/sysroot-aarch64/usr/share/pkgconfig
+unset PKG_CONFIG_PATH
+pkg-config --cflags --libs libusb-1.0     # -I/opt/sysroot-aarch64/usr/include/libusb-1.0 ...
+```
+
+Yocto SDKs and Buildroot set all of this automatically (`environment-setup-*` script, `output/host`).
+
+## Testing without hardware
+
+```bash
+sudo apt install qemu-user-static
+qemu-aarch64 -L /opt/sysroot-aarch64 ./hello      # run single program
+# With binfmt_misc registered, ./hello runs transparently
+```
+
+## Deploying
+
+```bash
+scp hello root@192.168.1.50:/usr/bin/
+# Remote debugging
+ssh root@target gdbserver :2345 /usr/bin/hello
+aarch64-linux-gnu-gdb -ex 'set sysroot /opt/sysroot-aarch64' -ex 'target remote target:2345' hello
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `cannot execute binary file: Exec format error` on target | Built for host architecture (used `gcc`, not cross gcc) |
+| `not found` when running a binary that exists | Dynamic loader path mismatch (e.g. built against glibc, target uses musl) |
+| `version GLIBC_2.38 not found` | Toolchain glibc newer than target's — use the sysroot matching the target image |
+| Linker picks `/usr/lib/x86_64-linux-gnu/...` | Host contamination — sysroot/pkg-config not set |

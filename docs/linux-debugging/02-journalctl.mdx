@@ -1,0 +1,108 @@
+---
+title: journalctl for Debugging
+description: A debugging-focused journalctl reference — finding failures across boots, correlating kernel and service messages, following services during reproduction, extracting structured data, and collecting logs from field devices.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Locate failure messages quickly across boots and services.
+  - Correlate kernel, udev and service events on one timeline.
+  - Produce log bundles for bug reports.
+  - Know when to switch from journalctl to dmesg or tracing.
+related:
+  - linux-system-services/journalctl
+  - linux-system-services/journal
+  - linux-debugging/dmesg
+  - linux-debugging/udevadm
+references:
+  - journalctl(1) manual page — https://www.freedesktop.org/software/systemd/man/latest/journalctl.html
+  - systemd-analyze(1) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd-analyze.html
+---
+
+## Overview
+
+The full journalctl feature set is described in [journalctl](/docs/linux-system-services/journalctl). This page is a **debugging playbook**: the commands you run first when something went wrong on a systemd-based device.
+
+## Debugging workflow
+
+```mermaid
+flowchart TB
+  A["Something failed"] --> B["systemctl --failed<br/>systemctl status UNIT"]
+  B --> C["journalctl -b -u UNIT -p warning"]
+  C --> D{"Kernel involved?<br/>(device, driver, USB)"}
+  D -- yes --> E["journalctl -k -b -o short-precise<br/>around the failure time"]
+  D -- no --> F["journalctl -b --since/--until window<br/>all units"]
+  E --> G["Correlate timeline;<br/>reproduce with journalctl -f"]
+  F --> G
+  G --> H["Deeper: strace / ftrace / perf"]
+```
+
+## First commands
+
+```bash
+systemctl --failed
+systemctl status usb-manager --no-pager -l
+journalctl -b -p err                         # all errors this boot
+journalctl -b -1 -p warning                  # previous boot (e.g. after a crash/reboot)
+journalctl -b -u usb-manager -u systemd-udevd -o short-precise
+journalctl -xeu usb-manager                  # with catalog explanations, jump to end
+```
+
+## Correlate kernel and user space
+
+```bash
+# One merged timeline of kernel + udev + your service, with microseconds
+journalctl -b -o short-precise _TRANSPORT=kernel + _SYSTEMD_UNIT=systemd-udevd.service + _SYSTEMD_UNIT=usb-manager.service
+# Around a known moment
+journalctl -b --since "10:42:05" --until "10:42:20" -o short-precise
+```
+
+## Reproduce while watching
+
+```bash
+journalctl -f -o short-precise -u usb-manager &
+dmesg -w &
+# now plug the cable / trigger the action
+```
+
+## Boot problems
+
+```bash
+journalctl -b -o short-monotonic | less     # time since boot
+systemd-analyze blame | head
+systemd-analyze critical-chain
+journalctl -b -u systemd-networkd-wait-online
+```
+
+## Crash loops and restarts
+
+```bash
+systemctl show usb-manager -p NRestarts -p Result -p ExecMainStatus
+journalctl -u usb-manager -g 'Main process exited|Failed with result|core dumped'
+coredumpctl list; coredumpctl info usb-manager; coredumpctl gdb usb-manager
+```
+
+## Log bundles for bug reports
+
+```bash
+journalctl -b --no-pager -o short-iso > journal-boot.txt
+journalctl -b -k --no-pager > kernel.txt
+journalctl -b -1 --no-pager -o export | xz > prev-boot.journal.xz   # importable with systemd-journal-remote
+```
+
+## When journalctl is not enough
+
+| Need | Tool |
+|---|---|
+| Messages from before journald starts or after it dies | `dmesg`, serial console, pstore |
+| What a process does between log lines | [strace](/docs/linux-debugging/strace) |
+| Kernel function flow, latency | [ftrace](/docs/linux-debugging/ftrace), [trace-cmd](/docs/linux-debugging/trace-cmd) |
+| CPU hotspots | [perf](/docs/linux-debugging/perf) |
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Previous boot logs missing | Volatile journal storage |
+| Lines from the failing service truncated | `--no-pager -l` or `-o cat` for full lines |
+| Timeline looks out of order | Realtime clock jumped (NTP/RTC) — use `-o short-monotonic` within one boot |

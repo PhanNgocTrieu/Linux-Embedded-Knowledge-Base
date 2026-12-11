@@ -1,0 +1,151 @@
+---
+title: Power Management
+description: System-wide power management for drivers — suspend-to-idle, suspend-to-RAM and hibernation, the device PM callbacks and their ordering, dev_pm_ops helpers, wakeup sources, clocks/regulators/power domains, and debugging suspend failures.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe Linux sleep states and the system suspend/resume sequence.
+  - Implement suspend/resume callbacks with dev_pm_ops and the modern helper macros.
+  - Understand device ordering (children before parents) and device links.
+  - Debug failed suspend, lost devices after resume and unexpected wakeups.
+related:
+  - linux-device-driver/runtime-pm
+  - linux-device-driver/interrupt-handling
+  - usb-development/usb-power-management
+  - linux-system-services/target-management
+references:
+  - Linux kernel documentation, "Device Power Management Basics" — https://docs.kernel.org/driver-api/pm/devices.html
+  - Linux kernel documentation, "System Sleep States" — https://docs.kernel.org/admin-guide/pm/sleep-states.html
+  - Linux kernel documentation, "Debugging hibernation and suspend" — https://docs.kernel.org/power/basic-pm-debugging.html
+  - Sreekrishnan Venkateswaran, Essential Linux Device Drivers — Ch. 18 (power management)
+  - include/linux/pm.h in the kernel source tree
+---
+
+## Overview
+
+Power management has two levels:
+- **System PM** — the whole system enters a sleep state (suspend/hibernate) and later resumes. This page.
+- **Runtime PM** — individual devices are powered down while the system is running and idle. See [Runtime PM](/docs/linux-device-driver/runtime-pm).
+
+For battery devices and automotive ECUs (which must draw only milliamps with the ignition off but resume to a working HMI in a second), correct driver PM is a product requirement.
+
+## Sleep states
+
+| State | `/sys/power/state` | What is powered | Resume latency |
+|---|---|---|---|
+| Suspend-to-idle (s2idle) | `freeze` | CPUs idle, devices suspended | Fastest |
+| Standby | `standby` | Minimal savings, platform-specific | Fast |
+| Suspend-to-RAM | `mem` (with `mem_sleep` = `deep`) | RAM in self-refresh, almost everything else off | ~0.1–1 s |
+| Hibernation | `disk` | Off; RAM image saved to storage | Like a boot |
+
+```bash
+cat /sys/power/state          # freeze mem disk
+cat /sys/power/mem_sleep      # s2idle [deep]
+echo mem | sudo tee /sys/power/state        # suspend now (or: systemctl suspend)
+```
+
+## The suspend sequence
+
+```mermaid
+sequenceDiagram
+  participant U as systemd / user
+  participant PM as PM core
+  participant D as Drivers (dpm_list order)
+  participant P as Platform (PSCI / firmware)
+  U->>PM: echo mem > /sys/power/state
+  PM->>PM: freeze user space tasks, freezable kthreads/workqueues
+  PM->>D: .prepare (all, parents first)
+  PM->>D: .suspend (children before parents)
+  PM->>D: .suspend_late
+  PM->>PM: disable device IRQs (except wake IRQs)
+  PM->>D: .suspend_noirq
+  PM->>P: disable non-boot CPUs, syscore_suspend, enter sleep (PSCI SYSTEM_SUSPEND)
+  Note over P: sleeping … wake IRQ arrives
+  P->>PM: resume path
+  PM->>D: .resume_noirq → .resume_early → .resume (parents before children) → .complete
+  PM->>U: thaw tasks
+```
+
+Devices are suspended in **reverse order of registration** (children before parents) and resumed in order, so a USB device is suspended before its host controller, and the controller is resumed first. When the real dependency is not parent/child (e.g. a PHY and a USB controller, a regulator and a sensor), drivers create **device links** (`device_link_add()`); many are created automatically from DT supplier properties (`fw_devlink`).
+
+## Implementation
+
+```c title="System sleep callbacks"
+#include <linux/pm.h>
+
+static int demo_suspend(struct device *dev)
+{
+	struct demo *d = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&d->poll_work);     /* stop activity */
+	d->saved_ctrl = readl(d->base + REG_CTRL);   /* save context lost in power-off */
+	writel(0, d->base + REG_CTRL);
+	clk_disable_unprepare(d->clk);
+	return regulator_disable(d->vdd);            /* errors abort the system suspend */
+}
+
+static int demo_resume(struct device *dev)
+{
+	struct demo *d = dev_get_drvdata(dev);
+	int ret;
+
+	ret = regulator_enable(d->vdd);
+	if (ret)
+		return ret;
+	ret = clk_prepare_enable(d->clk);
+	if (ret) {
+		regulator_disable(d->vdd);
+		return ret;
+	}
+	writel(d->saved_ctrl, d->base + REG_CTRL);   /* restore context */
+	schedule_delayed_work(&d->poll_work, 0);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(demo_pm_ops, demo_suspend, demo_resume);
+
+static struct platform_driver demo_driver = {
+	.driver = {
+		.name = "demo",
+		.pm = pm_sleep_ptr(&demo_pm_ops),         /* compiled out if !CONFIG_PM_SLEEP */
+	},
+	/* .probe, .remove ... */
+};
+```
+
+| Macro | Purpose |
+|---|---|
+| `DEFINE_SIMPLE_DEV_PM_OPS(name, suspend, resume)` | System sleep only (5.17+, replaces `SIMPLE_DEV_PM_OPS`) |
+| `DEFINE_RUNTIME_DEV_PM_OPS(name, suspend, resume, idle)` | Runtime PM + system sleep via `pm_runtime_force_*` |
+| `pm_sleep_ptr()` / `pm_ptr()` | Avoid `#ifdef CONFIG_PM_SLEEP` and unused-function warnings |
+
+The modern macros let the compiler discard unused callbacks, eliminating the old `__maybe_unused` / `#ifdef` boilerplate.
+
+## Resources involved
+
+- **Clocks** (`clk_disable_unprepare`) and **regulators** (`regulator_disable`) are reference-counted; balance enables/disables exactly.
+- **Power domains** (genpd, `power-domains = <&pgc_usb>` in DT) are switched off automatically when all devices in the domain are suspended.
+- **pinctrl** `sleep` state: `pinctrl_pm_select_sleep_state(dev)` in suspend, `pinctrl_pm_select_default_state(dev)` in resume to avoid leakage through pins.
+
+## Debugging
+
+```bash
+echo 1 > /sys/power/pm_debug_messages
+echo devices > /sys/power/pm_test && echo mem > /sys/power/state   # test without really sleeping
+echo none > /sys/power/pm_test
+cat /sys/power/suspend_stats                     # success/fail counts, last failed device
+dmesg | grep -iE 'PM:|suspend|resume|failed'
+cat /sys/kernel/debug/wakeup_sources             # who prevents/causes wakeups
+echo 1 > /sys/power/pm_print_times               # per-device suspend/resume duration
+# Boot with no_console_suspend to see messages during suspend over serial
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `PM: Device 30200000.demo failed to suspend: error -16` | A driver's suspend returned error (busy) — system suspend aborted |
+| Device stops working after resume | Register context not restored; firmware must be reloaded; clocks not re-enabled |
+| Immediate wakeup after suspend | Pending wake IRQ, misconfigured wake source — check `wakeup_sources` |
+| Resume hangs | Parent resumed after child (missing device link), or driver waits on hardware not yet powered |

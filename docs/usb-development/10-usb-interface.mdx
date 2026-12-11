@@ -1,0 +1,113 @@
+---
+title: USB Interface
+description: Interfaces as the unit of function and driver binding — interface classes, alternate settings and bandwidth, interface association, how Linux matches drivers to interfaces with usb_device_id, claiming multiple interfaces, and the interface's representation in sysfs.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain why drivers bind to interfaces, not devices.
+  - Use alternate settings to change endpoint configuration and bandwidth.
+  - Write usb_device_id match tables for class, vendor and product matching.
+  - Handle multi-interface functions in a driver.
+related:
+  - usb-development/usb-configuration
+  - usb-development/usb-endpoint
+  - usb-development/usb-class-driver
+  - usb-development/usb-core
+references:
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 9.6.5 "Interface", Ch. 9.4.10 "Set Interface"
+  - Linux kernel documentation, "Writing USB Device Drivers" — https://docs.kernel.org/driver-api/usb/writing_usb_driver.html
+  - include/linux/usb.h and include/linux/mod_devicetable.h (struct usb_device_id) in the kernel source tree
+---
+
+## Overview
+
+An **interface** groups endpoints that together implement one function (or one part of a function). Since a composite device has several independent functions, Linux binds **one driver per interface**: a webcam's video interfaces go to `uvcvideo` while its microphone interfaces go to `snd-usb-audio` — the same physical device, two drivers.
+
+## Alternate settings
+
+An interface can have several **alternate settings** (altsettings) with different endpoints. Only one altsetting per interface is active; the host selects it with `SET_INTERFACE(interface, alt)`.
+
+```mermaid
+flowchart LR
+  IF["Interface 1<br/>(audio streaming)"] --> A0["alt 0<br/>no endpoints<br/>(zero bandwidth, idle)"]
+  IF --> A1["alt 1<br/>iso EP 96 bytes/frame<br/>(48 kHz 16-bit stereo)"]
+  IF --> A2["alt 2<br/>iso EP 192 bytes/frame<br/>(48 kHz 24-bit... or 96 kHz)"]
+```
+
+Why: periodic (isochronous/interrupt) bandwidth is reserved when an altsetting is selected. Devices keep alt 0 without isochronous endpoints so they consume no bandwidth when not streaming. CDC NCM/ECM data interfaces use alt 0 (no endpoints) and alt 1 (bulk IN/OUT) to signal "network inactive/active".
+
+```c
+/* host driver: start streaming */
+ret = usb_set_interface(udev, ifnum, 1);   /* sends SET_INTERFACE, updates intf->cur_altsetting */
+```
+
+## Driver matching
+
+```c title="usb_device_id tables"
+static const struct usb_device_id demo_ids[] = {
+	/* exact product */
+	{ USB_DEVICE(0x1d6b, 0x0104) },
+	/* product + only interface class/subclass/protocol */
+	{ USB_DEVICE_AND_INTERFACE_INFO(0x0bda, 0x8153, USB_CLASS_VENDOR_SPEC, 0xff, 0) },
+	/* any device with a CDC NCM control interface */
+	{ USB_INTERFACE_INFO(USB_CLASS_COMM, USB_CDC_SUBCLASS_NCM, USB_CDC_PROTO_NONE) },
+	/* specific interface number of a vendor device */
+	{ USB_DEVICE_INTERFACE_NUMBER(0x2c7c, 0x0125, 4) },
+	{ }
+};
+MODULE_DEVICE_TABLE(usb, demo_ids);
+```
+
+Matching happens for every interface of the active configuration; the first driver whose table matches and whose `probe()` succeeds owns the interface. `MODULE_DEVICE_TABLE` generates aliases so udev can autoload the module from the `MODALIAS` uevent.
+
+## Multi-interface functions
+
+Functions like CDC NCM (control + data interface) or UVC have one driver bound to the first interface that **claims** the others:
+
+```c
+static int demo_probe(struct usb_interface *intf, const struct usb_device_id *id)
+{
+	struct usb_device *udev = interface_to_usbdev(intf);
+	struct usb_interface *data_intf;
+	int ret;
+
+	/* the CDC Union descriptor tells which interface is the data interface */
+	data_intf = usb_ifnum_to_if(udev, demo_parse_union(intf));
+	if (!data_intf)
+		return -ENODEV;
+	ret = usb_driver_claim_interface(&demo_driver, data_intf, demo_priv);
+	if (ret)
+		return ret;
+	/* ... */
+	return 0;
+}
+/* disconnect: usb_driver_release_interface(&demo_driver, data_intf); */
+```
+
+## sysfs view
+
+```bash
+I=/sys/bus/usb/devices/1-1:1.0          # <bus>-<port path>:<config>.<interface>
+cat $I/bInterfaceNumber $I/bAlternateSetting $I/bInterfaceClass $I/bInterfaceSubClass $I/bInterfaceProtocol
+cat $I/modalias
+readlink $I/driver                      # bound driver
+ls $I                                   # ep_xx, power/, net/ or host0/ etc.
+# manual unbind/bind
+echo -n 1-1:1.0 | sudo tee /sys/bus/usb/drivers/cdc_ncm/unbind
+echo -n 1-1:1.0 | sudo tee /sys/bus/usb/drivers/cdc_ncm/bind
+# add a VID:PID to an existing driver at runtime
+echo 1234 5678 | sudo tee /sys/bus/usb/drivers/cdc_ether/new_id
+```
+
+## Interfaces in gadgets
+
+Each gadget function allocates its interface numbers with `usb_interface_id()` during `bind()`, so numbers depend on the order functions are linked into the configuration. Hosts that hard-code interface numbers (some vendor drivers) require a stable function order.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Wrong driver grabs an interface | Broader match in another driver — blacklist it or unbind/bind |
+| `usb_set_interface` fails with `-ENOSPC`/bandwidth errors | Not enough periodic bandwidth for the requested altsetting |
+| Second interface "busy" | Another driver already claimed it |

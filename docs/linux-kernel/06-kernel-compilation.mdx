@@ -1,0 +1,138 @@
+---
+title: Kernel Compilation
+description: Building the Linux kernel natively and cross-compiling for Arm64 — toolchains, targets (Image, dtbs, modules), installation, build artifacts, and deploying a new kernel to a board.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Build a kernel, device trees and modules for an Arm64 board from an x86 host.
+  - Know what each build artifact is and where it goes on the target.
+  - Install modules into a root filesystem staging directory.
+  - Speed up builds and diagnose common build failures.
+related:
+  - linux-kernel/kernel-configuration
+  - linux-kernel/kernel-makefile
+  - embedded-linux/cross-compilation
+  - embedded-linux/toolchain
+references:
+  - Linux kernel documentation, "Minimal requirements to compile the Kernel" — https://docs.kernel.org/process/changes.html
+  - Linux kernel documentation, "The kernel's build system (kbuild)" — https://docs.kernel.org/kbuild/index.html
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 2 "Building the Kernel"
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 4 "Configuring and Building the Kernel"
+---
+
+## Overview
+
+Compiling the kernel turns the source tree plus `.config` into a bootable image, device tree blobs and loadable modules. On embedded projects you almost always **cross-compile**: build on a fast x86-64 workstation for an Arm64/Arm32/RISC-V target.
+
+## Prerequisites
+
+```bash
+# Debian/Ubuntu host packages
+sudo apt install build-essential bc bison flex libssl-dev libelf-dev \
+                 libncurses-dev dwarves cpio rsync kmod \
+                 gcc-aarch64-linux-gnu        # cross compiler (or use a Yocto/Buildroot/ARM toolchain)
+```
+
+`dwarves` provides `pahole`, needed when `CONFIG_DEBUG_INFO_BTF=y`. Minimum tool versions are listed in `Documentation/process/changes.rst`.
+
+## Build flow
+
+```mermaid
+flowchart LR
+  SRC["Source + .config"] --> CC["Compile *.c → *.o<br/>(cross gcc/clang)"]
+  CC --> BA["built-in.a per dir"] --> VM["vmlinux (ELF, with symbols)"]
+  VM --> OC["objcopy → Image<br/>(raw, arch/arm64/boot/Image)"]
+  OC --> GZ["Image.gz (optional)"]
+  CC --> MOD["*.ko modules<br/>(modpost, optional signing)"]
+  DTS["arch/arm64/boot/dts/**/*.dts"] --> DTC["dtc → *.dtb"]
+  VM --> SM["System.map<br/>(symbol addresses)"]
+```
+
+## Cross-compiling for Arm64
+
+```bash
+export ARCH=arm64
+export CROSS_COMPILE=aarch64-linux-gnu-        # prefix of gcc, ld, objcopy...
+# or with LLVM: make LLVM=1 ARCH=arm64 ...
+
+make O=../build-imx8 defconfig                 # out-of-tree build directory (keeps source clean)
+make O=../build-imx8 menuconfig                # adjust
+make O=../build-imx8 -j$(nproc) Image modules dtbs
+```
+
+| Target | Output |
+|---|---|
+| `Image` | `arch/arm64/boot/Image` — uncompressed kernel that U-Boot `booti` loads |
+| `Image.gz` | Compressed (bootloader must decompress) |
+| `zImage` (arm32) | Self-decompressing image |
+| `bzImage` (x86) | Compressed x86 image |
+| `dtbs` | All device trees for enabled platforms, e.g. `arch/arm64/boot/dts/freescale/imx8mp-evk.dtb` |
+| `modules` | All `=m` objects as `.ko` |
+| `vmlinux` | Full ELF with symbols — keep it for debugging (gdb, crash, decoding oopses) |
+
+## Installing
+
+```bash
+STAGING=$HOME/rootfs-staging
+make O=../build-imx8 INSTALL_MOD_PATH=$STAGING modules_install
+# → $STAGING/lib/modules/6.12.6/{kernel/,modules.dep,modules.alias,...}
+make O=../build-imx8 INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH=$STAGING modules_install   # strip debug info
+make O=../build-imx8 INSTALL_DTBS_PATH=$STAGING/boot/dtbs dtbs_install
+make O=../build-imx8 INSTALL_HDR_PATH=$STAGING/usr headers_install   # uapi headers for user space
+```
+
+`modules_install` runs `depmod`, which generates `modules.dep` (dependencies) and `modules.alias` (used by udev/modprobe for auto-loading).
+
+## Deploying to a board
+
+```mermaid
+sequenceDiagram
+  participant Host as Build host
+  participant B as Board (U-Boot)
+  participant K as New kernel
+  Host->>B: copy Image + dtb to boot partition (or TFTP)
+  Host->>B: rsync lib/modules/6.12.6 to rootfs
+  B->>B: load Image + dtb (ext4load/fatload/tftp)
+  B->>K: booti kernel_addr - fdt_addr
+  K->>K: boots, mounts rootfs, modprobe finds matching /lib/modules/$(uname -r)
+```
+
+```bash
+# Quick development loop over the network (U-Boot console)
+=> setenv serverip 192.168.1.10; setenv ipaddr 192.168.1.50
+=> tftp ${kernel_addr_r} Image; tftp ${fdt_addr_r} imx8mp-evk.dtb
+=> booti ${kernel_addr_r} - ${fdt_addr_r}
+```
+
+The kernel release string (`uname -r`) must match the module directory name. It is built from `VERSION.PATCHLEVEL.SUBLEVEL` + `CONFIG_LOCALVERSION` + optional git suffix (`CONFIG_LOCALVERSION_AUTO`).
+
+## Speeding up builds
+
+| Technique | Effect |
+|---|---|
+| `-j$(nproc)` | Parallel compilation |
+| `O=` separate build dir | Incremental builds per board, clean source |
+| `ccache` (`CC="ccache aarch64-linux-gnu-gcc"`) | Reuse object files across clean builds |
+| Disable `CONFIG_DEBUG_INFO` for quick iterations | Much faster link, smaller output |
+| Build only what changed: `make drivers/usb/dwc3/` + `modules` | Seconds instead of minutes |
+
+## Testing the result
+
+```bash
+file ../build-imx8/arch/arm64/boot/Image      # "Linux kernel ARM64 boot executable Image"
+aarch64-linux-gnu-readelf -h ../build-imx8/vmlinux | grep Machine
+modinfo ../build-imx8/drivers/usb/gadget/function/usb_f_ncm.ko | grep vermagic
+# On target after boot:
+uname -a; dmesg | head -3
+```
+
+## Common problems
+
+| Error | Cause / fix |
+|---|---|
+| `aarch64-linux-gnu-gcc: not found` | `CROSS_COMPILE` prefix wrong or toolchain not in `PATH` |
+| `gelf.h: No such file` / `openssl/opensslv.h` | Install `libelf-dev`, `libssl-dev` |
+| `BTF: .tmp_vmlinux.btf: pahole is not available` | Install `dwarves` or disable `CONFIG_DEBUG_INFO_BTF` |
+| Board boots old modules / modprobe fails | `uname -r` does not match `/lib/modules/<dir>` |
+| Kernel hangs right after "Starting kernel" | Wrong DTB for the board, or console settings — see [Linux Boot Process](/docs/linux-fundamentals/linux-boot-process) |

@@ -1,0 +1,147 @@
+---
+title: File Operations
+description: The struct file_operations contract from the driver's side — open/release and private_data, read/write semantics and *ppos, llseek, poll, mmap, fasync, flush — and how each user-space call maps to a method.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Map each system call on a device node to its file_operations method.
+  - Implement read/write with correct return values and offset handling.
+  - Implement mmap for exposing a device buffer to user space.
+  - Manage per-open vs per-device state and module lifetime.
+related:
+  - linux-device-driver/character-device-driver
+  - linux-device-driver/ioctl
+  - linux-system-programming/file-operations
+  - linux-system-programming/memory-mapping
+  - linux-system-programming/poll-select-epoll
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 3 "File Operations", Ch. 15 "The mmap Device Operation"
+  - Linux kernel documentation, "Overview of the Linux Virtual File System — struct file_operations" — https://docs.kernel.org/filesystems/vfs.html
+  - include/linux/fs.h in the kernel source tree
+---
+
+## Overview
+
+When user space operates on a device node, the VFS calls the matching method in the driver's `struct file_operations`. Understanding the exact contract of each method — return values, offsets, blocking, reference counting — is what separates a robust driver from one that hangs `cat` or crashes on unload.
+
+## Mapping system calls to methods
+
+```mermaid
+flowchart LR
+  O["open()"] --> MO[".open"]
+  R["read() / pread()"] --> MR[".read / .read_iter"]
+  W["write() / pwrite()"] --> MW[".write / .write_iter"]
+  L["lseek()"] --> ML[".llseek"]
+  P["poll/select/epoll"] --> MP[".poll"]
+  I["ioctl()"] --> MI[".unlocked_ioctl / .compat_ioctl"]
+  M["mmap()"] --> MM[".mmap"]
+  F["fcntl(F_SETFL, O_ASYNC)"] --> MF[".fasync"]
+  C1["close() each fd"] --> MFL[".flush"]
+  C2["last reference dropped"] --> MRL[".release"]
+```
+
+Note the difference between `.flush` (called on **every** `close()` of a descriptor) and `.release` (called once, when the **last** reference to the `struct file` disappears — after `fork`/`dup`, several fds share one file).
+
+## Method contracts
+
+| Method | Return | Key rules |
+|---|---|---|
+| `open(inode, file)` | 0 / −errno | Set `file->private_data`; check `file->f_flags` (`O_NONBLOCK`, access mode); may enforce single-open (`-EBUSY`) |
+| `read(file, buf, count, ppos)` | bytes read, 0 = EOF, −errno | May return less than `count`; update `*ppos` for seekable devices; block or `-EAGAIN` when no data |
+| `write(...)` | bytes written, −errno | Partial writes allowed; **never return 0** for `count > 0` (callers would loop forever) |
+| `llseek` | new position | Use `default_llseek`, `fixed_size_llseek`, or make non-seekable with `nonseekable_open()`/`stream_open()` |
+| `poll(file, wait)` | `EPOLLIN/EPOLLOUT/...` mask | Call `poll_wait()` for every queue that can change readiness |
+| `unlocked_ioctl` | 0/positive / −errno | `-ENOTTY` for unknown commands — see [IOCTL](/docs/linux-device-driver/ioctl) |
+| `mmap(file, vma)` | 0 / −errno | Validate size/offset; map pages with `remap_pfn_range`, `vm_insert_page`, or `dma_mmap_coherent` |
+| `release` | 0 | Free per-open state; never fails meaningfully |
+
+## Per-open vs per-device state
+
+```c
+struct demo_dev { struct mutex lock; /* shared device state */ };
+struct demo_file { struct demo_dev *dev; u32 read_mode; /* per open() */ };
+
+static int demo_open(struct inode *inode, struct file *file)
+{
+	struct demo_file *df = kzalloc(sizeof(*df), GFP_KERNEL);
+
+	if (!df)
+		return -ENOMEM;
+	df->dev = container_of(inode->i_cdev, struct demo_dev, cdev);
+	file->private_data = df;
+	return 0;
+}
+
+static int demo_release(struct inode *inode, struct file *file)
+{
+	kfree(file->private_data);
+	return 0;
+}
+```
+
+## Implementing read for a seekable buffer
+
+```c
+static ssize_t demo_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
+{
+	struct demo_file *df = file->private_data;
+	/* simple_read_from_buffer handles bounds, *ppos and copy_to_user */
+	return simple_read_from_buffer(buf, count, ppos, df->dev->buffer, df->dev->buf_len);
+}
+```
+
+`simple_read_from_buffer()` / `simple_write_to_buffer()` implement the offset logic correctly for memory-backed devices.
+
+## Implementing mmap
+
+Exposing a device buffer lets user space access data without copies (frame buffers, ring buffers, DMA buffers):
+
+```c title="mmap of a coherent DMA buffer"
+static int demo_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct demo_dev *d = ((struct demo_file *)file->private_data)->dev;
+	size_t size = vma->vm_end - vma->vm_start;
+
+	if (vma->vm_pgoff || size > d->dma_size)       /* only offset 0, within buffer */
+		return -EINVAL;
+	/* handles cache attributes correctly for coherent DMA memory */
+	return dma_mmap_coherent(d->dev, vma, d->dma_cpu, d->dma_handle, size);
+}
+```
+
+For MMIO register windows use `vm_iomap_memory()` or `io_remap_pfn_range()` with `pgprot_noncached()` — but think twice before exposing registers to user space.
+
+```mermaid
+sequenceDiagram
+  participant App
+  participant MM as Kernel mm (do_mmap)
+  participant D as demo_mmap
+  App->>MM: mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)
+  MM->>MM: create VMA
+  MM->>D: f_op->mmap(file, vma)
+  D->>MM: install PTEs for DMA pages (dma_mmap_coherent)
+  MM-->>App: address
+  App->>App: access device buffer directly (no syscalls)
+```
+
+## Module lifetime
+
+`.owner = THIS_MODULE` makes the VFS take a module reference on `open()` and drop it on `release()`, preventing `rmmod` while files are open. For hot-pluggable devices that can disappear while open (USB), you additionally need a "disconnected" flag checked in every method and reference counting of your device structure (see `drivers/usb/usb-skeleton.c`).
+
+## Testing
+
+```bash
+dd if=/dev/demo0 bs=1 count=10 skip=5 | xxd     # seekable read with offset
+python3 -c "import os; f=os.open('/dev/demo0', os.O_RDWR); print(os.pread(f, 16, 0))"
+strace -e trace=openat,read,lseek,mmap,close cat /dev/demo0
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `cat` loops forever printing data | `read` never returns 0 (EOF) and ignores `*ppos` |
+| Writer program spins at 100% CPU | `write` returned 0 |
+| `lseek` returns garbage | No `.llseek` and file not marked non-seekable |
+| Oops on close after device unplugged | Release path uses freed device data — refcount the device |

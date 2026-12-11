@@ -1,0 +1,116 @@
+---
+title: Firmware Update
+description: Designing safe software updates for embedded Linux — A/B (symmetric) and recovery (asymmetric) schemes, bootloader integration and boot counting, update frameworks (RAUC, SWUpdate, Mender, OSTree), delta updates, signing and verification, and updating over USB or OTA.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain why updates must be atomic and fail-safe and how A/B schemes achieve it.
+  - Implement boot counting and rollback with U-Boot.
+  - Compare RAUC, SWUpdate, Mender and OSTree.
+  - Secure update images with signatures and verified boot.
+related:
+  - embedded-linux/u-boot
+  - embedded-linux/root-filesystem
+  - embedded-linux/yocto-project
+  - embedded-linux/bootloader
+references:
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 10 "Updating Software in the Field"
+  - RAUC documentation — https://rauc.readthedocs.io/
+  - SWUpdate documentation — https://sbabic.github.io/swupdate/
+  - U-Boot documentation, "Boot Count Limit" — https://docs.u-boot.org/en/latest/api/bootcount.html
+---
+
+## Overview
+
+Devices in the field must receive security fixes and features for years. An update must **never brick** the device, even if power fails mid-update or the new software does not boot. That rules out "copy new files over the running system" and leads to **image-based, atomic** update schemes.
+
+## Requirements
+
+- **Atomic**: the device runs either the old or the new version, never a mix.
+- **Fail-safe**: a failed install or a new version that does not boot falls back automatically.
+- **Authentic**: only signed images from the manufacturer are accepted.
+- **Persistent data preserved**: configuration and user data survive.
+
+## Update schemes
+
+### A/B (symmetric)
+
+```mermaid
+flowchart LR
+  subgraph Storage
+    A["Slot A: rootfs (active)"]
+    B["Slot B: rootfs (inactive)"]
+    D["Data partition"]
+  end
+  U["Update client"] -- "1. write new image" --> B
+  U -- "2. mark B as next boot,<br/>bootcount = 0" --> ENV["Bootloader env"]
+  ENV -- "3. reboot" --> BL["Bootloader tries B"]
+  BL -- "4a. B boots, app healthy:<br/>mark B good" --> OK["Running B"]
+  BL -- "4b. bootcount exceeded:<br/>fall back" --> A
+```
+
+Pros: the old system stays intact; switching is instant; can update while running. Cons: twice the storage.
+
+### Recovery (asymmetric)
+A small recovery system (often an initramfs) installs the update into the single main rootfs. Uses less space, but the device is offline during the update and the recovery system itself must be robust.
+
+## Boot counting with U-Boot
+
+```text title="U-Boot environment logic (simplified, RAUC-style)"
+bootlimit=3
+altbootcmd=run swap_slot; run bootcmd        # executed when bootcount > bootlimit
+upgrade_available=1                          # set by the update client
+```
+
+U-Boot increments `bootcount` (stored in RAM register, environment or storage) each boot when `upgrade_available=1`; if it exceeds `bootlimit`, it runs `altbootcmd`. After the new system is up and healthy, user space resets the counter:
+
+```bash
+fw_setenv bootcount 0 && fw_setenv upgrade_available 0
+# or, with RAUC:
+rauc status mark-good
+```
+
+Health is judged by a systemd unit that checks your application really works (e.g. HMI started, USB manager reached its ready state) — not merely that the kernel booted.
+
+## Update frameworks
+
+| Framework | Model | Notes |
+|---|---|---|
+| **RAUC** | A/B or recovery, signed bundles (squashfs + manifest) | D-Bus API, integrates with U-Boot/GRUB/barebox/EFI, Yocto layer `meta-rauc` |
+| **SWUpdate** | Flexible handlers, `.swu` archive with `sw-description` | Lua hooks, web server, Hawkbit integration |
+| **Mender** | Client + server (OTA management) | A/B rootfs, open-source and commercial server |
+| **OSTree / bootc** | Git-like content-addressed filesystem trees | File-level deltas, used by Fedora IoT, AGL experiments |
+
+```bash title="RAUC example"
+rauc info update-1.2.0.raucb       # inspect signature and contents
+rauc install update-1.2.0.raucb    # write to the inactive slot, switch boot target
+rauc status --detailed
+```
+
+## Security
+
+```mermaid
+flowchart LR
+  BUILD["Build server<br/>signs bundle with private key"] --> DEV["Device"]
+  DEV --> V1["Verify signature with<br/>CA cert in rootfs"]
+  V1 --> W["Write slot"]
+  W --> V2["Next boot: verified boot chain<br/>(FIT signature, dm-verity root hash)"]
+```
+
+Also protect against **rollback** to old vulnerable versions (version checks, anti-rollback counters in secure storage) and keep the signing key in an HSM.
+
+## Delivery paths
+
+- **OTA** over cellular/Wi-Fi (Hawkbit, Mender server, custom backend), with **delta** updates (RAUC adaptive updates, casync, OSTree) to reduce download size.
+- **USB stick**: a udev rule/systemd unit detects a mass-storage device with a signed bundle — common in automotive service workshops.
+- **USB device mode**: the device exposes a gadget (mass storage/DFU/network) and a PC tool pushes the update.
+- **Factory flashing**: bootloader-level tools (`uuu`, `fastboot`, U-Boot `ums`/`dfu`).
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Device always boots old slot after update | Bootloader variables not written (wrong `fw_env.config`), or `mark-good` never called and rollback happened |
+| Update succeeded, config lost | Config stored in rootfs instead of data partition |
+| Bundle rejected | Wrong CA in rootfs, clock not set (certificate "not yet valid") |

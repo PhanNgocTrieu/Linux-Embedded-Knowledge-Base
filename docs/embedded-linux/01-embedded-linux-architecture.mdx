@@ -1,0 +1,123 @@
+---
+title: Embedded Linux Architecture
+description: The four building blocks of every embedded Linux system — toolchain, bootloader, kernel and root filesystem — how they relate to the hardware, how storage is laid out, and how they differ from desktop Linux.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Name the four elements of an embedded Linux system and what each one produces.
+  - Explain the hardware context — SoC, boot ROM, memory and storage — that shapes the software.
+  - Describe a typical storage layout for eMMC/SD-based products.
+  - Compare build approaches — hand-made, Buildroot, Yocto — and pick one for a project.
+related:
+  - embedded-linux/bootloader
+  - embedded-linux/root-filesystem
+  - embedded-linux/toolchain
+  - embedded-linux/kernel-boot-process
+  - linux-fundamentals/linux-architecture
+references:
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 1 "Starting Out"
+  - Karim Yaghmour et al., Building Embedded Linux Systems, 2nd ed. — Ch. 2 "Basic Concepts"
+  - Bootlin, "Embedded Linux system development" training materials — https://bootlin.com/training/embedded-linux/
+---
+
+## Overview
+
+An **embedded Linux system** is a product — router, automotive head unit, industrial gateway, camera, smart display — whose main processor runs Linux but which is not a general-purpose computer. The user does not install software from a distribution; the vendor builds and ships a complete, purpose-made image.
+
+Every such system, regardless of size, is made of four elements:
+
+| Element | What it is | Produced by |
+|---|---|---|
+| **Toolchain** | Cross-compiler, linker, C library, headers, debugger for the target CPU | Vendor SDK, Buildroot, Yocto, crosstool-NG, distro packages |
+| **Bootloader** | Initializes DRAM/clocks, loads kernel + device tree (+ initramfs) | U-Boot, barebox, TF-A (+ OP-TEE), UEFI (EDK2) |
+| **Kernel** | Linux configured for the board: drivers, device tree | Kernel source (mainline or vendor BSP) |
+| **Root filesystem** | init, libraries, applications, configuration | BusyBox + hand-made, Buildroot, Yocto, Debian-based |
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph Host["Development host (x86-64)"]
+    TC["Cross toolchain<br/>aarch64-linux-gnu-gcc"]
+    BS["Build system<br/>(Buildroot / Yocto)"]
+  end
+  subgraph Target["Target board (Arm SoC)"]
+    direction TB
+    ROM["Boot ROM (in SoC)"] --> BL["Bootloader<br/>(SPL → TF-A → U-Boot)"]
+    BL --> K["Linux kernel + DTB"]
+    K --> RFS["Root filesystem<br/>init → services → application"]
+  end
+  BS --> TC
+  TC -- "builds" --> BL
+  TC -- "builds" --> K
+  TC -- "builds" --> RFS
+  BS -- "image: sdcard.img / wic" --> Target
+```
+
+## The hardware context
+
+- **SoC** (System on Chip): CPU cores (Arm Cortex-A, RISC-V), plus on-chip peripherals — USB controllers and PHYs, Ethernet MAC, UART, I2C, SPI, GPU, video codecs, display controller — and a small **Boot ROM** that cannot be changed.
+- **DRAM** (LPDDR4/DDR4) — not usable until the bootloader trains the memory controller.
+- **Storage** — eMMC, SD card, raw NAND, SPI NOR, UFS, NVMe.
+- **Board peripherals** — PMIC, Type-C controller, audio codec, sensors, connected via I2C/SPI/GPIO.
+
+The Boot ROM decides which boot device to read first (from fuses or boot-mode pins) and loads the first-stage bootloader into on-chip SRAM. Everything after that is software you build.
+
+## Typical storage layout (eMMC)
+
+```mermaid
+flowchart LR
+  subgraph eMMC
+    B0["boot0 HW partition<br/>SPL + TF-A + U-Boot (FIT/flash.bin)"]
+    B1["boot1 HW partition<br/>(redundant bootloader)"]
+    subgraph UDA["User data area (GPT/MBR)"]
+      P1["p1: boot (FAT/ext4)<br/>Image, *.dtb"]
+      P2["p2: rootfs A (ext4/squashfs)"]
+      P3["p3: rootfs B (update slot)"]
+      P4["p4: data (ext4, persistent)"]
+    end
+  end
+```
+
+A/B rootfs slots allow safe over-the-air updates — see [Firmware Update](/docs/embedded-linux/firmware-update).
+
+## Embedded vs desktop Linux
+
+| Aspect | Desktop/server distribution | Embedded product |
+|---|---|---|
+| Hardware | Discoverable (ACPI, PCI) | Described by device tree |
+| Build | Compiled natively, binary packages | Cross-compiled, whole image built from source |
+| Root filesystem | Read-write, package manager | Often read-only, image-based updates |
+| Size | GBs | MBs to hundreds of MBs |
+| Boot time | Tens of seconds acceptable | Often must be < 2–5 s (automotive: rear camera ~2 s) |
+| Lifetime | Years, frequent updates | 10–15 years, controlled updates, long-term kernel |
+| Kernel | Distro generic kernel | Board-specific config, often vendor BSP kernel |
+
+## Choosing a build approach
+
+| Approach | Strength | Weakness |
+|---|---|---|
+| Manual (toolchain + BusyBox by hand) | Learning, total control | Unmaintainable for products |
+| [Buildroot](/docs/embedded-linux/buildroot) | Simple, fast, small images | No package management, full rebuild for config changes |
+| [Yocto Project](/docs/embedded-linux/yocto-project) | Scales to large products, layers, SDKs, license tracking | Steep learning curve, long builds |
+| Debian/Ubuntu-based (debos, ELBE, Isar) | Familiar packages | Larger, less control |
+
+## Practical example: automotive USB head unit
+
+A head unit with an i.MX 8M Plus might contain:
+- Bootloader: SPL + TF-A + U-Boot in eMMC boot0, verified boot via FIT signatures.
+- Kernel 6.12 LTS with DWC3 USB in dual-role mode, Type-C controller over I2C, display and audio drivers.
+- Rootfs (Yocto): systemd, D-Bus, a **USB manager** daemon handling role switching and gadget functions (NCM for CarPlay-style connections), the HMI application.
+- A/B update via RAUC or SWUpdate.
+
+The rest of this module explains each piece; [USB Development](/docs/usb-development/usb-introduction) explains the USB stack in depth.
+
+## Common problems in early projects
+
+| Problem | Typical root cause |
+|---|---|
+| Nothing on the serial console | Wrong boot mode pins, wrong UART, DRAM init failure in SPL |
+| Kernel starts, then hangs | Wrong DTB, missing `console=` argument, missing clock/regulator driver |
+| `Kernel panic - not syncing: VFS: Unable to mount root fs` | Wrong `root=`, missing storage or filesystem driver |
+| Binary runs on host but not target | Built with host compiler instead of cross toolchain; mismatched C library |

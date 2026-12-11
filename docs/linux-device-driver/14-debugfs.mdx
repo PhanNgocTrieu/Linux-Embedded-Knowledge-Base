@@ -1,0 +1,130 @@
+---
+title: Debugfs
+description: debugfs for driver developers — mounting, helper functions to export variables, registers and seq_file views, regmap and USB debugfs entries, and security considerations for production.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Mount debugfs and find existing subsystem debug entries (USB, regmap, GPIO, clocks).
+  - Create debugfs directories and files with the helper APIs.
+  - Export register dumps and state using seq_file and debugfs_regset32.
+  - Understand why debugfs is not an ABI and how to restrict it in products.
+related:
+  - linux-device-driver/sysfs
+  - linux-device-driver/procfs
+  - linux-debugging/debugfs
+  - linux-debugging/driver-debugging
+references:
+  - Linux kernel documentation, "DebugFS" — https://docs.kernel.org/filesystems/debugfs.html
+  - include/linux/debugfs.h and fs/debugfs/ in the kernel source tree
+  - drivers/usb/dwc3/debugfs.c (real-world example) in the kernel source tree
+---
+
+## Overview
+
+**debugfs** is a RAM-based filesystem specifically for **debugging information**. Unlike sysfs, it has no rules: any format, any number of values per file, and **no ABI stability** promise. It is mounted at `/sys/kernel/debug`. Many subsystems already provide rich debugfs data — knowing where to look saves hours.
+
+## Existing entries worth knowing
+
+| Path (under `/sys/kernel/debug/`) | Content |
+|---|---|
+| `usb/devices` | All USB devices with descriptors (classic format) |
+| `usb/xhci/<dev>/` | xHCI rings, contexts, port registers |
+| `<dwc3 dev>/` (e.g. `38100000.usb/`) | DWC3 mode, link state, registers, endpoint state |
+| `regmap/<dev>/registers` | Register cache/values of regmap devices |
+| `gpio` | GPIO line ownership and state |
+| `pinctrl/` | Pin mux and config |
+| `clk/clk_summary` | Clock tree with rates and enable counts |
+| `regulator/regulator_summary` | Regulators, voltages, consumers |
+| `devices_deferred` | Devices waiting for probe and why |
+| `dynamic_debug/control` | Enable `pr_debug`/`dev_dbg` at runtime |
+| `tracing/` | ftrace (also at `/sys/kernel/tracing`) |
+| `dma_buf/bufinfo`, `pm_genpd/`, `wakeup_sources` | Buffers, power domains, wakeup statistics |
+
+```bash
+sudo mount -t debugfs none /sys/kernel/debug    # usually already mounted
+sudo cat /sys/kernel/debug/clk/clk_summary | grep -i usb
+```
+
+## Architecture
+
+```mermaid
+flowchart LR
+  DRV["Driver probe()"] -->|"debugfs_create_dir(dev_name)"| DIR["/sys/kernel/debug/demo-30200000/"]
+  DRV -->|"debugfs_create_u32"| F1["threshold (rw u32)"]
+  DRV -->|"debugfs_create_regset32"| F2["registers (dump)"]
+  DRV -->|"debugfs_create_file + seq_file"| F3["state (custom text)"]
+  U["Developer: cat / echo"] --> DIR
+```
+
+## Implementation
+
+```c title="debugfs in a driver"
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
+
+static const struct debugfs_reg32 demo_regs[] = {
+	{ .name = "CTRL",   .offset = 0x00 },
+	{ .name = "STATUS", .offset = 0x04 },
+	{ .name = "IRQ_EN", .offset = 0x08 },
+};
+
+static int demo_state_show(struct seq_file *s, void *unused)
+{
+	struct demo *d = s->private;
+
+	seq_printf(s, "mode:       %d\n", d->mode);
+	seq_printf(s, "irq count:  %u\n", d->irq_count);
+	seq_printf(s, "last error: %d\n", d->last_err);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(demo_state);                /* generates demo_state_fops */
+
+static void demo_debugfs_init(struct demo *d)
+{
+	d->dbg = debugfs_create_dir(dev_name(d->dev), NULL);
+
+	debugfs_create_u32("threshold", 0644, d->dbg, &d->threshold);
+	debugfs_create_bool("force_error", 0644, d->dbg, &d->force_error);
+
+	d->regset.regs = demo_regs;
+	d->regset.nregs = ARRAY_SIZE(demo_regs);
+	d->regset.base = d->base;
+	debugfs_create_regset32("registers", 0444, d->dbg, &d->regset);
+
+	debugfs_create_file("state", 0444, d->dbg, d, &demo_state_fops);
+}
+
+static void demo_debugfs_exit(struct demo *d)
+{
+	debugfs_remove(d->dbg);                       /* removes the whole directory recursively */
+}
+```
+
+Notes:
+- debugfs creation functions **do not need error checking**; they return `ERR_PTR` values that later debugfs calls accept and ignore. A driver must work identically when debugfs is unavailable.
+- Remove entries before freeing the data they point to (in `remove()`), or register removal with `devm_add_action_or_reset()`.
+- Register dumps may need the device to be powered (runtime PM) — call `pm_runtime_resume_and_get()` in custom show functions.
+
+## Testing
+
+```bash
+D=/sys/kernel/debug/30200000.demo
+sudo cat $D/registers
+echo 42 | sudo tee $D/threshold
+sudo cat $D/state
+```
+
+## Security and production
+
+- debugfs is root-only by default, but exposes internal state and sometimes writable hardware registers.
+- Kernel lockdown (Secure Boot) restricts debugfs.
+- Since 5.10, the `debugfs=` boot parameter controls availability: `debugfs=off` disables it, `debugfs=no-mount` keeps it registered but unmountable. Products often build with `CONFIG_DEBUG_FS=n` or boot with `debugfs=off`.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `/sys/kernel/debug` empty | Not mounted, `CONFIG_DEBUG_FS=n`, or `debugfs=off` |
+| Oops reading a debugfs file after unbind | Entry not removed before data freed |
+| SError when dumping registers | Device clock/power domain off — runtime-resume first |

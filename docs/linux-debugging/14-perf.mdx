@@ -1,0 +1,106 @@
+---
+title: perf
+description: Linux performance analysis with perf — hardware and software events, perf stat counting, sampling with perf record and report, call graphs (frame pointers, DWARF), flame graphs, perf top, perf trace, tracepoints with perf, and cross-architecture use on embedded targets.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Count events and derive metrics like IPC and cache miss rates with perf stat.
+  - Profile CPU usage with perf record/report including call graphs.
+  - Produce flame graphs and identify hotspots in user and kernel code.
+  - Use perf on embedded targets with symbols resolved on a host.
+related:
+  - linux-debugging/performance-analysis
+  - linux-debugging/ftrace
+  - linux-debugging/trace-cmd
+  - linux-debugging/strace
+references:
+  - perf wiki — https://perf.wiki.kernel.org/
+  - perf-record(1), perf-report(1), perf-stat(1) manual pages — https://man7.org/linux/man-pages/man1/perf.1.html
+  - Brendan Gregg, "Linux perf Examples" — https://www.brendangregg.com/perf.html
+  - Brendan Gregg, "Flame Graphs" — https://www.brendangregg.com/flamegraphs.html
+---
+
+## Overview
+
+`perf` (in the kernel source under `tools/perf`) is the standard Linux profiler. It uses the kernel's **perf_events** subsystem to count and sample **hardware events** (cycles, instructions, cache misses from the CPU's PMU), **software events** (context switches, page faults) and **tracepoints**, for user space and kernel together.
+
+## Event sources
+
+```mermaid
+flowchart LR
+  PMU["CPU PMU counters<br/>cycles, instructions,<br/>cache/branch misses"] --> PE["perf_events (kernel)"]
+  SW["Software events<br/>cpu-clock, context-switches,<br/>page-faults"] --> PE
+  TP["Tracepoints<br/>sched:*, irq:*, xhci-hcd:*"] --> PE
+  PR["kprobes / uprobes"] --> PE
+  PE --> STAT["perf stat (count)"]
+  PE --> REC["perf record (sample) → perf.data"]
+  REC --> REP["perf report / annotate / script"]
+  REP --> FG["Flame graphs"]
+```
+
+## Counting: perf stat
+
+```bash
+perf stat ./decoder input.bin
+#   1,234.56 msec task-clock     # 0.998 CPUs utilized
+#      2,345 context-switches
+#  2,100,000,000 cycles
+#  3,150,000,000 instructions    # 1.50 insn per cycle
+perf stat -e cycles,instructions,cache-misses,branch-misses -p "$(pidof hmi)" sleep 10
+perf stat -a -e context-switches,cpu-migrations sleep 5      # system-wide
+perf list                                                    # available events on this CPU
+```
+
+IPC (instructions per cycle) well below 1 suggests memory stalls; high cache-miss rates point to data layout problems.
+
+## Sampling: perf record / report
+
+```bash
+perf record -g ./decoder input.bin              # sample on cycles (or cpu-clock) with call graphs
+perf report                                      # interactive TUI: hottest functions
+perf report --stdio --sort comm,dso,symbol | head -40
+perf record -a -g -F 999 sleep 10                # whole system, 999 Hz
+perf record -e sched:sched_switch -a sleep 5     # tracepoint sampling
+perf annotate --stdio -s hot_function            # hot instructions in a function
+```
+
+Call graphs need a way to unwind stacks:
+- `-g` / `--call-graph fp`: frame pointers — compile with `-fno-omit-frame-pointer` (cheap, reliable when available).
+- `--call-graph dwarf`: copies stack chunks and unwinds with DWARF later (works without frame pointers, larger files).
+- On arm64, kernels and many distros now build with frame pointers enabled; embedded user space often does not.
+
+## Flame graphs
+
+```bash
+perf record -F 99 -a -g -- sleep 30
+perf script > out.perf
+./stackcollapse-perf.pl out.perf | ./flamegraph.pl > flame.svg   # from Brendan Gregg's FlameGraph repo
+```
+
+Width = share of samples; read from bottom (entry) to top (leaf). Recent perf versions can also produce flame graphs directly (`perf script report flamegraph`).
+
+## Live views
+
+```bash
+perf top                         # live hottest functions, system-wide
+perf top -p "$(pidof hmi)"
+perf trace -p "$(pidof usb-manager)"     # strace-like, lower overhead, system-wide capable
+perf sched record sleep 5 && perf sched latency   # scheduling latencies per task
+```
+
+## Embedded targets
+
+- Build perf for the target (`BR2_PACKAGE_LINUX_TOOLS_PERF`, Yocto `perf` recipe) matching the running kernel.
+- PMU support needs the CPU's PMU node in the device tree (`arm,cortex-a53-pmu`) and `CONFIG_HW_PERF_EVENTS`; without it only software events work (`cpu-clock`).
+- Resolve symbols on the host: record on target (`perf record -g`), copy `perf.data` plus `perf archive` output, then `perf report --symfs=/path/to/sysroot` with unstripped binaries.
+- Permissions: `/proc/sys/kernel/perf_event_paranoid` (≤ 1 for user profiling of own processes with kernel samples; -1 for everything) or run as root.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `<not supported>` for cycles/instructions | No PMU access (VM, missing DT node, paranoid level) |
+| Report shows only hex addresses | Stripped binaries / missing debug symbols; use `--symfs` or install `-dbg` packages |
+| Broken call stacks | No frame pointers — use `--call-graph dwarf` |
+| `perf.data` huge | Lower `-F`, shorter duration, limit to process |

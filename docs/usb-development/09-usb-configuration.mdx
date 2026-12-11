@@ -1,0 +1,99 @@
+---
+title: USB Configuration
+description: USB configurations as operating modes — selecting configurations, power budgeting, multiple configurations, how Linux chooses and changes the active configuration, and how gadgets define configurations through configfs.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain what a configuration represents and when devices offer more than one.
+  - Understand power budgeting with bMaxPower and self/bus-powered attributes.
+  - Inspect and change the active configuration from Linux.
+  - Define one or more configurations in a configfs gadget.
+related:
+  - usb-development/usb-descriptors
+  - usb-development/usb-interface
+  - usb-development/usb-enumeration
+  - usb-development/usb-gadget
+references:
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 9.4.7 "Set Configuration", Ch. 9.6.3 "Configuration"
+  - Linux kernel documentation, "Linux USB gadget configured through configfs" — https://docs.kernel.org/usb/gadget_configfs.html
+  - drivers/usb/core/generic.c (usb_choose_configuration) in the kernel source tree
+---
+
+## Overview
+
+A **configuration** is a complete description of how a device operates: which interfaces exist, which endpoints they use, how much power the device draws. Only **one configuration is active** at a time, selected by the host with `SET_CONFIGURATION`. Value 0 means "unconfigured" (back to the Address state).
+
+Most devices have exactly one configuration. Multiple configurations are used rarely, e.g. a device offering RNDIS in configuration 1 and ECM in configuration 2 so that Windows and other hosts each find a function they support.
+
+## Configuration contents
+
+```mermaid
+flowchart LR
+  C1["Configuration 1<br/>bMaxPower 500 mA<br/>RNDIS + ACM"] --> I0["if 0-1: RNDIS"]
+  C1 --> I2["if 2-3: ACM"]
+  C2["Configuration 2<br/>bMaxPower 500 mA<br/>ECM + ACM"] --> J0["if 0-1: CDC ECM"]
+  C2 --> J2["if 2-3: ACM"]
+  HOST["Host"] -- "SET_CONFIGURATION(n)" --> C1
+  HOST -. "or" .-> C2
+```
+
+## Power budgeting
+
+- `bmAttributes` bit 6: **self-powered**; bit 5: **remote wakeup** supported.
+- `bMaxPower`: maximum current from VBUS in this configuration (2 mA units for USB 2; 8 mA units for SuperSpeed). USB 2 ports supply up to 500 mA, USB 3 up to 900 mA; Type-C current (1.5 A / 3 A) and USB PD are negotiated separately on CC.
+- The host (Linux hub driver) refuses configurations exceeding the port's budget, e.g. on a bus-powered hub (100 mA per port): `rejected 1 configuration due to insufficient available bus power`.
+
+## How Linux chooses
+
+The generic USB device driver (`drivers/usb/core/generic.c`) selects a configuration in `usb_choose_configuration()`:
+1. Skip configurations needing more power than available.
+2. Prefer the first configuration whose first interface is not vendor-specific; avoid RNDIS/Microsoft-specific ones when an alternative standard class exists.
+3. A USB device driver (`struct usb_device_driver`) with a `match`/`choose_configuration` can override this for special devices.
+
+```bash
+cat /sys/bus/usb/devices/1-1/bNumConfigurations
+cat /sys/bus/usb/devices/1-1/bConfigurationValue      # active configuration
+echo 2 | sudo tee /sys/bus/usb/devices/1-1/bConfigurationValue   # switch (drivers unbind/rebind)
+echo 0 | sudo tee /sys/bus/usb/devices/1-1/bConfigurationValue   # unconfigure
+```
+
+`usb_modeswitch` uses similar mechanisms (plus vendor messages) to switch "zero-CD" modems from storage mode to modem mode.
+
+## Configurations in a Linux gadget
+
+```bash title="Gadget with two configurations"
+G=/sys/kernel/config/usb_gadget/g1
+mkdir -p $G/configs/c.1/strings/0x409 $G/configs/c.2/strings/0x409
+echo "RNDIS"       > $G/configs/c.1/strings/0x409/configuration
+echo "ECM"         > $G/configs/c.2/strings/0x409/configuration
+echo 250 > $G/configs/c.1/MaxPower        # mA
+echo 0xC0 > $G/configs/c.1/bmAttributes   # self-powered (bit 7 must be set)
+
+mkdir $G/functions/rndis.0 $G/functions/ecm.0
+ln -s $G/functions/rndis.0 $G/configs/c.1/
+ln -s $G/functions/ecm.0   $G/configs/c.2/
+# Windows picks c.1 with OS descriptors; Linux/macOS hosts usually pick c.2 (standard class)
+```
+
+Function instances can be linked into several configurations. On the device side, `SET_CONFIGURATION` causes the composite framework to call each function's `set_alt()` for interface 0 alt 0; `SET_CONFIGURATION(0)` or a bus reset calls `disable()`.
+
+```mermaid
+sequenceDiagram
+  participant H as Host
+  participant C as Composite (gadget)
+  participant F as Function drivers
+  H->>C: SET_CONFIGURATION(2)
+  C->>F: disable() functions of old config
+  C->>F: set_alt(intf, 0) for each interface in config 2
+  F->>F: enable endpoints, queue requests (e.g. RX buffers)
+  C-->>H: status stage ACK
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Linux host configures the "wrong" configuration | Choice heuristics — set `bConfigurationValue` via udev rule or reorder configs |
+| Device configured only on powered hubs | `bMaxPower` too high for bus-powered hub ports |
+| Gadget function not active after host switches config | Function only linked in the other configuration |

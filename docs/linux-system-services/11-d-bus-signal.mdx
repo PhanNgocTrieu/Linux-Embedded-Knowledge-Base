@@ -1,0 +1,132 @@
+---
+title: D-Bus Signal
+description: D-Bus signals in practice — broadcast semantics, match rules and filtering, emitting signals, subscribing from clients, PropertiesChanged and NameOwnerChanged for service tracking, race-free subscription patterns, and performance considerations.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain how signals are routed with match rules.
+  - Emit signals from a service and subscribe from a client with sd-bus.
+  - Track service availability with NameOwnerChanged.
+  - Avoid races and excessive wakeups when using signals.
+related:
+  - linux-system-services/d-bus-message
+  - linux-system-services/d-bus-method
+  - linux-system-services/d-bus-interface
+  - linux-system-services/d-bus-service
+references:
+  - D-Bus Specification, "Match Rules" — https://dbus.freedesktop.org/doc/dbus-specification.html#message-bus-routing-match-rules
+  - sd_bus_add_match(3) manual page — https://www.freedesktop.org/software/systemd/man/latest/sd_bus_add_match.html
+---
+
+## Overview
+
+A **signal** is a one-to-many notification: a service emits it without a destination, and the broker delivers it to every connection whose **match rules** select it. Signals carry events ("device attached") and, via `PropertiesChanged`, state updates.
+
+## Routing with match rules
+
+```mermaid
+flowchart LR
+  S["Service emits SIGNAL<br/>com.example.UsbManager1.Port.DeviceAttached<br/>path /com/example/UsbManager1/ports/port0"] --> B["Broker"]
+  B -->|"match: interface='com.example.UsbManager1.Port'"| C1["HMI"]
+  B -->|"match: path_namespace='/com/example/UsbManager1'"| C2["Media indexer"]
+  B -. "no matching rule" .-> C3["Other clients (not delivered)"]
+```
+
+| Match key | Example |
+|---|---|
+| `type` | `'signal'` |
+| `sender` | `'com.example.UsbManager1'` (well-known or unique name) |
+| `interface`, `member` | `'org.freedesktop.DBus.Properties'`, `'PropertiesChanged'` |
+| `path`, `path_namespace` | `'/com/example/UsbManager1'` (namespace includes children) |
+| `arg0`, `arg0namespace`, `argNpath` | Filter by string arguments (e.g. the interface name in PropertiesChanged) |
+
+Precise rules reduce wakeups: a client that matches only `type='signal'` receives everything on the bus.
+
+## Emitting
+
+```c
+sd_bus_emit_signal(bus, "/com/example/UsbManager1/ports/port0",
+		   "com.example.UsbManager1.Port", "DeviceAttached", "a{sv}", 3,
+		   "vid", "q", (uint16_t)0x1d6b,
+		   "pid", "q", (uint16_t)0x0104,
+		   "class", "s", "phone");
+/* state change of a property: */
+sd_bus_emit_properties_changed(bus, "/com/example/UsbManager1/ports/port0",
+			       "com.example.UsbManager1.Port", "Role", NULL);
+```
+
+## Subscribing (client)
+
+```c title="Client subscribing to a signal and PropertiesChanged"
+static int on_attached(sd_bus_message *m, void *userdata, sd_bus_error *err)
+{
+	printf("device attached on %s\n", sd_bus_message_get_path(m));
+	return 0;
+}
+
+static int on_props(sd_bus_message *m, void *userdata, sd_bus_error *err)
+{
+	const char *iface;
+
+	sd_bus_message_read(m, "s", &iface);     /* followed by a{sv} changed, as invalidated */
+	printf("properties changed on %s\n", iface);
+	return 0;
+}
+
+/* setup */
+sd_bus_match_signal(bus, NULL, "com.example.UsbManager1", NULL,
+		    "com.example.UsbManager1.Port", "DeviceAttached", on_attached, NULL);
+sd_bus_add_match(bus, NULL,
+		 "type='signal',sender='com.example.UsbManager1',"
+		 "interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',"
+		 "arg0='com.example.UsbManager1.Port'", on_props, NULL);
+```
+
+Command line:
+
+```bash
+dbus-monitor --system "type='signal',sender='com.example.UsbManager1'"
+busctl --system --match "interface='com.example.UsbManager1.Port'" monitor
+gdbus monitor --system --dest org.freedesktop.systemd1
+```
+
+## Tracking service availability
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant B as Broker
+  participant S as Service
+  C->>B: AddMatch NameOwnerChanged arg0='com.example.UsbManager1'
+  C->>B: GetNameOwner('com.example.UsbManager1')
+  B-->>C: error NameHasNoOwner (not running yet)
+  S->>B: RequestName
+  B-->>C: NameOwnerChanged(name, old empty, new ':1.42')
+  C->>S: GetAll properties (initial state)
+  Note over S: service crashes
+  B-->>C: NameOwnerChanged(name, ':1.42', empty)
+  C->>C: mark service unavailable, wait for return
+```
+
+## Race-free pattern
+
+1. **Add matches first** (signals and PropertiesChanged).
+2. **Then** read the current state (`GetAll` or `GetManagedObjects`).
+3. Apply signals that arrive afterwards as deltas.
+
+Reading first and subscribing second leaves a window in which changes are lost.
+
+## Performance
+
+- Signals wake every matching client: avoid high-frequency signals (e.g. per-packet statistics). Aggregate, rate-limit, or let clients read a property on demand.
+- Use `arg0` matches on `PropertiesChanged` to receive only interfaces of interest.
+- Broadcast cost grows with the number of match rules on the broker; keep them specific.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Client never receives signal | Match rule wrong (path/interface typo), signal emitted on another path, bus policy blocks receive |
+| Duplicate handling | Two overlapping matches registered |
+| Missed initial state | Subscribed after reading state |

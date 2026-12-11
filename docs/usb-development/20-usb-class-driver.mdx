@@ -1,0 +1,130 @@
+---
+title: USB Class Driver
+description: USB device classes and their Linux host and gadget drivers — class codes, how class drivers integrate USB functions into kernel subsystems (network, block, input, tty, sound, video), the usbnet framework, and how to choose between class, vendor and user-space drivers.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Map USB class codes to their Linux host drivers and gadget functions.
+  - Explain how a class driver bridges USB transfers and a kernel subsystem.
+  - Understand frameworks like usbnet that many network class drivers share.
+  - Choose between a standard class, a vendor driver, and a user-space approach.
+related:
+  - usb-development/usb-core
+  - usb-development/usb-cdc
+  - usb-development/usb-hid
+  - usb-development/usb-mass-storage
+  - usb-development/usb-function-driver
+references:
+  - USB-IF, "Defined Class Codes" — https://www.usb.org/defined-class-codes
+  - Linux kernel documentation, "Linux USB API" — https://docs.kernel.org/driver-api/usb/index.html
+  - drivers/net/usb/usbnet.c in the kernel source tree
+  - Jan Axelson, USB Complete, 5th ed. — Ch. 7 "Device Classes"
+---
+
+## Overview
+
+A **device class** is a USB-IF specification for a kind of function (storage, HID, network, audio...). A device implementing a class works with the operating system's **generic class driver**, so no vendor driver is needed. In Linux, a **class driver** is an interface driver that matches class codes and connects the USB function to the corresponding kernel subsystem.
+
+## Classes and Linux drivers
+
+| Class (code) | Host driver | Subsystem / node | Gadget function |
+|---|---|---|---|
+| Audio (0x01) | `snd-usb-audio` | ALSA `hw:X` | `f_uac1`, `f_uac2` |
+| CDC Communications (0x02) + CDC Data (0x0A) | `cdc_acm`, `cdc_ether`, `cdc_ncm`, `cdc_eem`, `cdc_mbim`, `cdc-wdm` | `/dev/ttyACM*`, netdev | `f_acm`, `f_ecm`, `f_ncm`, `f_eem`, `f_subset` |
+| HID (0x03) | `usbhid` → HID core | input `/dev/input/event*`, hidraw | `f_hid` |
+| Printer (0x07) | `usblp` | `/dev/usb/lp*` | `f_printer` |
+| Mass Storage (0x08) | `usb-storage`, `uas` | SCSI → `/dev/sd*` | `f_mass_storage`, `f_tcm` (UAS) |
+| Hub (0x09) | `hub` (core) | — | — |
+| Video (0x0E) | `uvcvideo` | V4L2 `/dev/video*` | `f_uvc` |
+| Wireless controller (0xE0) — RNDIS, Bluetooth | `rndis_host`, `btusb` | netdev, HCI | `f_rndis` |
+| Miscellaneous (0xEF) | (IAD composites) | — | — |
+| Vendor specific (0xFF) | Vendor drivers (`r8152`, `ftdi_sio`, `cp210x`) or libusb | various | FunctionFS / custom |
+
+## How a class driver bridges USB and a subsystem
+
+```mermaid
+flowchart LR
+  subgraph USB["USB side"]
+    INTF["usb_interface<br/>(class 0x02/0x0D)"]
+    URBS["URBs on bulk/int endpoints"]
+  end
+  subgraph Driver["cdc_ncm + usbnet"]
+    PR["probe: parse class descriptors,<br/>claim data interface"]
+    TX["tx_fixup: pack skbs into NTB"]
+    RX["rx_fixup: unpack NTB → skbs"]
+  end
+  subgraph Net["Network subsystem"]
+    ND["net_device usb0 / enx..."]
+    STACK["IP stack"]
+  end
+  INTF --> PR --> ND
+  STACK --> ND --> TX --> URBS
+  URBS --> RX --> ND --> STACK
+```
+
+Each class driver does the same three things: **parse** class-specific descriptors in `probe`, **register** with a subsystem (netdev, block via SCSI, input, tty, ALSA, V4L2), and **translate** between subsystem requests and URBs.
+
+## The usbnet framework
+
+Many USB network drivers share `drivers/net/usb/usbnet.c`, which implements netdev ops, RX URB queues, TX queuing, link status and PM. A minidriver supplies a `struct driver_info`:
+
+```c title="Shape of a usbnet minidriver"
+static const struct driver_info demo_info = {
+	.description = "Demo USB Ethernet",
+	.flags       = FLAG_ETHER | FLAG_LINK_INTR,
+	.bind        = demo_bind,        /* find endpoints, read MAC, set dev->hard_mtu */
+	.unbind      = demo_unbind,
+	.rx_fixup    = demo_rx_fixup,    /* strip headers / split aggregated frames */
+	.tx_fixup    = demo_tx_fixup,    /* add headers / aggregate */
+	.status      = demo_status,      /* interrupt-endpoint notifications (link) */
+};
+
+static const struct usb_device_id demo_ids[] = {
+	{ USB_DEVICE(0x1234, 0x5678), .driver_info = (unsigned long)&demo_info },
+	{ }
+};
+
+static struct usb_driver demo_net_driver = {
+	.name = "demo_net",
+	.id_table = demo_ids,
+	.probe = usbnet_probe,
+	.disconnect = usbnet_disconnect,
+	.suspend = usbnet_suspend,
+	.resume = usbnet_resume,
+	.supports_autosuspend = 1,
+};
+```
+
+`cdc_ether`, `cdc_ncm`, `rndis_host`, `asix`, `smsc95xx` and others follow this model.
+
+## Choosing an approach for a new device
+
+```mermaid
+flowchart TB
+  Q1{"Can the device implement<br/>a standard class?"} -- yes --> CLS["Use the class.<br/>No driver to write on any OS."]
+  Q1 -- no --> Q2{"Does it need to appear as a<br/>kernel object (netdev, block, input)?"}
+  Q2 -- yes --> KD["Write a kernel interface driver<br/>(maybe a usbnet minidriver)"]
+  Q2 -- no --> UL["User space with libusb<br/>(portable, easy to update)"]
+```
+
+For gadgets (your board is the device), the same reasoning applies in reverse: prefer standard class functions (NCM, ACM, HID, Mass Storage, UAC2, UVC) so that hosts need no drivers.
+
+## Inspecting class bindings
+
+```bash
+lsusb -t                                      # Class= and Driver= per interface
+for i in /sys/bus/usb/devices/*:*; do
+  printf '%s class=%s driver=%s\n' "${i##*/}" "$(cat $i/bInterfaceClass)" \
+    "$(basename "$(readlink $i/driver 2>/dev/null)" 2>/dev/null)"
+done
+modinfo cdc_ncm | grep alias | head -3        # which class codes it matches
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Device appears in `lsusb`, no subsystem device | Class driver not built/loaded (e.g. `CONFIG_USB_NET_CDC_NCM`) |
+| Wrong driver claims device (e.g. `cdc_ether` vs vendor driver) | Overlapping matches — vendor drivers often use `USB_DEVICE_AND_INTERFACE_INFO` to win; blacklist the other |
+| Mass storage slow | `usb-storage` (BOT) used instead of `uas` — device or quirk disables UAS |

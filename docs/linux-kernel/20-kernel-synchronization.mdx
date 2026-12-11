@@ -1,0 +1,159 @@
+---
+title: Kernel Synchronization
+description: The big picture of concurrency in the kernel — sources of concurrency, choosing between atomics, spinlocks, mutexes, RCU, per-CPU data and completions, lock ordering, and the lockdep/KCSAN toolchain.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Identify all sources of concurrency that affect a piece of kernel code.
+  - Choose the right synchronization primitive with a systematic decision process.
+  - Use RCU for read-mostly data and per-CPU variables for counters.
+  - Prevent deadlocks with lock ordering and verify with lockdep.
+related:
+  - linux-kernel/spinlock
+  - linux-kernel/mutex
+  - linux-kernel/atomic-operations
+  - linux-kernel/kernel-architecture
+  - linux-system-programming/mutex-and-semaphore
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 9 "An Introduction to Kernel Synchronization", Ch. 10 "Kernel Synchronization Methods"
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 5 "Concurrency and Race Conditions"
+  - Wolfgang Mauerer, Professional Linux Kernel Architecture — Ch. 5 "Locking and Interprocess Communication"
+  - Linux kernel documentation, "Lock types and their rules" — https://docs.kernel.org/locking/locktypes.html
+  - Linux kernel documentation, "What is RCU?" — https://docs.kernel.org/RCU/whatisRCU.html
+---
+
+## Overview
+
+The kernel is massively concurrent: multiple CPUs run kernel code simultaneously, any code can be interrupted by hardware, and on preemptible kernels a task can be switched out almost anywhere. Every piece of shared data must be protected, and the protection must match the **contexts** that access it.
+
+## Sources of concurrency
+
+```mermaid
+flowchart LR
+  D["Shared data<br/>(driver state)"]
+  A["Syscall on CPU 0<br/>(process A)"] --> D
+  B["Syscall on CPU 1<br/>(process B)"] --> D
+  I["Hard IRQ handler"] --> D
+  S["Softirq / timer / tasklet"] --> D
+  W["Workqueue item"] --> D
+  P["Preemption: higher-priority task<br/>on same CPU"] --> D
+  H["Hotplug / unbind<br/>(device removed)"] --> D
+```
+
+| Source | Example |
+|---|---|
+| SMP | Two processes call `ioctl()` on the same device on different CPUs |
+| Kernel preemption | A task holding no lock is preempted inside a read-modify-write |
+| Interrupts | IRQ handler updates a FIFO while `read()` consumes it |
+| Softirqs/timers | Timer callback fires while `remove()` frees the structure |
+| Sleeping | A task sleeps (I/O) and another runs the same code meanwhile |
+| Hotplug | USB device disconnected while a user still has it open |
+
+## Choosing a primitive
+
+```mermaid
+flowchart TB
+  Q1{"Single variable<br/>counter / flag?"} -- yes --> AT["atomic_t / refcount_t / bitops<br/>(+ acquire/release if ordering matters)"]
+  Q1 -- no --> Q2{"Accessed from IRQ,<br/>softirq or timer?"}
+  Q2 -- yes --> SP["spinlock_t with proper variant<br/>(_irqsave / _bh)"]
+  Q2 -- no --> Q3{"Read-mostly, readers<br/>must be fast/non-blocking?"}
+  Q3 -- yes --> RCU["RCU (rcu_read_lock +<br/>rcu_assign_pointer / synchronize_rcu)"]
+  Q3 -- no --> Q4{"Per-CPU statistics?"}
+  Q4 -- yes --> PC["per-CPU variables<br/>(this_cpu_inc)"]
+  Q4 -- no --> MX["mutex<br/>(may sleep inside)"]
+  W["Waiting for an event<br/>rather than protecting data?"] --> CW["completion / wait queue"]
+```
+
+## RCU in brief
+
+**Read-Copy-Update** lets readers access shared data with almost no overhead and no locks, while writers publish new versions and free old ones only after all pre-existing readers have finished (a **grace period**).
+
+```c title="RCU-protected configuration pointer"
+struct port_cfg { int role; int max_ma; struct rcu_head rcu; };
+static struct port_cfg __rcu *cur_cfg;
+static DEFINE_MUTEX(cfg_lock);              /* serializes writers */
+
+int get_max_ma(void)                        /* reader: any context, never blocks */
+{
+	int ma;
+
+	rcu_read_lock();
+	ma = rcu_dereference(cur_cfg)->max_ma;
+	rcu_read_unlock();
+	return ma;
+}
+
+int set_cfg(int role, int max_ma)           /* writer: process context */
+{
+	struct port_cfg *new = kmalloc(sizeof(*new), GFP_KERNEL), *old;
+
+	if (!new)
+		return -ENOMEM;
+	new->role = role;
+	new->max_ma = max_ma;
+	mutex_lock(&cfg_lock);
+	old = rcu_dereference_protected(cur_cfg, lockdep_is_held(&cfg_lock));
+	rcu_assign_pointer(cur_cfg, new);       /* publish (release semantics) */
+	mutex_unlock(&cfg_lock);
+	if (old)
+		kfree_rcu(old, rcu);                /* freed after a grace period */
+	return 0;
+}
+```
+
+RCU is used throughout the kernel: routing tables, the dcache, module and device lists, USB core structures.
+
+## Per-CPU data
+
+Statistics updated on every packet or interrupt should not bounce a shared cache line between CPUs:
+
+```c
+static DEFINE_PER_CPU(u64, rx_packets);
+this_cpu_inc(rx_packets);                       /* fast, preemption-safe */
+u64 total = 0; int cpu;
+for_each_possible_cpu(cpu) total += per_cpu(rx_packets, cpu);
+```
+
+## Lifetime: the forgotten synchronization problem
+
+Protecting data is not enough; you must ensure the **object exists** while used. Typical patterns:
+- **Reference counting** (`kref`, `get_device()`/`put_device()`, `usb_get_dev()`/`usb_put_dev()`).
+- **Synchronous teardown**: `free_irq()`/`synchronize_irq()`, `cancel_work_sync()`, `timer_delete_sync()`, `synchronize_rcu()` before freeing.
+- **Disconnect flags** checked under lock in every file operation of hot-pluggable devices (classic pattern in USB drivers: `usb-skeleton.c`).
+
+## Deadlock prevention
+
+1. **Lock ordering** — document an order (e.g. `dev->lock` before `port->lock`) and always follow it.
+2. Do not call into other subsystems (callbacks, notifiers) while holding your locks unless their locking is documented.
+3. Do not wait for work/timers/IRQs (`cancel_work_sync`, `free_irq`) while holding a lock that the waited-for code takes.
+4. Keep critical sections small.
+
+## Verification tools
+
+| Tool | Config | What it finds |
+|---|---|---|
+| lockdep | `CONFIG_PROVE_LOCKING` | Possible deadlocks, IRQ-safety violations — even if they never actually happened |
+| KCSAN | `CONFIG_KCSAN` | Data races (concurrent unsynchronized accesses) |
+| KASAN | `CONFIG_KASAN` | Use-after-free caused by lifetime races |
+| Hung task detector | `CONFIG_DETECT_HUNG_TASK` | Tasks blocked > 120 s |
+| Soft/hard lockup detector | `CONFIG_SOFTLOCKUP_DETECTOR`, `CONFIG_HARDLOCKUP_DETECTOR` | CPUs stuck spinning |
+| RCU stall detector | built in | Readers holding RCU too long |
+
+## Linux commands
+
+```bash
+cat /proc/lockdep_stats                     # lockdep kernels
+dmesg | grep -iE 'lockdep|circular|inconsistent|hung_task|soft lockup|rcu.*stall'
+echo l > /proc/sysrq-trigger                # backtrace of all active CPUs
+echo d > /proc/sysrq-trigger                # show all held locks (lockdep)
+```
+
+## Common problems
+
+| Report | Meaning |
+|---|---|
+| `WARNING: possible circular locking dependency detected` | Two code paths take the same locks in opposite order |
+| `WARNING: inconsistent lock state` | Lock taken in IRQ context and elsewhere with IRQs enabled |
+| `BUG: KCSAN: data-race in ...` | Unprotected concurrent access |
+| `rcu: INFO: rcu_preempt detected stalls` | CPU stuck in a loop with preemption disabled or inside an RCU read section |

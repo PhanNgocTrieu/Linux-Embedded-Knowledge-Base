@@ -1,0 +1,159 @@
+---
+title: Mutex
+description: Sleeping locks in the kernel — struct mutex semantics and implementation (optimistic spinning), interruptible and killable variants, rt_mutex, semaphores, completions, and guard-based scoped locking.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Use mutexes correctly and know their strict ownership rules.
+  - Choose between mutex, semaphore, rw_semaphore, completion and spinlock.
+  - Apply interruptible/killable locking in syscall paths.
+  - Use scoped guards (guard(mutex)) available in recent kernels.
+related:
+  - linux-kernel/spinlock
+  - linux-kernel/kernel-synchronization
+  - linux-system-programming/mutex-and-semaphore
+  - linux-device-driver/character-device-driver
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 10 "Mutexes", "Semaphores", "Completion Variables"
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 5 "Concurrency and Race Conditions"
+  - Linux kernel documentation, "Generic Mutex Subsystem" — https://docs.kernel.org/locking/mutex-design.html
+  - include/linux/mutex.h, include/linux/cleanup.h, kernel/locking/mutex.c in the kernel source tree
+---
+
+## Overview
+
+A **mutex** (mutual-exclusion lock) is a sleeping lock: if it is taken, the caller is put to sleep until the owner releases it. Mutexes are the default lock for code running in **process context** — syscalls, `probe()`/`remove()`, workqueues, threaded IRQ handlers — especially when the critical section may sleep (e.g. an I2C transfer, a `copy_to_user()`, a memory allocation).
+
+## Mutex vs spinlock
+
+| | Spinlock | Mutex |
+|---|---|---|
+| Waiting | Busy-spin | Sleep (after brief optimistic spin) |
+| Usable in IRQ/softirq | Yes | **No** |
+| Holder may sleep | No | Yes |
+| Overhead when uncontended | Very low | Low (one atomic op) |
+| Ownership | — | Strict: only the owner unlocks |
+| Best for | Short sections, data shared with IRQ | Longer sections, process context |
+
+## How it works
+
+```mermaid
+flowchart TB
+  L["mutex_lock()"] --> F{"fast path:<br/>atomic cmpxchg owner 0 → current"}
+  F -- success --> OWN["Owned (no syscall, no sleep)"]
+  F -- fail --> S{"owner running on another CPU?<br/>(optimistic spinning, MCS queue)"}
+  S -- "yes, spin until it unlocks" --> OWN
+  S -- "no / owner sleeps" --> W["add to wait_list,<br/>TASK_UNINTERRUPTIBLE, schedule()"]
+  W --> WK["woken by mutex_unlock() of owner"] --> F
+```
+
+The **owner** field records the task holding the lock, which enables optimistic spinning (a waiter spins briefly while the owner is actively running, avoiding an expensive sleep/wake cycle) and debugging (lockdep, `CONFIG_DEBUG_MUTEXES` detects unlock by a non-owner).
+
+## Rules
+
+1. Only the task that locked a mutex may unlock it.
+2. No recursive locking.
+3. Do not use in interrupt or softirq context (use `mutex_trylock()` only in process context too).
+4. A task must not exit while holding a mutex.
+5. Memory containing a locked mutex must not be freed.
+6. Initialize with `mutex_init()` or `DEFINE_MUTEX()`; never `memcpy` a mutex.
+
+## Implementation
+
+```c title="Serializing access to an I2C device from several syscalls"
+#include <linux/mutex.h>
+#include <linux/i2c.h>
+
+struct sensor {
+	struct i2c_client *client;
+	struct mutex lock;                   /* protects cache and bus sequences */
+	s16 cached;
+	unsigned long last_jiffies;
+};
+
+static int sensor_read_temp(struct sensor *s, s16 *out)
+{
+	int ret;
+
+	ret = mutex_lock_interruptible(&s->lock);   /* user can Ctrl-C while waiting */
+	if (ret)
+		return ret;                             /* -EINTR */
+
+	if (time_after(jiffies, s->last_jiffies + HZ)) {
+		ret = i2c_smbus_read_word_swapped(s->client, 0x00);   /* sleeps: OK under mutex */
+		if (ret < 0)
+			goto out;
+		s->cached = ret;
+		s->last_jiffies = jiffies;
+	}
+	*out = s->cached;
+	ret = 0;
+out:
+	mutex_unlock(&s->lock);
+	return ret;
+}
+```
+
+### Scoped guards (Linux 6.5+)
+`include/linux/cleanup.h` provides RAII-style locking that releases automatically on every return path:
+
+```c
+#include <linux/cleanup.h>
+
+static int sensor_set_mode(struct sensor *s, u8 mode)
+{
+	guard(mutex)(&s->lock);                /* unlocked when the function returns */
+	if (mode > 3)
+		return -EINVAL;                    /* no goto needed */
+	return i2c_smbus_write_byte_data(s->client, 0x01, mode);
+}
+
+/* or limit the scope: */
+scoped_guard(mutex, &s->lock) {
+	s->cached = 0;
+}
+```
+
+## Variants and related primitives
+
+| API | Purpose |
+|---|---|
+| `mutex_lock_interruptible()` | Returns `-EINTR` if a signal arrives — use in syscall paths |
+| `mutex_lock_killable()` | Only fatal signals interrupt |
+| `mutex_trylock()` | Non-blocking attempt (returns 1 on success) |
+| `mutex_lock_nested(lock, subclass)` | Tell lockdep about legitimate nesting of same-class locks |
+| `struct rw_semaphore` (`down_read`/`down_write`) | Sleeping reader-writer lock |
+| `struct semaphore` (`down`/`up`) | Counting semaphore, no ownership — rarely needed in new code |
+| `struct completion` (`wait_for_completion`/`complete`) | "Wait until X happened", e.g. a transfer finished in an IRQ |
+| `rt_mutex` | Priority-inheriting mutex (used by PI futexes and PREEMPT_RT) |
+
+### Completion example
+```c
+DECLARE_COMPLETION_ONSTACK(done);       /* or init_completion(&d->done) */
+d->done_ptr = &done;
+start_dma(d);
+if (!wait_for_completion_timeout(&done, msecs_to_jiffies(100)))
+	return -ETIMEDOUT;
+/* IRQ handler: complete(d->done_ptr); */
+```
+
+## Debugging
+
+```bash
+# Kernel config for development kernels
+CONFIG_DEBUG_MUTEXES=y
+CONFIG_PROVE_LOCKING=y          # lockdep
+CONFIG_DETECT_HUNG_TASK=y       # "task X blocked for more than 120 seconds"
+echo w > /proc/sysrq-trigger    # dump tasks in uninterruptible (D) state with stacks
+cat /proc/PID/stack             # where a blocked task waits
+```
+
+## Common problems
+
+| Message | Cause |
+|---|---|
+| `INFO: task foo:123 blocked for more than 120 seconds` | Deadlock or lock held across a hung hardware wait |
+| `DEBUG_LOCKS_WARN_ON(lock->owner != current)` | Unlock by another task — use a completion or semaphore instead |
+| `possible recursive locking detected` | Same mutex taken twice; or two instances of same class without `mutex_lock_nested` |
+| `BUG: sleeping function called from invalid context` at `mutex_lock` | Mutex used in IRQ/softirq or under spinlock |

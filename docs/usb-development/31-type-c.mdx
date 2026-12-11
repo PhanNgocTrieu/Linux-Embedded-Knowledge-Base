@@ -1,0 +1,183 @@
+---
+title: USB Type-C
+description: USB Type-C and Power Delivery in Linux — CC detection, power and data roles, orientation and muxes, USB PD contracts and role swaps, alternate modes, port controller architectures (TCPCI/TCPM, UCSI, standalone), the typec class sysfs, and integrating Type-C with DRD controllers.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain CC-based attach detection, power roles, data roles and orientation.
+  - Understand USB Power Delivery contracts and swaps (PR_Swap, DR_Swap).
+  - Choose and describe a Type-C port controller architecture in Linux.
+  - Inspect Type-C state in sysfs and debug connection problems.
+related:
+  - usb-development/usb-role-switch
+  - usb-development/usb-drd
+  - usb-development/usb-otg
+  - usb-development/usb-power-management
+  - embedded-linux/device-tree-integration
+references:
+  - USB-IF, Universal Serial Bus Type-C Cable and Connector Specification, Release 2.x
+  - USB-IF, Universal Serial Bus Power Delivery Specification, Revision 3.x
+  - Linux kernel documentation, "USB Type-C connector class" — https://docs.kernel.org/driver-api/usb/typec.html
+  - Linux kernel documentation, "USB Type-C Port Manager (TCPM)" and bindings connector/usb-connector.yaml
+  - Linux kernel ABI documentation, sysfs-class-typec — https://docs.kernel.org/admin-guide/abi-testing.html
+---
+
+## Overview
+
+**USB Type-C** is a reversible connector with **CC (Configuration Channel)** pins that decide, at attach time, who supplies power, who is host, which way the plug is inserted, and how much current is available. **USB Power Delivery (PD)** runs a protocol over CC to negotiate voltages up to 48 V (240 W EPR), swap roles and enter **alternate modes** such as DisplayPort. For embedded Linux, Type-C replaces the OTG ID pin as the source of the USB data role.
+
+## CC detection
+
+```mermaid
+flowchart LR
+  subgraph Source["Source (DFP, e.g. charger/host)"]
+    RP["Rp pull-up on CC<br/>(value advertises current:<br/>default / 1.5 A / 3.0 A)"]
+  end
+  subgraph Sink["Sink (UFP, e.g. phone/device)"]
+    RD["Rd pull-down on CC"]
+  end
+  RP -- "CC1 or CC2 (cable orientation)" --> RD
+  DRP["Dual-Role Port (DRP):<br/>toggles between Rp and Rd"] -.-> Source
+  DRP -.-> Sink
+```
+
+- The side presenting **Rp** is the **Source** (supplies VBUS) and by default the **DFP** (host); **Rd** is **Sink** and **UFP** (device).
+- Which CC pin sees the termination gives the **orientation** → drives the SuperSpeed **mux** (which lane pair to use).
+- **DRP** ports toggle until a partner is found; `try-power-role` ("Try.SNK"/"Try.SRC") biases the outcome.
+- The Rp value advertises **Type-C current** (default USB, 1.5 A, 3 A) without PD.
+
+## Roles
+
+| Role type | Values | Changed by |
+|---|---|---|
+| Power role | source / sink | Attach (Rp/Rd), PD **PR_Swap** |
+| Data role | host (DFP) / device (UFP) | Attach, PD **DR_Swap** |
+| VCONN | source of cable e-marker power | PD **VCONN_Swap** |
+| Port type | source-only / sink-only / dual | Hardware design, `power-role` in DT |
+
+Power and data roles are **independent** after PD: a head unit can be the power **source** (charging a phone) while being the USB **device** (phone is host) — required for some phone-projection scenarios, achieved with DR_Swap.
+
+## Power Delivery basics
+
+```mermaid
+sequenceDiagram
+  participant SRC as Source
+  participant SNK as Sink
+  SRC->>SNK: Source_Capabilities (PDOs: 5V 3A, 9V 3A, 15V 3A ...)
+  SNK->>SRC: Request (PDO 2: 9V, 2A)
+  SRC->>SNK: Accept
+  SRC->>SNK: PS_RDY (VBUS now 9V)
+  Note over SRC,SNK: explicit contract
+  SNK->>SRC: DR_Swap (optional: swap data roles)
+  SRC->>SNK: Accept
+  Note over SRC,SNK: data roles swapped, USB controllers switch roles
+```
+
+PDOs (Power Data Objects) in DT use macros from `dt-bindings/usb/pd.h`: `PDO_FIXED(mV, mA, flags)`, `PDO_VAR`, `PDO_BATT`, `PDO_PPS_APDO`.
+
+## Linux Type-C architecture
+
+```mermaid
+flowchart TB
+  subgraph HW["Hardware options"]
+    TCPC["TCPC chip (TCPCI standard)<br/>PTN5110, TCPCI in PMICs, FUSB302 (non-TCPCI)"]
+    PDC["PD controller with firmware<br/>(TI TPS6598x, Cypress CCGx, Intel/AMD EC)"]
+  end
+  TCPC --> TCPM["tcpm: Type-C Port Manager<br/>(full PD state machine in kernel)"]
+  PDC --> UCSI["UCSI (ucsi_acpi, ucsi_ccg, ucsi_glink)<br/>or vendor driver (tps6598x)"]
+  TCPM --> CLASS["typec class<br/>/sys/class/typec/port0 ..."]
+  UCSI --> CLASS
+  TCPM --> RS["usb_role_switch_set_role()"]
+  TCPM --> MUX["typec_switch (orientation)<br/>typec_mux (alt modes)"]
+  TCPM --> PSY["power_supply (charging current)"]
+  UCSI --> RS
+  RS --> DRD["DRD controller (dwc3 ...)"]
+```
+
+| Architecture | Where PD logic runs | Linux driver |
+|---|---|---|
+| **TCPCI + TCPM** | Linux kernel (`tcpm.c`) | `tcpci` + chip glue (`tcpci_rt1711h`, `tcpci_mt6370`), `fusb302` |
+| **UCSI** | PD controller firmware; Linux uses a standard command interface | `typec_ucsi` + transport (`ucsi_acpi`, `ucsi_ccg`, `ucsi_glink`, `ucsi_stm32g0`) |
+| **Vendor PD controller** | Firmware | `tps6598x`, `hd3ss3220`, `anx7411`, `wusb3801` |
+
+## Device tree for a TCPC port
+
+```dts
+tcpc@50 {
+	compatible = "nxp,ptn5110", "tcpci";
+	reg = <0x50>;
+	interrupt-parent = <&gpio4>;
+	interrupts = <19 IRQ_TYPE_LEVEL_LOW>;
+
+	connector {
+		compatible = "usb-c-connector";
+		label = "USB-C";
+		power-role = "dual";
+		data-role = "dual";
+		try-power-role = "sink";
+		source-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM | PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP)>;
+		sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM | PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP)
+			     PDO_VAR(5000, 20000, 3000)>;
+		op-sink-microwatt = <15000000>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			port@0 {                         /* USB 2.0 / role switch */
+				reg = <0>;
+				typec_hs: endpoint { remote-endpoint = <&usb_role_ep>; };
+			};
+			port@1 {                         /* SuperSpeed lanes → orientation switch */
+				reg = <1>;
+				typec_ss: endpoint { remote-endpoint = <&ss_mux_ep>; };
+			};
+		};
+	};
+};
+```
+
+## sysfs interface
+
+```bash
+ls /sys/class/typec/                         # port0  port0-partner  port0-cable
+P=/sys/class/typec/port0
+cat $P/data_role        # [host] device
+cat $P/power_role       # source [sink]
+cat $P/port_type $P/preferred_role $P/orientation $P/power_operation_mode
+echo device > $P/data_role                   # request DR_Swap (needs PD contract)
+echo source > $P/power_role                  # request PR_Swap
+ls $P-partner/; cat $P-partner/supports_usb_power_delivery
+ls /sys/class/usb_power_delivery/            # PD capabilities (6.0+)
+cat /sys/kernel/debug/usb/tcpm-*/log 2>/dev/null | tail -30   # TCPM state machine log (debugfs)
+```
+
+## Integration with DRD and a USB manager
+
+```mermaid
+sequenceDiagram
+  participant CC as Cable attach (CC)
+  participant T as TCPM
+  participant RS as Role switch (dwc3)
+  participant UM as USB manager
+  CC->>T: Rd detected on CC2 (we are Source/DFP)
+  T->>T: VBUS on, orientation = reverse, PD negotiation
+  T->>RS: set_role(HOST)
+  RS->>RS: xHCI up, phone enumerates
+  T-->>UM: typec uevents (partner add, data_role=host)
+  UM->>UM: detects phone (VID/PID), decides phone should be host
+  UM->>T: write device to data_role (DR_Swap)
+  T->>RS: set_role(DEVICE)
+  RS-->>UM: UDC available
+  UM->>UM: bind NCM gadget, start projection service
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Works in one orientation only | SuperSpeed mux/orientation switch not connected or wrong lane mapping |
+| `tcpm: ... hard reset` loops | Inconsistent PDOs, VBUS discharge timing, partner incompatibility — read TCPM log |
+| Data role swap rejected | Partner does not support DR_Swap or PDO flags lack `DATA_SWAP` |
+| No charging above 5 V | No PD contract (sink-pdos missing), power_supply not linked |
+| `typec port0: failed to get role switch` | Graph endpoint/`usb-role-switch` missing on controller (probe deferral) |

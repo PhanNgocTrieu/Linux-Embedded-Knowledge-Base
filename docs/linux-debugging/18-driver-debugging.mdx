@@ -1,0 +1,124 @@
+---
+title: Driver Debugging
+description: A systematic approach to debugging Linux device drivers — probe failures and deferral, resource checks (clocks, regulators, pins, interrupts), logging strategies, tracing, register inspection, KGDB and JTAG, testing error paths, and a checklist from "driver does not load" to "driver misbehaves under load".
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Diagnose why a driver does not probe or keeps deferring.
+  - Choose the right tool (logs, tracing, debugfs, debugger) for a driver problem.
+  - Inspect hardware state and registers safely.
+  - Exercise error and removal paths to find latent bugs.
+related:
+  - linux-debugging/dmesg
+  - linux-debugging/ftrace
+  - linux-debugging/debugfs
+  - linux-debugging/kernel-panic-debugging
+  - linux-device-driver/introduction-to-device-drivers
+references:
+  - Linux kernel documentation, "Debugging kernel and modules via gdb" — https://docs.kernel.org/dev-tools/gdb-kernel-debugging.html
+  - Linux kernel documentation, "Using kgdb, kdb and the kernel debugger internals" — https://docs.kernel.org/dev-tools/kgdb.html
+  - Linux kernel documentation, "Fault injection capabilities infrastructure" — https://docs.kernel.org/fault-injection/fault-injection.html
+  - John Madieu, Linux Device Driver Development, 2nd ed. — debugging chapters
+---
+
+## Overview
+
+Driver bugs fall into a few classes: the driver **does not bind**, it binds but the **hardware does not respond**, it works but **fails under load or races**, or it **crashes** on error/removal paths. Each class has a different first tool.
+
+## Decision tree
+
+```mermaid
+flowchart TB
+  S["Driver problem"] --> Q1{"Driver bound?<br/>(readlink .../driver)"}
+  Q1 -- no --> Q2{"Module loaded / built in?"}
+  Q2 -- no --> FIX1["Kconfig, modprobe, modalias"]
+  Q2 -- yes --> Q3{"Probe called?"}
+  Q3 -- no --> FIX2["Match tables: compatible / id_table,<br/>DT node status, bus registration"]
+  Q3 -- yes --> FIX3["Probe error or deferral:<br/>dmesg, devices_deferred,<br/>clocks/regulators/pins/IRQ"]
+  Q1 -- yes --> Q4{"Hardware responds?"}
+  Q4 -- no --> FIX4["Registers (devmem, regmap debugfs),<br/>clocks, power domains, reset, IRQ counts"]
+  Q4 -- yes --> Q5{"Fails under load / random?"}
+  Q5 -- yes --> FIX5["Tracing, lockdep, KASAN,<br/>stress + fault injection"]
+  Q5 -- no --> FIX6["Crash → oops decoding<br/>(Kernel Panic Debugging)"]
+```
+
+## Probe problems
+
+```bash
+dmesg | grep -iE 'demo|probe|defer'
+cat /sys/kernel/debug/devices_deferred
+ls /sys/bus/platform/devices/ | grep 38100000
+cat /sys/bus/platform/devices/38100000.usb/modalias            # of:N...C<compatible>
+cat /proc/device-tree/soc@0/.../status 2>/dev/null
+echo 'file drivers/base/dd.c +p' > /sys/kernel/debug/dynamic_debug/control   # driver core probe messages
+```
+
+Use `dev_err_probe()` in drivers: it logs real errors, records deferral reasons for `devices_deferred`, and stays quiet for `-EPROBE_DEFER`.
+
+## Resource checks
+
+| Resource | Check |
+|---|---|
+| Clocks | `clk_summary`: enable count > 0 and correct rate |
+| Regulators | `regulator_summary`: enabled, voltage, consumer listed |
+| Power domain | `pm_genpd_summary`: domain on, device active |
+| Pins | `pinmux-pins`: function owned by the device |
+| Interrupt | `/proc/interrupts` count increments; `/sys/kernel/irq/N/` type |
+| Reset | Reset controller released (driver logs / registers) |
+| DMA | `dmaengine/summary`, mask set (`dma_set_mask_and_coherent`) |
+
+## Logging strategy
+
+- `dev_dbg()` everywhere it helps, enabled with dynamic debug; `dev_err()` only for real errors; `dev_*_ratelimited()` in hot paths.
+- `trace_printk()` or custom tracepoints for high-frequency events (no console slowdown).
+- Print **state**, not just "entered function": register values, counters, return codes.
+
+## Register inspection
+
+```bash
+devmem 0x38100000 32                         # read (BusyBox devmem or devmem2)
+cat /sys/kernel/debug/regmap/*/registers     # regmap-based drivers (I2C/SPI chips)
+cat /sys/kernel/debug/usb/38100000.usb/regdump
+i2cget -y 0 0x50 0x00 b                      # I2C chip register (if not claimed by driver: -f to force)
+```
+
+Reading registers of a powered-down or clock-gated block can hang the bus or trigger an SError — make sure the device is runtime-active (`power/control=on`).
+
+## Debuggers
+
+| Tool | Use |
+|---|---|
+| **KGDB** (`kgdboc=ttymxc1,115200 kgdbwait`) | Source-level debugging over serial; breakpoints in driver code |
+| **QEMU + gdb** | Debug drivers for emulated devices (`-s -S`, `lx-symbols` from `scripts/gdb`) |
+| **JTAG/SWD** (OpenOCD, Lauterbach, J-Link) | Halt the CPU anywhere, including early boot and hard hangs |
+| `crash` | Post-mortem analysis of kdump vmcores |
+
+```bash
+# gdb helpers for the kernel (CONFIG_GDB_SCRIPTS)
+aarch64-linux-gnu-gdb vmlinux -ex 'target remote :1234' -ex 'lx-symbols' -ex 'lx-dmesg'
+```
+
+## Testing error and removal paths
+
+```bash
+# Repeated bind/unbind
+for i in $(seq 200); do echo 38100000.usb > /sys/bus/platform/drivers/dwc3/unbind; \
+  echo 38100000.usb > /sys/bus/platform/drivers/dwc3/bind; done
+# Fault injection (CONFIG_FAULT_INJECTION, CONFIG_FAILSLAB)
+echo 10 > /sys/kernel/debug/failslab/probability
+echo 100 > /sys/kernel/debug/failslab/times
+echo 1 > /sys/kernel/debug/failslab/task-filter    # only tasks with make-it-fail set
+echo 1 > /proc/self/make-it-fail && modprobe demo_usb
+```
+
+For USB drivers, also test: unplug during I/O, suspend/resume while transferring, rapid plug cycles, and malformed descriptors (e.g. with a programmable gadget or syzkaller's USB fuzzing).
+
+## Common problems
+
+| Symptom | Likely cause |
+|---|---|
+| Probe never called | Compatible string typo, node disabled, driver not registered for that bus |
+| `probe ... failed with error -22` | Invalid DT property / missing resource |
+| Works once, fails after unbind/bind | Resources not released or state not reinitialized |
+| Hang when reading a register | Block clock-gated or in reset |

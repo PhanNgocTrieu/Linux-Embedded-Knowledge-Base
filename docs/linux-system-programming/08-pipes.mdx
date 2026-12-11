@@ -1,0 +1,137 @@
+---
+title: Pipes
+description: Anonymous pipes and FIFOs — kernel pipe buffers, blocking and atomicity rules, EOF and SIGPIPE semantics, non-blocking I/O, splice, and practical patterns for talking to child processes.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain how a pipe is implemented in the kernel and what its capacity is.
+  - Apply the rules for blocking, atomic writes (PIPE_BUF), EOF and SIGPIPE.
+  - Use FIFOs for communication between unrelated processes.
+  - Capture a child's output safely without deadlocks.
+related:
+  - linux-system-programming/ipc
+  - linux-system-programming/fork-and-exec
+  - linux-system-programming/poll-select-epoll
+  - linux-fundamentals/file-descriptors
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 44 "Pipes and FIFOs"
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 15.2 "Pipes", Ch. 15.5 "FIFOs"
+  - pipe(7) — https://man7.org/linux/man-pages/man7/pipe.7.html
+  - fs/pipe.c in the kernel source tree
+---
+
+## Overview
+
+A **pipe** is a one-way byte stream between processes: bytes written to the write end come out of the read end in the same order. It is the IPC mechanism behind every shell pipeline (`dmesg | grep usb`). An anonymous pipe has no name and is shared by inheriting descriptors across `fork()`; a **FIFO** (named pipe) is the same object reachable through a path in the filesystem.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  W["Writer process<br/>fd 4 = write end"] -->|"write()"| PB
+  subgraph K["Kernel: struct pipe_inode_info (fs/pipe.c)"]
+    PB["Ring of pipe_buffer slots<br/>default 16 pages = 64 KiB"]
+  end
+  PB -->|"read()"| R["Reader process<br/>fd 3 = read end"]
+```
+
+- The kernel stores data in a ring of page-sized buffers. Default capacity is **65536 bytes** (16 × 4 KiB pages); adjustable per pipe with `fcntl(fd, F_SETPIPE_SZ, n)` up to `/proc/sys/fs/pipe-max-size` (1 MiB default).
+- Both ends are ordinary descriptors, so pipes work with `read`, `write`, `poll`, `epoll`, `splice`.
+
+## Semantics (the rules to remember)
+
+| Situation | Result |
+|---|---|
+| Read from empty pipe, writers exist | Blocks (or `EAGAIN` with `O_NONBLOCK`) |
+| Read from empty pipe, **no** writers left | Returns 0 → **EOF** |
+| Write to full pipe | Blocks until space (or `EAGAIN`) |
+| Write when **no** readers left | `SIGPIPE` is sent; if ignored, `write()` fails with `EPIPE` |
+| Write ≤ `PIPE_BUF` (4096 on Linux) bytes | **Atomic**: not interleaved with other writers |
+| Write > `PIPE_BUF` | May be split and interleaved with other writers |
+
+EOF depends on **all** write-end descriptors being closed — in every process. Forgetting to close an unused write end is the number-one cause of hanging pipelines.
+
+## Implementation: capture output of a child
+
+```c title="capture.c — run 'lsusb' and read its output"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void)
+{
+	int p[2];
+	if (pipe2(p, O_CLOEXEC) < 0) { perror("pipe2"); return 1; }
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		dup2(p[1], STDOUT_FILENO);    /* child's stdout → pipe write end */
+		execlp("lsusb", "lsusb", (char *)NULL);
+		_exit(127);
+	}
+	close(p[1]);                      /* parent: close write end → EOF works */
+
+	char buf[4096];
+	ssize_t n;
+	int lines = 0;
+	while ((n = read(p[0], buf, sizeof(buf))) > 0)
+		for (ssize_t i = 0; i < n; i++)
+			lines += buf[i] == '\n';
+	close(p[0]);
+
+	int st;
+	waitpid(pid, &st, 0);
+	printf("lsusb printed %d devices (exit %d)\n", lines, WEXITSTATUS(st));
+	return 0;
+}
+```
+
+**Execution sequence:** create pipe → fork → child redirects stdout and execs → parent closes its write end and reads until EOF (returned when the child exits and its copy of the write end is closed) → parent reaps the child.
+
+For simple cases `popen("lsusb", "r")` does the same, but it runs the command through `/bin/sh` (beware of shell injection with untrusted input).
+
+### Deadlock trap: two-way communication
+If the parent writes a lot to the child's stdin **and** the child writes a lot to stdout, both pipes can fill and both processes block forever. Solutions: use `poll()`/`epoll` with non-blocking fds on both pipes, use a thread per direction, or use a `socketpair()`.
+
+## FIFOs
+
+```bash
+mkfifo /tmp/ctrl                 # create named pipe (type 'p' in ls -l)
+cat /tmp/ctrl &                  # reader blocks in open() until a writer appears
+echo "set-role host" > /tmp/ctrl
+```
+
+- `open()` for reading blocks until a writer opens, and vice versa (unless `O_NONBLOCK`).
+- A daemon that reads commands from a FIFO should open it `O_RDWR` (Linux-specific) or keep a dummy writer open, so it never sees EOF when clients disconnect.
+
+## Zero-copy: splice and tee
+
+`splice()` moves data between a pipe and another fd **inside the kernel** (page references, no copy into user space). `tee()` duplicates pipe contents. Example use: forwarding data from a socket to a file.
+
+```c
+/* move up to 64 KiB from socket to pipe, then pipe to file, without user-space copies */
+splice(sock, NULL, p[1], NULL, 65536, SPLICE_F_MOVE);
+splice(p[0], NULL, file_fd, NULL, 65536, SPLICE_F_MOVE);
+```
+
+## Linux commands
+
+```bash
+ls -l /proc/$$/fd                    # pipes appear as 'pipe:[inode]'
+cat /proc/sys/fs/pipe-max-size
+strace -f -e trace=pipe2,dup2,read,write sh -c 'echo hi | cat'
+lsof -p PID | grep FIFO
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Reader never gets EOF | Some process (often the parent itself) still holds the write end |
+| Writer killed silently | `SIGPIPE` after reader exited — ignore `SIGPIPE`, handle `EPIPE` |
+| Interleaved log lines from multiple writers | Writes larger than `PIPE_BUF`, or stdio buffering splitting lines |
+| Child output appears only at exit | Child's stdout is fully buffered when not a terminal — use `setvbuf`/`stdbuf -oL` |

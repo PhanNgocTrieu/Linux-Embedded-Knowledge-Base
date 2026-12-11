@@ -1,0 +1,173 @@
+---
+title: Poll, Select and Epoll
+description: I/O multiplexing on Linux — the select, poll and epoll APIs, level vs edge triggering, how the kernel implements readiness with wait queues and the driver poll() method, and building an event loop.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Compare select, poll and epoll in API, scalability and semantics.
+  - Build a single-threaded event loop handling sockets, devices, timers and signals.
+  - Explain level-triggered vs edge-triggered notification.
+  - Understand the kernel side — wait queues and a driver's poll() method.
+related:
+  - linux-system-programming/socket-programming
+  - linux-system-programming/signals
+  - linux-fundamentals/file-descriptors
+  - linux-device-driver/character-device-driver
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 63 "Alternative I/O Models"
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 14.4 "I/O Multiplexing"
+  - epoll(7) — https://man7.org/linux/man-pages/man7/epoll.7.html
+  - fs/eventpoll.c and fs/select.c in the kernel source tree
+---
+
+## Overview
+
+A daemon such as a USB manager must react to many sources at once: a netlink socket for uevents, a D-Bus connection, a timer, a signal, a device node. Blocking on one `read()` would starve the others. **I/O multiplexing** lets one thread wait until *any* of many descriptors is ready, then handle each without blocking.
+
+## The three APIs
+
+| | `select()` | `poll()` | `epoll` |
+|---|---|---|---|
+| Interface | Bitmaps (`fd_set`) rebuilt every call | Array of `struct pollfd` | Kernel object: register once (`epoll_ctl`), wait (`epoll_wait`) |
+| Max fds | `FD_SETSIZE` = 1024 | Unlimited | Unlimited |
+| Cost per wait | O(n) all fds | O(n) all fds | O(ready) |
+| Edge-triggered | No | No | Yes (`EPOLLET`) |
+| Portability | POSIX | POSIX | Linux only |
+
+For a handful of descriptors `poll()` is fine; for many, or for long-lived event loops, use `epoll`.
+
+## Architecture: how readiness works in the kernel
+
+```mermaid
+flowchart TB
+  subgraph U["User space"]
+    EL["Event loop: epoll_wait(epfd)"]
+  end
+  subgraph K["Kernel"]
+    EP["eventpoll object<br/>(red-black tree of watched fds,<br/>ready list)"]
+    F1["socket"]
+    F2["/dev/mydev<br/>driver .poll()"]
+    F3["timerfd"]
+    WQ1["wait queue"]
+    WQ2["wait queue"]
+    WQ3["wait queue"]
+  end
+  EL -- "sleep until ready list non-empty" --> EP
+  EP -- "epoll_ctl(ADD) calls f_op->poll(),<br/>registers callback" --> F1 & F2 & F3
+  F1 --- WQ1
+  F2 --- WQ2
+  F3 --- WQ3
+  WQ2 -- "driver: wake_up_interruptible()<br/>→ ep_poll_callback adds fd to ready list" --> EP
+```
+
+Every pollable file implements `f_op->poll()`, which (1) registers the caller on the object's **wait queue** with `poll_wait()` and (2) returns the current readiness mask (`EPOLLIN`, `EPOLLOUT`, …). When data arrives, the driver calls `wake_up()` on that queue; for epoll the callback moves the fd onto the **ready list** and wakes the sleeping `epoll_wait()`. Writing a driver `poll` method: see [Character Device Driver](/docs/linux-device-driver/character-device-driver).
+
+## Implementation: an event loop with epoll
+
+```c title="eventloop.c — socket + timer + signals in one thread"
+#define _GNU_SOURCE
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <sys/epoll.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
+
+static void add(int ep, int fd, uint32_t events)
+{
+	struct epoll_event ev = { .events = events, .data.fd = fd };
+	epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+}
+
+int main(void)
+{
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+
+	/* 1. UDP socket */
+	int s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(6000) };
+	bind(s, (struct sockaddr *)&a, sizeof(a));
+	add(ep, s, EPOLLIN);
+
+	/* 2. Periodic 1 s timer */
+	int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+	struct itimerspec its = { .it_interval = { 1, 0 }, .it_value = { 1, 0 } };
+	timerfd_settime(t, 0, &its, NULL);
+	add(ep, t, EPOLLIN);
+
+	/* 3. Signals as a file descriptor */
+	sigset_t m;
+	sigemptyset(&m); sigaddset(&m, SIGINT); sigaddset(&m, SIGTERM);
+	sigprocmask(SIG_BLOCK, &m, NULL);
+	int sf = signalfd(-1, &m, SFD_NONBLOCK | SFD_CLOEXEC);
+	add(ep, sf, EPOLLIN);
+
+	for (int running = 1; running;) {
+		struct epoll_event evs[8];
+		int n = epoll_wait(ep, evs, 8, -1);
+		for (int i = 0; i < n; i++) {
+			int fd = evs[i].data.fd;
+			if (fd == s) {
+				char buf[1500];
+				ssize_t len;
+				while ((len = recv(s, buf, sizeof(buf), 0)) > 0)   /* drain */
+					printf("udp: %zd bytes\n", len);
+			} else if (fd == t) {
+				uint64_t expirations;
+				read(t, &expirations, sizeof(expirations));
+				printf("tick (%llu)\n", (unsigned long long)expirations);
+			} else if (fd == sf) {
+				struct signalfd_siginfo si;
+				read(sf, &si, sizeof(si));
+				printf("signal %u → exit\n", si.ssi_signo);
+				running = 0;
+			}
+		}
+	}
+	close(ep);
+	return 0;
+}
+```
+
+**Execution sequence:** create the epoll instance → register three very different event sources, all as fds → loop in `epoll_wait()` → dispatch on `data.fd`. No threads, no locks, deterministic ordering. libraries such as sd-event (systemd), libuv, GLib's main loop and Qt's event dispatcher are built this way.
+
+## Level-triggered vs edge-triggered
+
+| Mode | Reported when | Reader must |
+|---|---|---|
+| Level-triggered (default) | **While** data is available | Read at least some; will be notified again |
+| Edge-triggered (`EPOLLET`) | When state **changes** (new data arrives) | Use non-blocking fd and read **until `EAGAIN`**, or data may sit unnoticed |
+
+Additional flags: `EPOLLONESHOT` (disable after one event — useful with worker threads), `EPOLLRDHUP` (peer closed write side), `EPOLLEXCLUSIVE` (avoid thundering herd on shared listening sockets).
+
+## poll() for small cases
+
+```c
+struct pollfd p[2] = { { .fd = dev_fd, .events = POLLIN }, { .fd = sock, .events = POLLIN } };
+int r = poll(p, 2, 1000);                     /* timeout 1000 ms */
+if (r > 0 && (p[0].revents & POLLIN)) { /* read device */ }
+if (p[1].revents & (POLLERR | POLLHUP)) { /* peer gone */ }
+```
+
+## Testing
+
+```bash
+strace -e trace=epoll_wait,epoll_ctl,read,recvfrom ./eventloop
+echo hello | nc -u -w0 127.0.0.1 6000          # send a UDP datagram
+ls -l /proc/$(pgrep eventloop)/fd              # anon_inode:[eventpoll], [timerfd], [signalfd]
+cat /proc/$(pgrep eventloop)/fdinfo/3          # epoll fdinfo lists watched fds and masks
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Event loop spins at 100% CPU | Level-triggered fd always ready but never read (or `POLLHUP` not handled) |
+| Edge-triggered loop misses data | Did not read until `EAGAIN` |
+| Blocking `read()` stalls the loop | fd not set `O_NONBLOCK` |
+| fd closed but events still arrive | Closed fd still referenced by a dup — remove with `EPOLL_CTL_DEL` before close |
+| Driver never wakes `poll` | Driver's `poll` method missing `poll_wait()` or `wake_up()` on data arrival |

@@ -1,0 +1,130 @@
+---
+title: journalctl
+description: Querying the journal effectively — filtering by unit, boot, time, priority, field and kernel device, output formats including JSON and export, following logs, cursors for incremental collection, and reading journals from other machines or images.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Filter journal entries by unit, boot, time range, priority and fields.
+  - Choose output formats for humans and for machine processing.
+  - Collect logs incrementally with cursors.
+  - Read journals from offline images and other systems.
+related:
+  - linux-system-services/journal
+  - linux-debugging/journalctl
+  - linux-debugging/dmesg
+  - linux-system-services/service-management
+references:
+  - journalctl(1) manual page — https://www.freedesktop.org/software/systemd/man/latest/journalctl.html
+  - systemd.journal-fields(7) — https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html
+---
+
+## Overview
+
+`journalctl` reads journal files and filters them using the journal's indexes. Mastering a handful of options turns it into the fastest way to answer "what happened?" on a Linux system. A debugging-oriented quick reference is also in [Linux Debugging: journalctl](/docs/linux-debugging/journalctl).
+
+## Filtering
+
+```mermaid
+flowchart LR
+  ALL["All entries"] --> B["-b (boot)"]
+  B --> U["-u unit / _SYSTEMD_UNIT="]
+  U --> P["-p priority"]
+  P --> T["--since / --until"]
+  T --> F["FIELD=value matches<br/>(AND between fields, OR within + )"]
+  F --> G["-g regex on MESSAGE"]
+  G --> OUT["Output (-o format)"]
+```
+
+```bash
+journalctl -b                       # this boot
+journalctl -b -1                    # previous boot
+journalctl --list-boots
+journalctl -u usb-manager -u systemd-udevd    # several units (OR)
+journalctl -p warning -b            # priority warning and higher (emerg..warning)
+journalctl -p err..alert
+journalctl --since "2026-12-11 08:00" --until "1 hour ago"
+journalctl -k                       # kernel messages only (like dmesg, but across boots)
+journalctl _PID=1234
+journalctl _COMM=dwc3-role 2>/dev/null
+journalctl /usr/bin/usb-manager      # by executable path
+journalctl _KERNEL_SUBSYSTEM=usb     # kernel messages tagged with the usb subsystem
+journalctl -g 'role|udc' -u usb-manager      # regex (case-insensitive if all lowercase)
+journalctl -F _SYSTEMD_UNIT          # list values present for a field
+```
+
+Matches on **different fields** are ANDed; repeated matches on the **same field** are ORed; `+` explicitly ORs groups:
+```bash
+journalctl _SYSTEMD_UNIT=usb-manager.service + _TRANSPORT=kernel
+```
+
+## Following and paging
+
+```bash
+journalctl -f -u usb-manager         # follow (like tail -f)
+journalctl -e                        # jump to end in pager
+journalctl -n 100 --no-pager         # last 100 lines, no pager (scripts)
+journalctl -xe                       # explanations from the message catalog
+```
+
+## Output formats
+
+| Format | Use |
+|---|---|
+| `short` (default), `short-precise`, `short-monotonic`, `short-iso` | Humans; precise/monotonic timestamps for timing analysis |
+| `verbose` | All fields of each entry |
+| `cat` | Message only |
+| `json`, `json-pretty`, `json-seq` | Machine processing |
+| `export` | Binary-safe serialization for `systemd-journal-remote` |
+| `with-unit` | Prefix unit names |
+
+```bash
+journalctl -u usb-manager -o json --since today | jq -r '.MESSAGE'
+journalctl -k -o short-monotonic | grep -i dwc3     # seconds since boot: correlate with dmesg
+journalctl -o verbose -n 1 -u usb-manager
+```
+
+## Incremental collection with cursors
+
+```bash
+journalctl -u usb-manager --show-cursor -n 0
+# -- cursor: s=...;i=...;b=...;m=...;t=...;x=...
+journalctl -u usb-manager --after-cursor "s=...;i=..." -o json
+journalctl --cursor-file=/var/lib/collector/cursor -u usb-manager -o json   # reads & updates file
+```
+
+A field-diagnostics agent can upload only new entries since its last cursor.
+
+## Offline and remote journals
+
+```bash
+journalctl -D /mnt/image/var/log/journal -b -1       # journal directory from another system/image
+journalctl --file /tmp/system.journal
+journalctl -M container-name                         # machines/containers
+journalctl --root /mnt/rootfs                        # whole offline root
+```
+
+## Practical recipes
+
+```bash
+# Why did the service fail at boot?
+journalctl -b -u usb-manager -p warning
+systemctl status usb-manager
+
+# All USB-related kernel messages with precise timing, previous boot
+journalctl -k -b -1 -o short-precise | grep -iE 'usb|xhci|dwc3|typec'
+
+# What happened around a timestamp
+journalctl --since "10:42:00" --until "10:43:30"
+
+# Export a bug-report bundle
+journalctl -b --no-pager -o short-iso > /tmp/journal-$(date +%s).txt
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `No journal files were found` | Volatile journal and you look for older boots, or permission (non-root user not in `systemd-journal`/`adm` group) |
+| `-b -1` fails | Only one boot stored (volatile storage) |
+| Timestamps confusing | Mixed realtime clock before RTC/NTP sync — use `-o short-monotonic` within a boot |

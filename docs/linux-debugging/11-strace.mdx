@@ -1,0 +1,102 @@
+---
+title: strace
+description: Tracing system calls and signals with strace — how ptrace-based tracing works, filtering by syscall class and path, following forks, timing and summaries, decoding ioctls and fds, attaching to running daemons, and typical diagnoses for failing programs.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Trace a program's system calls and interpret return values and errno.
+  - Filter traces to the calls and files that matter.
+  - Measure syscall latency and produce summaries.
+  - Debug permission, missing-file, ioctl and hang problems with strace.
+related:
+  - linux-system-programming/system-calls
+  - linux-debugging/driver-debugging
+  - linux-debugging/lsof
+  - linux-debugging/perf
+references:
+  - strace(1) manual page — https://man7.org/linux/man-pages/man1/strace.1.html
+  - strace project — https://strace.io/
+  - ptrace(2) manual page — https://man7.org/linux/man-pages/man2/ptrace.2.html
+---
+
+## Overview
+
+`strace` shows every **system call** a process makes, with arguments and results. Because all interaction with the kernel — files, devices, sockets, ioctls, memory, signals — goes through system calls, strace often explains a failure in seconds without reading the source: *which file did it fail to open, which ioctl returned EINVAL, what is it blocked on?*
+
+## How it works
+
+```mermaid
+sequenceDiagram
+  participant S as strace (tracer)
+  participant K as Kernel (ptrace)
+  participant P as Traced process
+  S->>K: PTRACE_SEIZE / fork+exec traced
+  P->>K: syscall entry
+  K->>S: stop: syscall-enter (read registers: nr, args)
+  S->>K: continue
+  K->>K: execute syscall
+  K->>S: stop: syscall-exit (return value)
+  S->>S: decode and print
+  S->>K: continue
+  K->>P: resume
+```
+
+Each syscall causes two stops, so tracing slows the program considerably (10–100×) — beware with timing-sensitive bugs. With seccomp-bpf filtering (`--seccomp-bpf`) only selected syscalls stop, reducing overhead.
+
+## Essential usage
+
+```bash
+strace ./app                                  # trace a new process
+strace -f ./script.sh                         # follow children (fork/clone)
+sudo strace -p "$(pidof usb-manager)"         # attach to a running process
+strace -o trace.txt -ff ./app                 # one file per process (trace.txt.PID)
+strace -tt -T ./app                           # timestamps (µs) and time spent in each call
+strace -c ./app                               # summary table: counts, errors, time
+strace -e trace=openat,ioctl ./app            # only these syscalls
+strace -e trace=%file ./app                   # classes: %file %network %process %signal %memory %ipc %desc
+strace -e trace=openat -e status=failed ./app # only failing opens (strace >= 5.2)
+strace -P /dev/ttyACM0 ./app                  # only syscalls touching this path
+strace -y -yy ./app                           # decode fds as paths / socket endpoints
+strace -s 256 -x ./app                        # longer strings, hex for non-printables
+strace -k ./app                               # stack trace per syscall (if built with libunwind/libdw)
+```
+
+## Reading output
+
+```text
+openat(AT_FDCWD, "/sys/kernel/config/usb_gadget/g1/UDC", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3
+write(3, "38100000.usb\n", 13)          = -1 ENODEV (No such device)
+ioctl(4, HIDIOCGRAWINFO, 0x7ffd...)     = 0
+read(5, 0x55d..., 4096)                 = ? <unfinished ...>      # blocked here
+```
+
+- `= -1 ENOENT (No such file or directory)` — the errno tells the story.
+- `<unfinished ...>` + `resumed>` — the call was interrupted by output from another thread/process.
+- A trace that ends in `read(`, `poll(`, `futex(` or `epoll_wait(` shows where a hung program waits.
+
+## Typical diagnoses
+
+| Symptom | What strace shows |
+|---|---|
+| "Config not found" | `openat(... "/etc/app.conf" ...) = -1 ENOENT` — wrong path |
+| "Permission denied" | `EACCES`/`EPERM` on a device node or sysfs file |
+| Gadget bind fails | `write(fd, "udc-name") = -1 EBUSY/ENODEV` on the `UDC` file |
+| ioctl not supported | `ioctl(...) = -1 ENOTTY` — wrong device or command number |
+| Program hangs | Last line is a blocking call; `-p` shows it live |
+| Slow startup | `-tt -T` / `-c` reveal slow `connect`, DNS, or repeated `stat` |
+| Crash | `--- SIGSEGV {si_signo=SIGSEGV, si_addr=0x0} ---` then `+++ killed by SIGSEGV +++` |
+
+## Embedded notes
+
+- strace is available in Buildroot/Yocto (`BR2_PACKAGE_STRACE`, `strace` recipe); BusyBox has none.
+- `ptrace` may be restricted by Yama: `/proc/sys/kernel/yama/ptrace_scope` (1 = only descendants); use root or set 0 during debugging.
+- For kernel-side detail of what a syscall does, combine with [ftrace](/docs/linux-debugging/ftrace).
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `attach: ptrace(PTRACE_SEIZE, ...): Operation not permitted` | Yama ptrace_scope, not root, or already traced (gdb) |
+| Bug disappears under strace | Timing-sensitive race; use `--seccomp-bpf`, `perf trace` or tracepoints |
+| Output too big | Filter with `-e trace=`, `-P`, `-o` to file |

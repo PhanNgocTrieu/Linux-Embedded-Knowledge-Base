@@ -1,0 +1,135 @@
+---
+title: D-Bus
+description: The message bus that connects Linux services and applications — buses, names, object paths, interfaces, methods, signals and properties — with command-line exploration.
+difficulty: Beginner
+kernelVersion: "D-Bus spec 0.4x / dbus-broker or dbus-daemon"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain what problem D-Bus solves compared to raw sockets or pipes.
+  - Identify bus names, object paths, interfaces and members in a D-Bus address.
+  - Distinguish method calls, signals and properties.
+  - Explore and call services with busctl and gdbus.
+related:
+  - linux-fundamentals/system-services
+  - linux-system-services/d-bus-architecture
+  - linux-system-services/d-bus-message
+  - linux-system-services/d-bus-method
+  - linux-system-services/d-bus-signal
+references:
+  - D-Bus Specification — https://dbus.freedesktop.org/doc/dbus-specification.html
+  - D-Bus Tutorial — https://dbus.freedesktop.org/doc/dbus-tutorial.html
+  - busctl(1) — https://www.freedesktop.org/software/systemd/man/latest/busctl.html
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 7 (D-Bus in the context of system services)
+---
+
+## Overview
+
+**D-Bus** is an inter-process communication (IPC) system designed for the Linux desktop and now standard on embedded and automotive Linux. Instead of each pair of programs inventing its own socket protocol, programs connect to a **bus**, a central message router, and talk to each other through typed **method calls**, **signals** (broadcast events) and **properties**. systemd, NetworkManager, BlueZ, UDisks, ModemManager and most automotive middleware expose D-Bus APIs.
+
+## Why is it needed?
+
+| Problem with ad-hoc IPC | D-Bus answer |
+|---|---|
+| Every service defines its own wire protocol | One binary message format with typed arguments |
+| Clients must know socket paths and handle reconnection | Well-known **bus names** (`org.freedesktop.NetworkManager`) |
+| No standard way to broadcast events | **Signals** with match rules |
+| Access control implemented per service | Bus **policy** files + polkit |
+| Services must be running before clients connect | **Bus activation** starts services on first use |
+| APIs are undocumented | **Introspection** returns an XML description of every object |
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph SysBus["System bus (/run/dbus/system_bus_socket)"]
+    BR["Bus daemon<br/>(dbus-daemon or dbus-broker)<br/>routing · policy · activation"]
+  end
+  A["HMI app<br/>:1.42"] <--> BR
+  B["usb-manager<br/>:1.17 = com.example.UsbManager"] <--> BR
+  C["systemd<br/>org.freedesktop.systemd1"] <--> BR
+  D["NetworkManager<br/>org.freedesktop.NetworkManager"] <--> BR
+```
+
+- **System bus** — one per machine, for system services; strict access policy.
+- **Session bus** — one per user login session, for desktop applications.
+- Every connection gets a **unique name** like `:1.42`. A service can additionally own a **well-known name** like `com.example.UsbManager`.
+
+## Core concepts: addressing a member
+
+A complete D-Bus address has four parts:
+
+```text
+ bus name               object path              interface                    member
+ com.example.UsbManager /com/example/UsbManager/Port0  com.example.UsbManager.Port  SetRole
+```
+
+| Part | Analogy | Example |
+|---|---|---|
+| Bus name | Which program (like a hostname) | `org.freedesktop.systemd1` |
+| Object path | Which object inside it (like a URL path) | `/org/freedesktop/systemd1/unit/sshd_2eservice` |
+| Interface | Which API the object implements (like a class/interface) | `org.freedesktop.systemd1.Unit` |
+| Member | Method, signal or property name | `Restart`, `PropertiesChanged`, `ActiveState` |
+
+Message types:
+
+| Type | Direction | Example |
+|---|---|---|
+| Method call | client → service | `SetRole("host")` |
+| Method return / error | service → client | `()` or `com.example.Error.Busy` |
+| Signal | service → all subscribers | `RoleChanged("device")` |
+
+**Properties** are accessed through the standard interface `org.freedesktop.DBus.Properties` (`Get`, `Set`, `GetAll`, signal `PropertiesChanged`).
+
+## Working principle: a method call
+
+```mermaid
+sequenceDiagram
+  participant App as HMI (:1.42)
+  participant Bus as Bus daemon
+  participant Svc as usb-manager (:1.17)
+  App->>Bus: METHOD_CALL dest=com.example.UsbManager<br/>path=/com/example/UsbManager/Port0<br/>SetRole("host") serial=7
+  Bus->>Bus: check policy: may :1.42 call SetRole?
+  Bus->>Svc: forward message (sender=:1.42)
+  Svc->>Svc: write "host" to /sys/class/usb_role/.../role
+  Svc-->>Bus: METHOD_RETURN reply_serial=7
+  Bus-->>App: forward reply
+  Svc->>Bus: SIGNAL RoleChanged("host")
+  Bus-->>App: deliver to matching subscribers
+```
+
+## Linux commands
+
+```bash
+busctl list                                    # names on the system bus
+busctl tree org.freedesktop.systemd1 | head    # object tree
+busctl introspect org.freedesktop.systemd1 /org/freedesktop/systemd1
+busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+       org.freedesktop.systemd1.Manager Version
+busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+       org.freedesktop.systemd1.Manager GetUnit s sshd.service
+busctl monitor org.freedesktop.login1          # watch traffic for one service
+gdbus introspect --system --dest org.freedesktop.hostname1 --object-path /org/freedesktop/hostname1
+dbus-send --system --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames
+```
+
+## Practical example
+
+Read the hostname through D-Bus instead of a file:
+
+```console
+$ busctl get-property org.freedesktop.hostname1 /org/freedesktop/hostname1 org.freedesktop.hostname1 Hostname
+s "imx8-board"
+```
+
+The `s` is the **type signature** (string). Signatures such as `a{sv}` (dictionary of string → variant) are explained in [D-Bus Message](/docs/linux-system-services/d-bus-message).
+
+## Common problems
+
+| Error | Meaning |
+|---|---|
+| `org.freedesktop.DBus.Error.ServiceUnknown` | No one owns that bus name and it is not activatable |
+| `org.freedesktop.DBus.Error.AccessDenied` | Bus policy denies the call — check `/usr/share/dbus-1/system.d/*.conf` |
+| `org.freedesktop.DBus.Error.UnknownMethod` | Wrong interface/member/signature — introspect first |
+| `NoReply` / timeout | Service is blocked; it must not do slow work in its D-Bus handler |
+
+Continue with [D-Bus Architecture](/docs/linux-system-services/d-bus-architecture) for implementation in C with sd-bus.

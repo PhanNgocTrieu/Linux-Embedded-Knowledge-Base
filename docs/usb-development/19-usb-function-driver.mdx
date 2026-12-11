@@ -1,0 +1,296 @@
+---
+title: USB Function Driver
+description: Writing a gadget function driver — struct usb_function and its callbacks, function instances and configfs attributes, descriptors per speed, endpoint autoconfiguration, request queuing and completion, EP0 class requests, and a complete loopback-style example.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Understand the lifecycle callbacks of struct usb_function.
+  - Provide descriptors for full, high and super speed and autoconfigure endpoints.
+  - Queue and complete usb_requests safely, including on disconnect.
+  - Register a function so it can be instantiated through configfs.
+related:
+  - usb-development/usb-gadget
+  - usb-development/usb-endpoint
+  - usb-development/usb-descriptors
+  - usb-development/usb-ncm
+  - usb-development/usb-class-driver
+references:
+  - Linux kernel documentation, "USB Gadget API for Linux" — https://docs.kernel.org/driver-api/usb/gadget.html
+  - drivers/usb/gadget/function/f_loopback.c and f_sourcesink.c in the kernel source tree
+  - include/linux/usb/composite.h in the kernel source tree
+---
+
+## Overview
+
+A **function driver** implements one USB function on the device side: it declares interfaces and endpoints, answers class-specific control requests, and moves data. Existing functions live in `drivers/usb/gadget/function/f_*.c` and are built as `usb_f_*.ko` modules. You write a new one when a product needs a custom protocol in the kernel (most custom protocols are better done in user space with FunctionFS).
+
+## Lifecycle
+
+```mermaid
+sequenceDiagram
+  participant CFS as configfs
+  participant FI as usb_function_instance
+  participant F as usb_function
+  participant COMP as composite
+  participant H as Host
+  CFS->>FI: mkdir functions/demo.0 → alloc_inst()
+  CFS->>F: ln -s into config → alloc_func()
+  CFS->>COMP: write UDC → bind config
+  COMP->>F: bind(c, f): interface IDs, usb_ep_autoconfig, usb_assign_descriptors
+  H->>COMP: SET_CONFIGURATION
+  COMP->>F: set_alt(f, intf, 0): enable eps, queue OUT requests
+  H->>COMP: class request on EP0
+  COMP->>F: setup(f, ctrl)
+  H->>COMP: reset / disconnect / SET_CONFIGURATION 0
+  COMP->>F: disable(f): disable eps (requests complete with -ESHUTDOWN)
+  CFS->>COMP: unbind
+  COMP->>F: unbind(c, f): free descriptors
+  CFS->>F: free_func(), later free_inst()
+```
+
+## Callbacks
+
+| Callback | Context | Responsibility |
+|---|---|---|
+| `alloc_inst` / `free_inst` | Process | Create/destroy instance with configfs attributes |
+| `alloc_func` / `free_func` | Process | Create/destroy function object bound to an instance |
+| `bind` / `unbind` | Process | Allocate interface IDs, string IDs, endpoints, descriptor sets |
+| `set_alt` | **Atomic** (from EP0 handling) | Enable endpoints for the chosen altsetting, start I/O |
+| `get_alt` | Atomic | Report current altsetting |
+| `disable` | Atomic | Stop I/O, disable endpoints |
+| `setup` | Atomic | Handle class/vendor requests addressed to the function |
+| `suspend` / `resume` | Atomic | Bus suspend/resume |
+
+## Example: a vendor bulk loopback function
+
+```c title="f_demo.c (condensed)"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/usb/composite.h>
+
+#define DEMO_BUFLEN 512
+
+struct f_demo {
+	struct usb_function func;
+	struct usb_ep *in_ep, *out_ep;
+	struct usb_request *in_req, *out_req;
+};
+static inline struct f_demo *to_demo(struct usb_function *f)
+{
+	return container_of(f, struct f_demo, func);
+}
+
+static struct usb_interface_descriptor demo_intf = {
+	.bLength = USB_DT_INTERFACE_SIZE, .bDescriptorType = USB_DT_INTERFACE,
+	.bNumEndpoints = 2, .bInterfaceClass = USB_CLASS_VENDOR_SPEC,
+};
+/* full speed */
+static struct usb_endpoint_descriptor fs_in = {
+	.bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+	.bEndpointAddress = USB_DIR_IN, .bmAttributes = USB_ENDPOINT_XFER_BULK,
+};
+static struct usb_endpoint_descriptor fs_out = {
+	.bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+	.bEndpointAddress = USB_DIR_OUT, .bmAttributes = USB_ENDPOINT_XFER_BULK,
+};
+/* high speed: 512-byte bulk; address filled in from fs_* after autoconfig */
+static struct usb_endpoint_descriptor hs_in = {
+	.bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+	.bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = cpu_to_le16(512),
+};
+static struct usb_endpoint_descriptor hs_out = {
+	.bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
+	.bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = cpu_to_le16(512),
+};
+static struct usb_descriptor_header *fs_descs[] = {
+	(void *)&demo_intf, (void *)&fs_in, (void *)&fs_out, NULL };
+static struct usb_descriptor_header *hs_descs[] = {
+	(void *)&demo_intf, (void *)&hs_in, (void *)&hs_out, NULL };
+/* SuperSpeed descriptors (1024 + companion) omitted for brevity */
+
+/* One request per endpoint, sharing one buffer: OUT receives, IN echoes it back.
+ * A usb_request must only be queued on the endpoint it was allocated for. */
+static void demo_free_reqs(struct f_demo *d)
+{
+	if (d->out_req) {
+		kfree(d->out_req->buf);
+		usb_ep_free_request(d->out_ep, d->out_req);
+		d->out_req = NULL;
+	}
+	if (d->in_req) {
+		usb_ep_free_request(d->in_ep, d->in_req);
+		d->in_req = NULL;
+	}
+}
+
+static void demo_in_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_demo *d = ep->driver_data;
+
+	if (req->status)                      /* -ESHUTDOWN/-ECONNRESET: endpoint disabled */
+		return;
+	d->out_req->length = DEMO_BUFLEN;     /* echo sent: receive the next packet */
+	usb_ep_queue(d->out_ep, d->out_req, GFP_ATOMIC);
+}
+
+static void demo_out_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_demo *d = ep->driver_data;
+
+	if (req->status)
+		return;
+	d->in_req->buf = req->buf;            /* share the received buffer */
+	d->in_req->length = req->actual;
+	d->in_req->zero = req->actual &&
+			  !(req->actual % usb_endpoint_maxp(d->in_ep->desc));
+	usb_ep_queue(d->in_ep, d->in_req, GFP_ATOMIC);
+}
+
+static int demo_alloc_reqs(struct f_demo *d)
+{
+	d->out_req = usb_ep_alloc_request(d->out_ep, GFP_ATOMIC);
+	d->in_req = usb_ep_alloc_request(d->in_ep, GFP_ATOMIC);
+	if (!d->out_req || !d->in_req)
+		goto fail;
+	d->out_req->buf = kmalloc(DEMO_BUFLEN, GFP_ATOMIC);
+	if (!d->out_req->buf)
+		goto fail;
+	d->out_req->length = DEMO_BUFLEN;
+	d->out_req->complete = demo_out_complete;
+	d->in_req->complete = demo_in_complete;
+	return 0;
+fail:
+	demo_free_reqs(d);
+	return -ENOMEM;
+}
+
+static void demo_disable(struct usb_function *f)
+{
+	struct f_demo *d = to_demo(f);
+
+	usb_ep_disable(d->in_ep);      /* queued requests complete with -ESHUTDOWN first */
+	usb_ep_disable(d->out_ep);
+	demo_free_reqs(d);
+}
+
+static int demo_set_alt(struct usb_function *f, unsigned int intf, unsigned int alt)
+{
+	struct f_demo *d = to_demo(f);
+	struct usb_composite_dev *cdev = f->config->cdev;
+	int ret;
+
+	demo_disable(f);
+	ret = config_ep_by_speed(cdev->gadget, f, d->in_ep) ?:
+	      config_ep_by_speed(cdev->gadget, f, d->out_ep);
+	if (ret)
+		return ret;
+	ret = usb_ep_enable(d->in_ep);
+	if (ret)
+		return ret;
+	ret = usb_ep_enable(d->out_ep);
+	if (ret) {
+		usb_ep_disable(d->in_ep);
+		return ret;
+	}
+	ret = demo_alloc_reqs(d);
+	if (ret)
+		return ret;
+	return usb_ep_queue(d->out_ep, d->out_req, GFP_ATOMIC);
+}
+
+static int demo_bind(struct usb_configuration *c, struct usb_function *f)
+{
+	struct f_demo *d = to_demo(f);
+	int id = usb_interface_id(c, f);
+
+	if (id < 0)
+		return id;
+	demo_intf.bInterfaceNumber = id;
+
+	d->in_ep = usb_ep_autoconfig(c->cdev->gadget, &fs_in);
+	d->out_ep = usb_ep_autoconfig(c->cdev->gadget, &fs_out);
+	if (!d->in_ep || !d->out_ep)
+		return -ENODEV;
+	d->in_ep->driver_data = d;
+	d->out_ep->driver_data = d;
+	hs_in.bEndpointAddress = fs_in.bEndpointAddress;
+	hs_out.bEndpointAddress = fs_out.bEndpointAddress;
+	return usb_assign_descriptors(f, fs_descs, hs_descs, NULL, NULL);
+}
+
+static void demo_unbind(struct usb_configuration *c, struct usb_function *f)
+{
+	usb_free_all_descriptors(f);
+}
+
+static void demo_free_func(struct usb_function *f)
+{
+	kfree(to_demo(f));
+}
+
+static struct usb_function *demo_alloc_func(struct usb_function_instance *fi)
+{
+	struct f_demo *d = kzalloc(sizeof(*d), GFP_KERNEL);
+
+	if (!d)
+		return ERR_PTR(-ENOMEM);
+	d->func.name = "demo";
+	d->func.bind = demo_bind;
+	d->func.unbind = demo_unbind;
+	d->func.set_alt = demo_set_alt;
+	d->func.disable = demo_disable;
+	d->func.free_func = demo_free_func;
+	return &d->func;
+}
+
+static void demo_free_inst(struct usb_function_instance *fi)
+{
+	kfree(fi);
+}
+
+static const struct config_item_type demo_inst_type = { .ct_owner = THIS_MODULE };
+
+static struct usb_function_instance *demo_alloc_inst(void)
+{
+	struct usb_function_instance *fi = kzalloc(sizeof(*fi), GFP_KERNEL);
+
+	if (!fi)
+		return ERR_PTR(-ENOMEM);
+	fi->free_func_inst = demo_free_inst;
+	config_group_init_type_name(&fi->group, "", &demo_inst_type);
+	return fi;
+}
+
+DECLARE_USB_FUNCTION_INIT(demo, demo_alloc_inst, demo_alloc_func);
+MODULE_LICENSE("GPL");
+```
+
+<Callout type="note">
+This condensed example uses static descriptors and therefore supports one instance at a time, like several simple in-tree functions. Real functions embed instance options (`struct f_demo_opts`) with configfs attributes (buffer length, queue depth), protect them with a mutex and a refcount, and copy descriptors per instance. Study `f_loopback.c`/`f_sourcesink.c` and `f_ncm.c` for complete patterns.
+</Callout>
+
+## Using it
+
+```bash
+insmod usb_f_demo.ko
+mkdir /sys/kernel/config/usb_gadget/g1/functions/demo.0       # name "demo" from DECLARE_USB_FUNCTION_INIT
+ln -s /sys/kernel/config/usb_gadget/g1/functions/demo.0 /sys/kernel/config/usb_gadget/g1/configs/c.1/
+# host side: a libusb test writes to EP OUT and reads the echo from EP IN
+```
+
+## Rules to remember
+
+- Completion callbacks run in **interrupt context**: no sleeping; allocate with `GFP_ATOMIC`.
+- On `disable()`, every queued request completes with `-ESHUTDOWN`/`-ECONNRESET`: free or recycle them; never re-queue on a disabled endpoint.
+- Device-to-host transfers whose length is a multiple of `maxpacket` may need `req->zero = 1`.
+- Provide descriptors for every speed the UDC supports; missing SuperSpeed descriptors make the function unusable at 5 Gbit/s.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Bind fails `-ENODEV` | No free endpoint for autoconfig |
+| Host enumerates but transfers hang | OUT request not queued in `set_alt`, endpoint not enabled for the current speed |
+| Kernel warning on unbind | Requests still queued/not freed |

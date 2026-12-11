@@ -1,0 +1,151 @@
+---
+title: Linux Boot Process
+description: From power-on to login prompt — ROM code, bootloader, kernel decompression and initialization, initramfs, root mount and the init system — on both PCs and embedded boards.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe every stage between power-on and a running user space.
+  - Explain what the bootloader must hand over to the kernel (image, device tree, command line, initramfs).
+  - Read the kernel command line and the early boot log.
+  - Diagnose the classic "VFS unable to mount root fs" and "No working init found" failures.
+related:
+  - embedded-linux/bootloader
+  - embedded-linux/u-boot
+  - embedded-linux/kernel-boot-process
+  - linux-fundamentals/systemd
+  - linux-system-services/target-management
+references:
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 5 "How the Linux Kernel Boots", Ch. 6 "How User Space Starts"
+  - Christopher Hallinan, Embedded Linux Primer, 2nd ed. — Ch. 5 "Kernel Initialization", Ch. 6 "User Space Initialization"
+  - Linux kernel documentation, "The kernel's command-line parameters" — https://docs.kernel.org/admin-guide/kernel-parameters.html
+  - Linux kernel documentation, "Ramfs, rootfs and initramfs" — https://docs.kernel.org/filesystems/ramfs-rootfs-initramfs.html
+  - init/main.c in the kernel source tree
+---
+
+## Overview
+
+Booting is a relay race. Each stage initializes just enough hardware to load and start the next, more capable stage. On an embedded SoC the chain is typically **Boot ROM → SPL/TF-A → U-Boot → Linux kernel → init (systemd)**; on a PC it is **UEFI firmware → bootloader (GRUB/systemd-boot) → kernel → initramfs → systemd**.
+
+## Why is it needed?
+
+At reset the CPU knows nothing: DRAM is not initialized, clocks run at safe defaults, storage controllers are off. The kernel is too big to run from on-chip SRAM and needs DRAM, a device tree and a command line. The staged boot solves this chicken-and-egg problem step by step — and gives you hooks (bootloader shell, kernel parameters, initramfs) to recover a system that does not boot.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  R["Boot ROM<br/>(in SoC, immutable)"] --> S["SPL / TF-A BL2<br/>init DRAM, clocks"]
+  S --> T["TF-A BL31<br/>(secure monitor, Arm64)"]
+  T --> U["U-Boot proper<br/>load Image + DTB<br/>+ initramfs"]
+  U --> K["Linux kernel<br/>start_kernel()"]
+  K --> I["initramfs /init<br/>(optional)"]
+  I --> RF["Mount real rootfs<br/>switch_root"]
+  K --> RF
+  RF --> P1["PID 1: /sbin/init<br/>(systemd or BusyBox init)"]
+  P1 --> SVC["Services, getty,<br/>applications"]
+```
+
+## Stages in detail
+
+### 1. Boot ROM
+Code burned into the SoC. It reads boot-mode pins or fuses, initializes a minimal clock, and loads the first-stage loader from eMMC, SD, SPI-NOR, NAND or USB (serial download mode) into internal SRAM. Secure-boot SoCs verify the signature here.
+
+### 2. First-stage loader (SPL / TF-A BL2)
+Runs from SRAM (tens to hundreds of KB). Its main job: **initialize DRAM** (DDR training), then load the next stage into DRAM. On Arm64, Trusted Firmware-A (TF-A) also installs the secure monitor (BL31) which later provides PSCI (CPU on/off, suspend) to Linux.
+
+### 3. Bootloader (U-Boot, GRUB)
+Has drivers for storage, network and USB, a shell and scripting. It loads into RAM:
+- the **kernel image** (`Image` on Arm64, `zImage` on Arm32, `bzImage` on x86),
+- the **device tree blob** (`.dtb`) on Arm/RISC-V,
+- optionally an **initramfs** (cpio archive),
+
+and passes the **kernel command line** (`bootargs`). On Arm64 it jumps to the kernel with `x0` = physical address of the DTB, MMU off, caches in a defined state. See [U-Boot](/docs/embedded-linux/u-boot).
+
+### 4. Kernel early boot
+- Architecture entry (`arch/arm64/kernel/head.S`): sets up initial page tables, enables the MMU, jumps to `start_kernel()` in `init/main.c`.
+- `start_kernel()` initializes, in order: memory zones and the page allocator, the scheduler, interrupts, timers, the console (`console=`), the slab allocators, then calls `rest_init()`.
+- `rest_init()` creates PID 1 (`kernel_init`) and PID 2 (`kthreadd`).
+
+### 5. Driver initialization
+`kernel_init` runs `do_initcalls()`: every built-in driver and subsystem registered with `module_init()`/`*_initcall()` is initialized in level order (core → postcore → arch → subsys → fs → device → late). Platform devices from the device tree are probed. Drivers whose resources are not ready return `-EPROBE_DEFER` and are retried later.
+
+### 6. Root filesystem
+- If an **initramfs** is present, the kernel unpacks it into a RAM-based `rootfs` and runs its `/init`. The initramfs loads modules (storage, crypto), unlocks/assembles the real root and calls `switch_root`.
+- Otherwise the kernel mounts the device named by `root=` directly (`rootwait` makes it wait for slow devices such as SD/USB).
+
+### 7. Init (PID 1)
+The kernel executes the first program found among `init=`, `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`. If none works: `Kernel panic - not syncing: No working init found`. From here on everything is user space: systemd reaches `default.target`, starts services, a getty or the HMI.
+
+## Execution flow inside the kernel
+
+```mermaid
+sequenceDiagram
+  participant BL as Bootloader
+  participant HEAD as head.S
+  participant SK as start_kernel()
+  participant KI as kernel_init (PID 1)
+  participant INIT as /sbin/init
+  BL->>HEAD: jump, x0 = DTB address
+  HEAD->>HEAD: create page tables, enable MMU
+  HEAD->>SK: branch
+  SK->>SK: setup_arch() parses DTB, memblock
+  SK->>SK: mm_core_init, sched_init, init_IRQ, time_init
+  SK->>SK: console_init (earlycon / console=)
+  SK->>KI: rest_init() spawns kernel_init + kthreadd
+  KI->>KI: do_initcalls() — built-in drivers probe
+  KI->>KI: unpack initramfs or mount root=
+  KI->>INIT: run_init_process() / execve
+  Note over INIT: user space begins
+```
+
+## Configuration: the kernel command line
+
+The bootloader passes a string such as:
+
+```text
+console=ttymxc1,115200 earlycon root=/dev/mmcblk2p2 rootfstype=ext4 rootwait rw quiet loglevel=4 init=/sbin/init
+```
+
+| Parameter | Meaning |
+|---|---|
+| `console=` | Where kernel messages and `/dev/console` go |
+| `earlycon` | Print messages before the real serial driver loads (uses DT `stdout-path`) |
+| `root=`, `rootfstype=`, `rootwait` | Which device to mount as `/`, its type, wait until it appears |
+| `rw` / `ro` | Mount root read-write or read-only (systemd remounts later per fstab) |
+| `init=` | Program to run as PID 1 (`init=/bin/sh` is a classic rescue trick) |
+| `loglevel=`, `quiet` | Console log verbosity |
+| `initcall_debug` | Log every initcall with its duration — great for boot-time optimization |
+| `systemd.unit=` | Boot into a specific target, e.g. `rescue.target` |
+
+## Linux commands
+
+```bash
+cat /proc/cmdline                    # command line used for this boot
+dmesg | head -50                     # early kernel log
+dmesg | grep -iE 'root|mounted|init' # root mount and init start
+systemd-analyze                      # time spent in firmware/loader/kernel/userspace
+systemd-analyze blame | head         # slowest units
+systemd-analyze critical-chain       # dependency chain that delayed boot
+ls /sys/firmware/devicetree/base     # device tree the kernel actually received (Arm)
+```
+
+## Debugging
+
+| Failure | Message | Typical fix |
+|---|---|---|
+| No output at all after "Starting kernel ..." | — | Wrong `console=`, wrong DTB, or wrong load address; try `earlycon` |
+| Root not found | `VFS: Unable to mount root fs on unknown-block(0,0)` | Storage driver or filesystem not built in (`=y`), wrong `root=`, missing `rootwait` |
+| Init missing | `No working init found` | Rootfs incomplete, wrong architecture binaries, missing dynamic loader (`/lib/ld-linux-*.so`) |
+| Hang during driver init | last line is a driver message | Boot with `initcall_debug`; check deferred probes in `/sys/kernel/debug/devices_deferred` |
+| systemd waits 90 s | `A start job is running for ...` | Missing device in `/etc/fstab` or a failing service; use `systemd-analyze` |
+
+## Practical examples
+
+**Exercise 1 — Measure your boot.** Run `systemd-analyze` and `systemd-analyze critical-chain`. Which unit dominates? Then boot once with `initcall_debug` added to the command line and list the slowest initcalls:
+
+```bash
+dmesg | grep 'returned' | sed -E 's/.*initcall ([^ ]+) returned .* after ([0-9]+) usecs/\2 \1/' | sort -rn | head
+```
+
+**Exercise 2 — Rescue shell.** In the bootloader, append `init=/bin/sh` to the command line. You get a root shell with only `/` mounted (read-only if `ro`). Remount with `mount -o remount,rw /` to fix a broken configuration.

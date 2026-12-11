@@ -1,0 +1,268 @@
+---
+title: Kernel Module
+description: Loadable kernel modules from first principles — module structure, init/exit, parameters, symbol export, licensing, how the kernel loads and links a .ko, dependencies, signing, and a complete build/test workflow.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Write, build, load and unload a kernel module with parameters.
+  - Explain what happens inside the kernel during insmod/modprobe and rmmod.
+  - Export symbols between modules and understand GPL-only exports and namespaces.
+  - Handle errors and cleanup correctly in init, and debug load failures.
+related:
+  - linux-kernel/kernel-makefile
+  - linux-kernel/kernel-architecture
+  - linux-device-driver/character-device-driver
+  - linux-debugging/modprobe
+  - linux-debugging/insmod
+  - linux-debugging/lsmod
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 2 "Building and Running Modules"
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 17 "Devices and Modules"
+  - Sreekrishnan Venkateswaran, Essential Linux Device Drivers — Ch. 2 "A Peek Inside the Kernel"
+  - Linux kernel documentation, "Building External Modules" — https://docs.kernel.org/kbuild/modules.html
+  - Linux kernel documentation, "Kernel module signing facility" — https://docs.kernel.org/admin-guide/module-signing.html
+  - kernel/module/main.c, include/linux/module.h, include/linux/moduleparam.h in the kernel source tree
+---
+
+## Overview
+
+A **loadable kernel module** (LKM) is an object file (`.ko`) that can be linked into the running kernel and removed again without rebooting. Most drivers, filesystems and protocols can be built as modules. For a driver developer, modules mean a fast edit–build–load–test loop; for a product, they mean a smaller kernel image and hardware support loaded only when the hardware is present.
+
+## Definition
+
+> A kernel module is a relocatable ELF object with special sections (`.modinfo`, `__versions`, `.gnu.linkonce.this_module`, `__ksymtab*`) that the kernel's module loader links against exported kernel symbols and executes in kernel space with full privileges.
+
+There is **no isolation**: a module is as powerful — and as dangerous — as built-in kernel code.
+
+## Why is it needed?
+
+- Distribution and product kernels support many devices; modules load only what is present (via udev and `modalias`).
+- Development iteration without reflashing the kernel.
+- Firmware-dependent drivers can wait until the root filesystem (with `/lib/firmware`) is available.
+
+## Architecture: what happens on load
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as modprobe / insmod
+  participant K as Kernel module loader<br/>(kernel/module/main.c)
+  participant M as Module code
+  U->>U: modprobe: resolve deps from modules.dep,<br/>load dependencies first
+  U->>K: finit_module(fd, "param=value", flags)
+  K->>K: check signature (if CONFIG_MODULE_SIG)
+  K->>K: parse ELF, check vermagic / modversions CRCs
+  K->>K: allocate memory, copy sections, apply relocations
+  K->>K: resolve undefined symbols against exported symbols
+  K->>K: parse parameters, create /sys/module/NAME
+  K->>M: call module_init function
+  alt init returns 0
+    M-->>K: success → state LIVE
+    K->>K: free __init sections
+  else init returns -errno
+    M-->>K: failure → module unloaded, error to user
+  end
+  Note over U,M: Later: rmmod → delete_module() → refcount must be 0 → module_exit → free
+```
+
+Key structures:
+- `struct module` (generated `.gnu.linkonce.this_module` section) — name, init/exit pointers, reference count, state.
+- **vermagic** — a string like `6.12.6 SMP preempt mod_unload aarch64` that must match the running kernel.
+- **Module refcount** — incremented while something uses the module (an open device file with `.owner = THIS_MODULE`, a dependent module). `rmmod` fails with "in use" while it is non-zero.
+
+## Implementation: a complete module
+
+```c title="hello.c"
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * hello: minimal kernel module with parameters, a timer and proper cleanup.
+ * Tested on Linux 6.12 (uses timer_setup/mod_timer/timer_delete_sync).
+ */
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt   /* prefix all pr_*() messages */
+
+#include <linux/init.h>
+#include <linux/jiffies.h>
+#include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/slab.h>
+#include <linux/timer.h>
+
+static char *who = "world";
+module_param(who, charp, 0444);                 /* visible in /sys/module/hello/parameters/who */
+MODULE_PARM_DESC(who, "Name to greet");
+
+static unsigned int period_ms = 1000;
+module_param(period_ms, uint, 0644);            /* writable at runtime by root */
+MODULE_PARM_DESC(period_ms, "Heartbeat period in milliseconds");
+
+struct hello_ctx {
+	struct timer_list timer;
+	unsigned long count;
+};
+static struct hello_ctx *ctx;
+
+static void hello_tick(struct timer_list *t)
+{
+	struct hello_ctx *c = from_timer(c, t, timer);   /* container_of for timers */
+
+	c->count++;
+	pr_info("tick %lu\n", c->count);
+	mod_timer(&c->timer, jiffies + msecs_to_jiffies(READ_ONCE(period_ms)));
+}
+
+static int __init hello_init(void)
+{
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;                         /* failure: module is not loaded */
+
+	timer_setup(&ctx->timer, hello_tick, 0);
+	mod_timer(&ctx->timer, jiffies + msecs_to_jiffies(period_ms));
+	pr_info("hello, %s (period %u ms)\n", who, period_ms);
+	return 0;
+}
+
+static void __exit hello_exit(void)
+{
+	timer_delete_sync(&ctx->timer);             /* wait for a running callback to finish */
+	pr_info("goodbye after %lu ticks\n", ctx->count);
+	kfree(ctx);
+}
+
+module_init(hello_init);
+module_exit(hello_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("Linux & Embedded KB");
+MODULE_DESCRIPTION("Hello world module with parameters and a timer");
+```
+
+### Explanation of each important element
+
+| Element | Purpose |
+|---|---|
+| `SPDX-License-Identifier` | Machine-readable license; required in kernel sources |
+| `pr_fmt` | Defined before includes so every `pr_info()` gets the module name prefix |
+| `module_param(name, type, perm)` | Declares a load-time parameter; `perm` controls the sysfs file (0 = no sysfs entry) |
+| `__init` / `__exit` | Section annotations: init code is freed after loading; exit code is dropped if the module is built in |
+| `kzalloc(..., GFP_KERNEL)` | Zeroed allocation that may sleep — fine in init (process context) |
+| `timer_setup()` / `mod_timer()` | Initialize and arm a kernel timer — see [Timer](/docs/linux-kernel/timers) |
+| `from_timer()` | Recover the containing struct from the `timer_list` pointer |
+| `timer_delete_sync()` | Deactivate and wait for a running handler — prevents use-after-free on unload |
+| `module_init` / `module_exit` | Register entry/exit points |
+| `MODULE_LICENSE("GPL")` | Required. Non-GPL modules cannot use `EXPORT_SYMBOL_GPL` symbols and taint the kernel |
+
+<Callout type="version">
+`del_timer_sync()` was renamed `timer_delete_sync()` in Linux 6.2; the old name remained as a wrapper for several releases and has been removed in recent kernels (6.15+). `from_timer()` is likewise being replaced by `timer_container_of()` in kernels newer than 6.15. On 6.12 both forms used above are correct; check Elixir for your exact version.
+</Callout>
+
+### Execution sequence
+1. `insmod hello.ko who=board` → loader parses parameters → `hello_init()` allocates the context, arms the timer, prints a greeting.
+2. Every `period_ms` the timer fires in softirq context → `hello_tick()` increments and re-arms.
+3. `rmmod hello` → `hello_exit()` cancels the timer **synchronously**, prints, frees memory → module memory is released.
+
+### Error handling pattern in init
+Real init functions acquire several resources. Use the `goto` unwind pattern so each failure releases exactly what was acquired:
+
+```c
+static int __init demo_init(void)
+{
+	int ret;
+
+	ret = alloc_chrdev_region(&devt, 0, 1, "demo");
+	if (ret)
+		return ret;
+	ret = register_something();
+	if (ret)
+		goto err_unregister_chrdev;
+	ret = start_hardware();
+	if (ret)
+		goto err_unregister_something;
+	return 0;
+
+err_unregister_something:
+	unregister_something();
+err_unregister_chrdev:
+	unregister_chrdev_region(devt, 1);
+	return ret;
+}
+```
+
+In drivers, prefer **managed resources** (`devm_*`) inside `probe()`, which are released automatically — see [Platform Driver](/docs/linux-device-driver/platform-driver).
+
+## Exporting symbols between modules
+
+```c title="mylib.c"
+int mylib_compute(int x) { return x * 2; }
+EXPORT_SYMBOL_GPL(mylib_compute);             /* usable only by GPL-compatible modules */
+/* or: EXPORT_SYMBOL_NS_GPL(mylib_compute, MYLIB);  — namespaced export */
+```
+
+```c title="user.c"
+extern int mylib_compute(int x);
+/* if exported with a namespace: MODULE_IMPORT_NS(MYLIB); */
+```
+
+- Namespace syntax changed in Linux 6.13: the namespace became a string literal — `EXPORT_SYMBOL_NS_GPL(mylib_compute, "MYLIB")` and `MODULE_IMPORT_NS("MYLIB")`. On 6.12 and older use the bare identifier as shown above.
+- `modpost` records the dependency; `depmod` writes it into `modules.dep`, so `modprobe user` loads `mylib` first.
+- For out-of-tree modules depending on each other, pass the provider's `Module.symvers` via `KBUILD_EXTRA_SYMBOLS=/path/to/Module.symvers`.
+
+## Configuration
+
+```makefile title="Makefile"
+obj-m := hello.o
+KDIR ?= /lib/modules/$(shell uname -r)/build
+all:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+clean:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
+```
+
+For an in-tree driver, add a `tristate` Kconfig entry and `obj-$(CONFIG_HELLO) += hello.o` — see [Kconfig](/docs/linux-kernel/kconfig) and [Makefile](/docs/linux-kernel/kernel-makefile).
+
+## Linux commands: build, load, test
+
+```bash
+make                                   # builds hello.ko
+modinfo hello.ko                       # license, parameters, vermagic, depends
+sudo insmod hello.ko who=board period_ms=500
+dmesg -w | grep hello                  # watch messages
+cat /sys/module/hello/parameters/who   # → board
+echo 2000 | sudo tee /sys/module/hello/parameters/period_ms   # change at runtime
+lsmod | grep hello                     # size, use count, users
+sudo rmmod hello
+
+# Installed modules (in /lib/modules/$(uname -r)/...) are loaded with modprobe:
+sudo cp hello.ko /lib/modules/$(uname -r)/extra/ && sudo depmod -a
+sudo modprobe hello who=modprobe
+echo "options hello period_ms=250" | sudo tee /etc/modprobe.d/hello.conf  # persistent options
+echo hello | sudo tee /etc/modules-load.d/hello.conf                     # load at boot (systemd)
+```
+
+## Module signing and taint
+
+With `CONFIG_MODULE_SIG_FORCE=y` (or Secure Boot lockdown), unsigned modules are rejected. Sign out-of-tree modules with the kernel's key:
+
+```bash
+$KDIR/scripts/sign-file sha256 $KDIR/certs/signing_key.pem $KDIR/certs/signing_key.x509 hello.ko
+```
+
+Loading proprietary, unsigned or out-of-tree modules **taints** the kernel; the taint flags appear in oops reports (`Tainted: P O E`) and in `/proc/sys/kernel/tainted`. Kernel developers may decline to debug tainted kernels.
+
+## Debugging load failures
+
+| Message | Cause | Fix |
+|---|---|---|
+| `Invalid module format` + dmesg `version magic ... should be ...` | Built for a different kernel/config | Rebuild against the exact target kernel tree |
+| `Unknown symbol in module` | Missing dependency module, unexported symbol, or GPL-only symbol from non-GPL module | `modprobe` instead of `insmod`, check `MODULE_LICENSE`, `KBUILD_EXTRA_SYMBOLS` |
+| `Key was rejected by service` / `module verification failed` | Signature required/invalid | Sign the module, or disable enforcement in development |
+| `Operation not permitted` | Not root / lockdown / `kernel.modules_disabled=1` | Check `cat /proc/sys/kernel/modules_disabled` |
+| `rmmod: ERROR: Module hello is in use` | Refcount > 0 (open device file, dependent module) | Close users; `lsmod` shows users |
+| Oops on `rmmod` | Callback (timer, workqueue, IRQ) still running after free | Cancel/flush synchronously in exit before freeing |
+
+## Practical exercise
+
+1. Build `hello.ko`, load it with `period_ms=200`, and observe the ticks.
+2. Change `period_ms` at runtime through sysfs.
+3. Replace `timer_delete_sync()` with nothing, load and quickly unload — on a debug kernel (`CONFIG_DEBUG_OBJECTS_TIMERS`) you will get a warning about an active timer being freed. Restore the call and explain why it is required.

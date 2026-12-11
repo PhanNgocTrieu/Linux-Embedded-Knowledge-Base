@@ -1,0 +1,143 @@
+---
+title: Makefile (Kbuild)
+description: The kernel build system (Kbuild) — obj-y/obj-m lists, composite objects, recursive descent, compiler flags, and writing Makefiles for in-tree and out-of-tree modules.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Read kernel Makefiles and understand obj-y, obj-m and composite objects.
+  - Add a driver to the in-tree build with Kconfig + Makefile.
+  - Write a Makefile for an out-of-tree module and cross-compile it.
+  - Pass flags and debug the build with V=1.
+related:
+  - linux-kernel/kconfig
+  - linux-kernel/kernel-compilation
+  - linux-kernel/kernel-module
+  - embedded-linux/cross-compilation
+references:
+  - Linux kernel documentation, "Linux Kernel Makefiles" — https://docs.kernel.org/kbuild/makefiles.html
+  - Linux kernel documentation, "Building External Modules" — https://docs.kernel.org/kbuild/modules.html
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 2 "Compiling Modules"
+---
+
+## Overview
+
+The kernel is not built with hand-written rules for each file. **Kbuild** — a set of make rules in `scripts/Makefile.*` — reads small Makefiles in every directory that only *list* which objects to build depending on configuration symbols. Kbuild handles compiler flags, dependencies, linking, module post-processing and signing.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  TOP["Top Makefile<br/>(ARCH, CROSS_COMPILE, targets)"] --> AM["arch/arm64/Makefile<br/>(arch flags, Image target)"]
+  TOP --> DESC["Descend into directories<br/>listed with obj-y += dir/"]
+  DESC --> D1["drivers/Makefile"] --> D2["drivers/usb/Makefile"] --> D3["drivers/usb/gadget/function/Makefile"]
+  D3 --> O1["usb_f_ncm.o (obj-m) → usb_f_ncm.ko"]
+  D3 --> O2["built-in.a (all obj-y)"]
+  O2 --> LINK["vmlinux link<br/>(all built-in.a archives)"]
+  O1 --> MP["modpost: check symbols,<br/>generate .mod.c → .ko"]
+  LINK --> IMG["arch/arm64/boot/Image"]
+```
+
+## The core variables
+
+```makefile title="drivers/usb/gadget/function/Makefile (abridged)"
+# Composite object: usb_f_ncm.ko is built from one file;
+# usb_f_rndis.ko from two (f_rndis.o + rndis.o)
+usb_f_ncm-y			:= f_ncm.o
+obj-$(CONFIG_USB_F_NCM)		+= usb_f_ncm.o
+usb_f_rndis-y			:= f_rndis.o rndis.o
+obj-$(CONFIG_USB_F_RNDIS)	+= usb_f_rndis.o
+```
+
+| Variable | Meaning |
+|---|---|
+| `obj-y += foo.o` | Build into the kernel (`built-in.a`) |
+| `obj-m += foo.o` | Build as module `foo.ko` |
+| `obj-$(CONFIG_FOO) += foo.o` | `y`, `m` or nothing, depending on `.config` |
+| `foo-y := a.o b.o` | `foo.o`/`foo.ko` is a composite of `a.o` and `b.o` |
+| `foo-$(CONFIG_FOO_DEBUG) += debug.o` | Optional part of a composite |
+| `obj-y += subdir/` | Descend into a subdirectory |
+| `ccflags-y += -DDEBUG -I$(src)/inc` | Extra C flags for this directory |
+| `CFLAGS_foo.o += -O1` | Flags for a single file |
+| `subdir-ccflags-y` | Flags applied recursively |
+
+Note that a module's name comes from the **object name** (`usb_f_ncm.o` → `usb_f_ncm.ko`); a composite must not have a source file with the same name as the module.
+
+## Adding a driver to the tree
+
+```text
+drivers/misc/demo/
+├── Kconfig          # config DEMO_SENSOR ...
+├── Makefile         # obj-$(CONFIG_DEMO_SENSOR) += demo-sensor.o
+├── demo-core.c
+└── demo-i2c.c
+```
+
+```makefile title="drivers/misc/demo/Makefile"
+demo-sensor-y := demo-core.o demo-i2c.o
+obj-$(CONFIG_DEMO_SENSOR) += demo-sensor.o
+```
+
+Then hook the directory into its parent:
+
+```makefile title="drivers/misc/Makefile (add)"
+obj-$(CONFIG_DEMO_SENSOR) += demo/
+```
+```kconfig title="drivers/misc/Kconfig (add)"
+source "drivers/misc/demo/Kconfig"
+```
+
+## Out-of-tree modules
+
+Out-of-tree modules use the **kernel's own build system** by invoking make in the kernel build directory with `M=`:
+
+```makefile title="Makefile (out-of-tree module)"
+# Kbuild part: read when the kernel build includes this file
+obj-m := hello.o
+hello-y := hello_main.o hello_util.o
+ccflags-y := -DDEBUG
+
+# Normal make part: used when you type 'make' in this directory
+KDIR ?= /lib/modules/$(shell uname -r)/build
+PWD  := $(shell pwd)
+
+all:
+	$(MAKE) -C $(KDIR) M=$(PWD) modules
+
+clean:
+	$(MAKE) -C $(KDIR) M=$(PWD) clean
+
+install:
+	$(MAKE) -C $(KDIR) M=$(PWD) modules_install
+```
+
+```bash
+make                                              # native, against the running kernel's headers
+make KDIR=~/src/linux-6.12 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-   # cross-compile
+```
+
+`KDIR` must point to a **configured and prepared** kernel tree (`make modules_prepare` at least) built with the same configuration as the target kernel, otherwise the module will not load (version magic mismatch). For distribution kernels install the `linux-headers-$(uname -r)` package.
+
+## Useful build invocations
+
+```bash
+make V=1                         # show full compiler command lines
+make W=1                         # extra warnings (do this for your driver!)
+make C=1                         # run sparse on changed files
+make drivers/usb/roles/          # build one directory
+make drivers/usb/roles/class.o   # build one object
+make drivers/usb/roles/class.i   # preprocessed output (debug macros)
+make -j$(nproc) modules
+make M=drivers/usb/gadget/function modules   # in-tree subdir as if external
+make compile_commands.json  # or: ./scripts/clang-tools/gen_compile_commands.py (for IDEs/clangd)
+```
+
+## Common problems
+
+| Error | Cause |
+|---|---|
+| `No rule to make target 'foo.o'` | Typo in object name, or source file missing |
+| `module verification failed` / `version magic` mismatch on insmod | Module built against a different kernel/config than the running one |
+| `ERROR: modpost: "symbol" undefined!` | Symbol not exported, wrong kernel, or missing dependency module |
+| Module named differently than expected | Module name = object name in `obj-m` |
+| Out-of-tree build fails: `include/generated/autoconf.h missing` | KDIR not configured/prepared — run `make modules_prepare` |

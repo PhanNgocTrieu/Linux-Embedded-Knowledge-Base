@@ -1,0 +1,124 @@
+---
+title: USB Architecture
+description: The USB system architecture — host, hubs, devices, functions, the logical device model of configurations, interfaces and endpoints, pipes, the layered communication model, and how Linux maps each element to kernel objects and sysfs.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe the physical tiered-star topology and the role of hubs.
+  - Explain the logical device model — device, configuration, interface, endpoint, pipe.
+  - Understand the three communication layers between host software and device functions.
+  - Map USB concepts to Linux structures and sysfs paths.
+related:
+  - usb-development/usb-introduction
+  - usb-development/usb-protocol
+  - usb-development/usb-configuration
+  - usb-development/usb-interface
+  - usb-development/usb-endpoint
+  - usb-development/usb-core
+references:
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 4 "Architectural Overview", Ch. 5 "USB Data Flow Model"
+  - Jan Axelson, USB Complete, 5th ed. — Ch. 1–2
+  - Linux kernel documentation, "USB core API — usb_device, usb_interface" — https://docs.kernel.org/driver-api/usb/usb.html
+---
+
+## Overview
+
+USB's architecture has a **physical** view (cables, hubs, ports — a tree) and a **logical** view (the host talks directly to endpoints inside functions over pipes). Linux mirrors both: the device tree of `struct usb_device` objects follows the physical topology, while drivers bind to `struct usb_interface` objects — the logical functions.
+
+## Physical topology
+
+```mermaid
+flowchart TB
+  HC["Host controller<br/>(xHCI)"] --> RH["Root hub<br/>(built into controller)"]
+  RH --> P1["Port 1: keyboard"]
+  RH --> P2["Port 2: external hub"]
+  RH --> P3["Port 3: phone"]
+  P2 --> H1["Hub port 1: flash drive"]
+  P2 --> H2["Hub port 2: hub"]
+  H2 --> D1["webcam"]
+```
+
+- Each host controller exposes a **root hub**.
+- Hubs fan out ports; up to **5 hub tiers** below the root and **127 device addresses** per bus.
+- All traffic flows between the host and a device; hubs forward it (USB 2.0 broadcasts downstream; USB 3.x routes packets to the target port).
+
+## Logical device model
+
+```mermaid
+flowchart TB
+  DEV["Device<br/>(address 5, device descriptor:<br/>VID/PID, class, # configurations)"] --> CFG1["Configuration 1<br/>(power, # interfaces)"]
+  DEV -.-> CFG2["Configuration 2 (optional)"]
+  CFG1 --> IF0["Interface 0, alt 0<br/>(class CDC Communication)"]
+  CFG1 --> IF1A["Interface 1, alt 0<br/>(CDC Data, no endpoints)"]
+  CFG1 --> IF1B["Interface 1, alt 1<br/>(CDC Data, bulk IN+OUT)"]
+  IF0 --> EP81["EP 0x81 interrupt IN<br/>(notifications)"]
+  IF1B --> EP82["EP 0x82 bulk IN"]
+  IF1B --> EP01["EP 0x01 bulk OUT"]
+  DEV --> EP0["EP0 control<br/>(always present,<br/>not part of an interface)"]
+```
+
+| Element | Meaning |
+|---|---|
+| **Device** | A physical attached thing with one address |
+| **Configuration** | A complete operating mode (power, set of interfaces). Exactly one is active. |
+| **Interface** | One **function** of the device (e.g. the network part); drivers bind here. Can have **alternate settings** |
+| **Endpoint** | A buffer/address inside the device, unidirectional (except control), with a transfer type |
+| **Pipe** | The logical connection between host software and an endpoint |
+| **Function** | A capability (keyboard, NIC, storage); may be one interface or a group of interfaces (IAD) |
+
+A **composite device** has multiple interfaces/functions in one configuration — e.g. a phone exposing MTP + ADB, or a head-unit gadget exposing NCM + a vendor interface.
+
+## Communication layers
+
+```mermaid
+flowchart LR
+  subgraph Host
+    CS["Client software<br/>(class driver)"] --> USD["USB system software<br/>(USB core)"]
+    USD --> HCI["Host controller"]
+  end
+  subgraph Device
+    FN["Function<br/>(interfaces/endpoints)"]
+    LD["USB logical device<br/>(EP0, address, config)"]
+    BI["USB bus interface<br/>(SIE / device controller)"]
+  end
+  CS <-. "function layer: interface-specific data" .-> FN
+  USD <-. "device layer: standard requests" .-> LD
+  HCI <== "bus layer: packets" ==> BI
+```
+
+## Data flow: transfers, transactions, packets
+
+A class driver requests a **transfer** (e.g. "read 64 KiB from bulk IN"). The host controller splits it into **transactions** scheduled in (micro)frames, each made of **packets** (token, data, handshake). The details are in [USB Protocol](/docs/usb-development/usb-protocol) and [Transfer Types](/docs/usb-development/usb-transfer-types).
+
+## Linux mapping
+
+| USB concept | Linux structure | sysfs name |
+|---|---|---|
+| Host controller / bus | `struct usb_hcd`, `struct usb_bus` | `usb1` (root hub device) |
+| Device | `struct usb_device` | `1-1`, `1-1.2` (bus-port.port...) |
+| Configuration | `struct usb_host_config` | `bConfigurationValue` attribute |
+| Interface | `struct usb_interface` (+ `usb_host_interface` per altsetting) | `1-1.2:1.0` (…:config.interface) |
+| Endpoint | `struct usb_host_endpoint` | `ep_81` directories |
+| Pipe | `unsigned int pipe` built by `usb_rcvbulkpipe()` etc. | — |
+| Transfer request | `struct urb` | — |
+
+```bash
+ls /sys/bus/usb/devices/
+# 1-0:1.0  1-1  1-1:1.0  1-1.2  1-1.2:1.0  usb1  usb2
+cat /sys/bus/usb/devices/1-1.2/{idVendor,idProduct,speed,bNumInterfaces}
+cat /sys/bus/usb/devices/1-1.2:1.0/{bInterfaceClass,bNumEndpoints}
+readlink /sys/bus/usb/devices/1-1.2:1.0/driver
+```
+
+## Device side mapping (gadget)
+
+On a Linux gadget the same model is built from configfs: a gadget = device, `configs/c.1` = configuration, each `functions/<type>.<name>` contributes interfaces and endpoints — see [USB Gadget](/docs/usb-development/usb-gadget).
+
+## Common misconceptions
+
+| Misconception | Reality |
+|---|---|
+| "A driver binds to a USB device" | Most drivers bind to **interfaces**; a device can be handled by several drivers at once |
+| "Devices can push data to the host" | The host polls; "interrupt" endpoints are polled at a guaranteed interval |
+| "EP 1 IN and EP 1 OUT are one endpoint" | They are two endpoints (0x81 and 0x01) sharing a number |

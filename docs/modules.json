@@ -1,0 +1,58 @@
+[
+  {
+    "slug": "linux-fundamentals",
+    "number": "01",
+    "title": "Linux Fundamentals",
+    "description": "What Linux is, how it is structured, how it boots, and how users, processes, files, networking and system services fit together.",
+    "level": "Beginner"
+  },
+  {
+    "slug": "linux-system-programming",
+    "number": "02",
+    "title": "Linux System Programming",
+    "description": "Writing user-space programs against the kernel ABI: system calls, processes, signals, threads, IPC, sockets, mmap and I/O multiplexing.",
+    "level": "Beginner → Intermediate"
+  },
+  {
+    "slug": "linux-kernel",
+    "number": "03",
+    "title": "Linux Kernel",
+    "description": "Kernel internals: source tree, build system, modules, scheduler, memory management, interrupts, deferred work and synchronization.",
+    "level": "Intermediate"
+  },
+  {
+    "slug": "linux-device-driver",
+    "number": "04",
+    "title": "Linux Device Driver",
+    "description": "The Linux driver model and the main driver classes: character, block, network, platform, PCI, I2C, SPI, GPIO and input drivers.",
+    "level": "Intermediate → Advanced"
+  },
+  {
+    "slug": "embedded-linux",
+    "number": "05",
+    "title": "Embedded Linux",
+    "description": "Building and bringing up Linux on custom hardware: toolchains, bootloaders, U-Boot, root filesystems, Buildroot, Yocto and firmware update.",
+    "level": "Intermediate → Advanced"
+  },
+  {
+    "slug": "usb-development",
+    "number": "06",
+    "title": "USB Development",
+    "description": "USB from the wire to the application: protocol, enumeration, Linux USB core, host controllers, gadget framework, class drivers, PHY, OTG/DRD, role switching and Type-C.",
+    "level": "Advanced"
+  },
+  {
+    "slug": "linux-system-services",
+    "number": "07",
+    "title": "Linux System Services",
+    "description": "The user-space plumbing of a modern Linux system: systemd units and targets, the journal, D-Bus messaging and udev device management.",
+    "level": "Intermediate"
+  },
+  {
+    "slug": "linux-debugging",
+    "number": "08",
+    "title": "Linux Debugging",
+    "description": "Tools and methods for diagnosing systems, drivers and the kernel: logs, module tools, tracing, profiling and crash analysis.",
+    "level": "All levels"
+  }
+]

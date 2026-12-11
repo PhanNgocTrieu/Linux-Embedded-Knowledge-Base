@@ -1,0 +1,123 @@
+---
+title: The Journal
+description: systemd-journald architecture — log sources (kernel, syslog, stdout, native API), structured fields and trusted metadata, storage (volatile vs persistent), rotation and size limits, forwarding, logging from applications with sd_journal_send, and journal design for embedded flash.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe how journald collects, enriches and stores log records.
+  - Configure storage, size limits and forwarding for embedded systems.
+  - Log structured data from applications with the native API.
+  - Understand journal file integrity and retention.
+related:
+  - linux-system-services/journalctl
+  - linux-system-services/systemd-architecture
+  - linux-debugging/dmesg
+  - linux-debugging/journalctl
+references:
+  - systemd-journald.service(8) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd-journald.service.html
+  - journald.conf(5) manual page — https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html
+  - systemd.journal-fields(7) — https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html
+  - sd_journal_send(3) — https://www.freedesktop.org/software/systemd/man/latest/sd_journal_print.html
+---
+
+## Overview
+
+**systemd-journald** collects logs from the kernel, early boot, services' stdout/stderr, the syslog socket and its native API, and stores them as **structured, indexed records** in binary journal files. Each record has a message plus fields — some supplied by the sender, some added by journald from kernel-verified credentials (PID, UID, cgroup, unit) that cannot be forged.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  K["/dev/kmsg (kernel log)"] --> J["systemd-journald"]
+  SO["service stdout/stderr<br/>(stream socket)"] --> J
+  SL["/dev/log (syslog API)"] --> J
+  NA["native socket<br/>(sd_journal_send)"] --> J
+  AU["audit"] --> J
+  J --> RAM["/run/log/journal (volatile)"]
+  J --> DISK["/var/log/journal (persistent)"]
+  J --> FWD["Forward: syslog daemon, console, kmsg,<br/>wall, systemd-journal-upload / remote"]
+  JC["journalctl / sd-journal API"] --> RAM
+  JC --> DISK
+```
+
+## Structured fields
+
+| Field | Origin | Example |
+|---|---|---|
+| `MESSAGE` | Sender | `Role switched to device` |
+| `PRIORITY` | Sender | 0 (emerg) … 7 (debug) |
+| `SYSLOG_IDENTIFIER` | Sender | `usb-manager` |
+| Custom (`USB_PORT`, `USB_ROLE`) | Sender | Any uppercase name |
+| `_PID`, `_UID`, `_COMM`, `_EXE`, `_CMDLINE` | journald (trusted) | |
+| `_SYSTEMD_UNIT`, `_SYSTEMD_CGROUP` | journald (trusted) | `usb-manager.service` |
+| `_BOOT_ID`, `_MACHINE_ID`, `_HOSTNAME` | journald | |
+| `_TRANSPORT` | journald | `journal`, `stdout`, `kernel`, `syslog` |
+| `_KERNEL_SUBSYSTEM`, `_KERNEL_DEVICE` | Kernel messages with device info | `usb`, `+usb:1-1` |
+
+Trusted fields start with `_` and are added by journald.
+
+## Logging from applications
+
+```c title="Native structured logging"
+#include <systemd/sd-journal.h>
+#include <syslog.h>
+
+sd_journal_send("MESSAGE=Role switched to %s", role,
+		"PRIORITY=%i", LOG_INFO,
+		"USB_PORT=%s", port,
+		"USB_ROLE=%s", role,
+		"MESSAGE_ID=8f2a6c3a1d1e4b2c9a7b1f0e2d3c4b5a",   /* 128-bit ID for this message type */
+		NULL);
+```
+
+Simpler alternatives: write to stdout/stderr from a service (journald captures it; prefix lines with `<3>` … `<7>` to set priority when `SyslogLevelPrefix=yes`, the default), or use `syslog(3)`.
+
+```bash
+journalctl USB_PORT=port0 -o verbose      # query by custom field
+logger -p user.warning -t mytool "something happened"
+systemd-cat -t backup -p info /usr/bin/backup.sh
+```
+
+## Storage configuration
+
+```ini title="/etc/systemd/journald.conf.d/10-embedded.conf"
+[Journal]
+Storage=persistent          # volatile | persistent | auto (persistent if /var/log/journal exists) | none
+SystemMaxUse=64M            # cap on disk usage
+SystemMaxFileSize=8M
+RuntimeMaxUse=16M           # cap for /run (RAM)
+MaxRetentionSec=1month
+RateLimitIntervalSec=30s
+RateLimitBurst=10000
+Compress=yes
+ForwardToConsole=no
+MaxLevelStore=info          # drop debug messages in production
+```
+
+```bash
+sudo systemctl restart systemd-journald
+journalctl --disk-usage
+sudo journalctl --vacuum-size=32M
+sudo journalctl --vacuum-time=7d
+```
+
+## Embedded considerations
+
+- **Flash wear**: persistent journals write frequently. Options: volatile journal plus explicit export of important logs; persistent journal on a dedicated data partition with size caps; `SyncIntervalSec=` to batch writes (default 5 min, emergency/alert/crit sync immediately).
+- **Read-only rootfs**: `/var/log/journal` must be on a writable partition or bind-mounted.
+- **Boot-time logs**: journald also stores initramfs logs after switch-root.
+- **Field export**: `journalctl -o export` or `systemd-journal-upload` to a server for fleet diagnostics.
+
+## Integrity
+
+`journalctl --verify` checks file consistency. With `Seal=yes` and keys from `journalctl --setup-keys`, **Forward Secure Sealing** detects tampering of older entries.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Logs vanish on reboot | `Storage=volatile/auto` and no `/var/log/journal` |
+| `Suppressed N messages from unit` | Rate limiting — tune `RateLimit*` or fix log spam |
+| Journal corrupted after power loss | journald rotates the file and continues; old file marked `~` |
+| Disk full | Missing size caps |

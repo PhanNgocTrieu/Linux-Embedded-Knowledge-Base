@@ -1,0 +1,110 @@
+---
+title: Toolchain
+description: Anatomy of a cross toolchain — binutils, GCC/LLVM, C library choices (glibc, musl, uClibc-ng), kernel headers, debugger — ABI and tuning options, where to get toolchains, and keeping toolchain, sysroot and target consistent.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Identify the components of a GNU cross toolchain and what each one does.
+  - Choose a C library and understand the consequences.
+  - Select CPU/ABI options correctly for the target.
+  - Obtain, build or reuse a toolchain consistently across a project.
+related:
+  - embedded-linux/cross-compilation
+  - embedded-linux/buildroot
+  - embedded-linux/yocto-project
+  - linux-system-programming/system-calls
+references:
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 2 "Learning About Toolchains"
+  - Arm GNU Toolchain — https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads
+  - Bootlin toolchains — https://toolchains.bootlin.com/
+  - crosstool-NG documentation — https://crosstool-ng.github.io/docs/
+---
+
+## Overview
+
+A **toolchain** is the set of tools that turns source into binaries for a target: compiler, assembler, linker, C library, and debugging tools. For embedded Linux, it is a **cross toolchain** running on x86-64 and generating code for Arm, RISC-V, etc.
+
+## Components
+
+```mermaid
+flowchart TB
+  subgraph TC["Cross toolchain"]
+    GCC["Compiler driver<br/>gcc / clang"] --> CC1["cc1 (C → assembly)"]
+    CC1 --> AS["as (binutils)"]
+    AS --> LD["ld / ld.lld / gold"]
+    LIBC["C library + headers<br/>(glibc / musl / uClibc-ng)"] --> LD
+    KH["Linux kernel UAPI headers"] --> LIBC
+    LGCC["libgcc, libstdc++,<br/>libatomic"] --> LD
+    GDB["gdb / gdbserver"]
+  end
+  LD --> ELF["Target ELF binary"]
+```
+
+| Component | Purpose |
+|---|---|
+| binutils | `as`, `ld`, `objdump`, `readelf`, `objcopy`, `strip`, `nm`, `addr2line` |
+| GCC (or LLVM/Clang) | Compilers for C, C++ (and runtime libs `libgcc`, `libstdc++`) |
+| C library | POSIX API, system-call wrappers, dynamic loader |
+| Kernel headers | UAPI definitions the C library compiles against — determine the **minimum** kernel ABI supported |
+| GDB | Debugger (host side cross-gdb + `gdbserver` on target) |
+
+## C library choice
+
+| Library | Strengths | Considerations |
+|---|---|---|
+| **glibc** | Full features, best compatibility, NSS, locale | Larger (~2+ MB), strict symbol versioning |
+| **musl** | Small, clean, static linking friendly | Some behavioral differences (DNS, locale, `dlclose`), some software needs patches |
+| **uClibc-ng** | Very small, MMU-less support | Smaller community |
+
+The C library you compile against **must** match the one on the target at runtime (same library, compatible or newer version on target).
+
+## Kernel headers version
+
+The toolchain's kernel headers define which system calls and ioctls the C library knows about. Rule: headers version **≤** the target kernel version. Using newer headers than the running kernel may make the program call unsupported system calls (they fail with `ENOSYS`).
+
+## CPU and ABI options
+
+```bash
+# arm64
+-mcpu=cortex-a53        # tune and select features for the exact core
+-march=armv8.2-a+crypto
+# 32-bit Arm
+-mfloat-abi=hard -mfpu=neon-vfpv4 -mthumb    # 'gnueabihf' toolchains default to hard-float
+# Inspect a toolchain's defaults
+aarch64-linux-gnu-gcc -Q --help=target | grep -E 'march|mcpu'
+aarch64-linux-gnu-gcc -dumpmachine; aarch64-linux-gnu-gcc --version
+```
+
+Mixing soft-float (`gnueabi`) and hard-float (`gnueabihf`) binaries on 32-bit Arm does not work — the dynamic loaders even have different names.
+
+## Where to get a toolchain
+
+| Source | When to use |
+|---|---|
+| Distribution packages (`gcc-aarch64-linux-gnu`) | Kernel and bootloader builds, quick experiments — but glibc version tied to your distro |
+| Arm GNU Toolchain (prebuilt) | Kernel/bootloader; known-good releases |
+| Bootlin toolchains | Prebuilt for many arch/libc combinations |
+| Buildroot / Yocto generated | **Products**: toolchain matches the rootfs exactly; Yocto SDK for app developers |
+| crosstool-NG | Custom toolchains when none fit |
+
+For user-space applications in a product, always use the toolchain/SDK generated with the image — it guarantees the sysroot matches the target libraries.
+
+## Inspecting binaries
+
+```bash
+aarch64-linux-gnu-readelf -h app | grep -E 'Class|Machine'
+aarch64-linux-gnu-readelf -d app | grep NEEDED        # shared libs
+aarch64-linux-gnu-readelf -V app | grep GLIBC_ | sort -u | tail -3   # required glibc versions
+aarch64-linux-gnu-objdump -d app | less
+aarch64-linux-gnu-addr2line -e vmlinux ffff800080123456   # map crash address to source
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `ENOSYS` from a libc call on target | Toolchain headers/C library newer than target kernel |
+| C++ program: `GLIBCXX_3.4.32 not found` | Target `libstdc++` older than toolchain's |
+| Illegal instruction on target | Built with `-mcpu`/`-march` newer than the target core |
+| Kernel built with distro GCC 14 shows warnings, vendor BSP fails | Old vendor kernel not compatible with new compilers — use the BSP's recommended GCC |

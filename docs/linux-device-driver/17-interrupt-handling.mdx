@@ -1,0 +1,143 @@
+---
+title: Interrupt Handling in Drivers
+description: Practical interrupt handling for driver authors — getting IRQs from DT, choosing hard vs threaded handlers, GPIO interrupts, shared lines, wakeup interrupts, disabling during suspend, and testing.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Obtain interrupt numbers from platform, I2C, SPI and GPIO resources.
+  - Decide between hard IRQ, threaded IRQ and deferred work for a given device.
+  - Configure wake-capable interrupts for suspend/resume.
+  - Diagnose interrupt storms and lost interrupts.
+related:
+  - linux-kernel/interrupt-handling
+  - linux-kernel/workqueue
+  - linux-device-driver/gpio-driver
+  - linux-device-driver/power-management
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 10 "Interrupt Handling"
+  - John Madieu, Linux Device Driver Development, 2nd ed. — Ch. 3 "Dealing with Kernel Core Helpers" (interrupt section)
+  - Linux kernel documentation, "Generic IRQ handling — request_threaded_irq" — https://docs.kernel.org/core-api/genericirq.html
+  - include/linux/interrupt.h in the kernel source tree
+---
+
+## Overview
+
+The kernel-side mechanics of interrupts are covered in [Interrupt Handling (kernel)](/docs/linux-kernel/interrupt-handling). This page is the driver author's checklist: where your IRQ number comes from, which handler style to choose for your hardware, and how to make interrupts work across suspend/resume.
+
+## Where does the IRQ number come from?
+
+| Device type | API |
+|---|---|
+| Platform device | `platform_get_irq(pdev, i)` / `platform_get_irq_byname(pdev, "name")` / `platform_get_irq_optional()` |
+| I2C client | `client->irq` (from DT `interrupts`) |
+| SPI device | `spi->irq` |
+| GPIO line | `gpiod_to_irq(desc)` |
+| PCI | `pci_irq_vector(pdev, n)` after `pci_alloc_irq_vectors()` |
+| USB | **No IRQ** — USB devices signal through interrupt endpoints (URB completions) |
+
+## Choosing a handler style
+
+```mermaid
+flowchart TB
+  Q1{"Can the handler finish in a few µs<br/>without sleeping?<br/>(MMIO read/ack, wake up)"} -- yes --> HARD["Hard IRQ handler<br/>devm_request_irq()"]
+  Q1 -- no --> Q2{"Device on a sleeping bus<br/>(I2C/SPI/GPIO expander)?"}
+  Q2 -- yes --> THR["Threaded only<br/>devm_request_threaded_irq(NULL, fn, IRQF_ONESHOT)"]
+  Q2 -- no --> Q3{"Need to ack quickly but<br/>heavy processing after?"}
+  Q3 -- yes --> SPLIT["Hard handler acks + returns IRQ_WAKE_THREAD<br/>threaded handler processes"]
+  Q3 -- "high-rate data (network)" --> NAPI["NAPI / BH workqueue"]
+  HARD --> DEF["Defer slow follow-up work to<br/>workqueue if needed"]
+```
+
+## Typical patterns
+
+### MMIO device with fast acknowledge
+```c
+ret = devm_request_irq(dev, irq, demo_isr, 0, dev_name(dev), priv);
+```
+
+### Chip on I2C with an interrupt line (most common in embedded)
+```c
+/* level-low line from a PMIC/touch/Type-C controller */
+ret = devm_request_threaded_irq(dev, client->irq, NULL, demo_thread_fn,
+				IRQF_ONESHOT, dev_name(dev), priv);
+/* trigger type comes from DT: interrupts = <19 IRQ_TYPE_LEVEL_LOW>; */
+```
+`IRQF_ONESHOT` keeps the line masked until the thread has read the chip's status register over I2C, which de-asserts the line. Without it, a level-triggered interrupt would fire again immediately (storm).
+
+### Shared interrupt line
+```c
+static irqreturn_t demo_isr(int irq, void *data)
+{
+	struct demo *d = data;
+	u32 st = readl(d->base + STATUS);
+
+	if (!(st & DEMO_IRQ_MASK))
+		return IRQ_NONE;          /* another device on this line */
+	writel(st, d->base + STATUS);
+	return IRQ_HANDLED;
+}
+devm_request_irq(dev, irq, demo_isr, IRQF_SHARED, "demo", d);
+```
+
+### Button/edge on a GPIO with debounce
+```c
+priv->gpio = devm_gpiod_get(dev, "detect", GPIOD_IN);
+gpiod_set_debounce(priv->gpio, 5000);          /* hardware debounce if supported (µs) */
+irq = gpiod_to_irq(priv->gpio);
+devm_request_threaded_irq(dev, irq, NULL, detect_fn,
+			  IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+			  "cable-detect", priv);
+```
+If the controller has no hardware debounce, use a delayed work (see [Workqueue](/docs/linux-kernel/workqueue)).
+
+## Wakeup interrupts
+
+```c
+/* probe */
+device_init_wakeup(dev, true);                 /* device can wake the system */
+/* or from DT 'wakeup-source' property: device_property_read_bool(dev, "wakeup-source") */
+
+static int demo_suspend(struct device *dev)
+{
+	struct demo *d = dev_get_drvdata(dev);
+
+	if (device_may_wakeup(dev))
+		enable_irq_wake(d->irq);               /* keep it armed during suspend */
+	else
+		disable_irq(d->irq);
+	return 0;
+}
+
+static int demo_resume(struct device *dev)
+{
+	struct demo *d = dev_get_drvdata(dev);
+
+	if (device_may_wakeup(dev))
+		disable_irq_wake(d->irq);
+	else
+		enable_irq(d->irq);
+	return 0;
+}
+```
+User space controls it via `/sys/devices/.../power/wakeup` (`enabled`/`disabled`). Example: a USB VBUS-detect or Type-C interrupt waking an automotive head unit when a phone is plugged in.
+
+## Testing
+
+```bash
+grep -E 'demo|cable' /proc/interrupts           # count increases on each event?
+cat /sys/kernel/irq/<N>/{type,wakeup,actions}
+echo 1 > /sys/kernel/tracing/events/irq/irq_handler_entry/enable
+cat /sys/kernel/tracing/trace_pipe | grep demo
+cat /sys/kernel/debug/wakeup_sources | head     # which source woke the system
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `genirq: Flags mismatch irq 45` | Line requested twice with incompatible flags (one without `IRQF_SHARED`) |
+| `Threaded irq requested with handler=NULL and !ONESHOT` | Add `IRQF_ONESHOT` |
+| Interrupt storm, CPU 100% in `irq/N` thread | Level interrupt not cleared at the source; wrong polarity |
+| Missed edges | Edge-triggered + slow handler; read the current level after enabling |
+| Device does not wake the system | Missing `enable_irq_wake`, GPIO controller not wake-capable, or `power/wakeup` disabled |

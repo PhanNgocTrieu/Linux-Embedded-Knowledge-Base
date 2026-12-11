@@ -1,0 +1,119 @@
+---
+title: USB Debugging Quick Reference
+description: A command-oriented quick reference for debugging USB on Linux hosts and embedded gadgets — what to run for each symptom, log patterns and their meaning, usbmon capture commands, controller and Type-C inspection, and a reproducible bug-report checklist.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Pick the right command for a given USB symptom quickly.
+  - Interpret common kernel log patterns for USB.
+  - Capture evidence (logs, usbmon, traces) for a bug report.
+related:
+  - usb-development/usb-debugging
+  - linux-debugging/lsusb
+  - linux-debugging/usb-devices
+  - linux-debugging/udevadm
+  - usb-development/usb-enumeration
+references:
+  - Linux kernel documentation, "USB Monitoring (usbmon)" — https://docs.kernel.org/usb/usbmon.html
+  - Linux kernel documentation, "Linux USB gadget testing" — https://docs.kernel.org/usb/gadget-testing.html
+  - Linux kernel documentation, "USB Type-C connector class" — https://docs.kernel.org/driver-api/usb/typec.html
+---
+
+## Overview
+
+This page is the cheat sheet; the method and background are in [USB Debugging](/docs/usb-development/usb-debugging) in the USB module. Commands are grouped by what you want to know.
+
+## Symptom → command
+
+```mermaid
+flowchart LR
+  A["Not detected"] --> A1["dmesg -w · lsusb -t · VBUS · role"]
+  B["Enumeration errors"] --> B1["dmesg codes · usbmon · cable/hub swap"]
+  C["No driver"] --> C1["usb-devices · modalias · modprobe -R"]
+  D["Gadget not seen by host"] --> D1["udc state · UDC file · usb_role · dwc3 trace"]
+  E["Slow / drops"] --> E1["speed · usbmon timing · iperf3 · perf"]
+```
+
+## Host side
+
+```bash
+dmesg -w                                     # watch while plugging
+lsusb -t                                     # topology, drivers, speed
+usb-devices | grep -A8 'Vendor=0bda'
+udevadm monitor --kernel --subsystem-match=usb
+cat /sys/bus/usb/devices/1-1/{speed,bMaxPower,power/runtime_status}
+cat /sys/bus/usb/devices/1-1:1.0/modalias; modprobe -R "$(cat /sys/bus/usb/devices/1-1:1.0/modalias)"
+```
+
+## Gadget side
+
+```bash
+ls /sys/class/udc; cat /sys/class/udc/*/{state,current_speed,function}
+cat /sys/kernel/config/usb_gadget/*/UDC
+find /sys/kernel/config/usb_gadget -maxdepth 3 -type l          # linked functions
+cat /sys/class/usb_role/*/role
+ip -s link show usb0
+```
+
+## Type-C
+
+```bash
+ls /sys/class/typec/
+cat /sys/class/typec/port0/{data_role,power_role,orientation,power_operation_mode} 2>/dev/null
+ls /sys/class/typec/port0-partner 2>/dev/null && echo partner-present
+cat /sys/kernel/debug/usb/tcpm-*/log 2>/dev/null | tail -40
+```
+
+## Traffic capture
+
+```bash
+sudo modprobe usbmon
+sudo tshark -i usbmon1 -w usb.pcapng           # or wireshark -i usbmon1
+sudo cat /sys/kernel/debug/usb/usbmon/1u > usbmon.txt   # text format, no tools needed
+```
+
+## Tracing
+
+```bash
+cd /sys/kernel/tracing
+echo 1 > events/xhci-hcd/enable                # host controller
+echo 1 > events/dwc3/enable; echo 1 > events/gadget/enable   # device controller
+cat trace_pipe > /tmp/usb-trace.txt
+# or: trace-cmd record -e xhci-hcd -e dwc3 -e gadget -e typec sleep 30
+```
+
+## Log patterns
+
+| Pattern | Meaning |
+|---|---|
+| `new high-speed USB device number N using xhci-hcd` | Enumeration started (note speed) |
+| `device descriptor read/64, error -71` | Protocol/CRC errors — electrical |
+| `device descriptor read/64, error -110` | Timeout — device silent on EP0 |
+| `device not accepting address N, error -71` | Same class of electrical issues |
+| `unable to enumerate USB device` | Hub gave up on the port |
+| `over-current condition` | Power fault on port |
+| `USB disconnect, device number N` | Device left (cable, power, reset) |
+| `reset high-speed USB device number N` | Driver or core reset the device (errors/resume) |
+| `cannot submit urb` / `-ENOSPC` | Bandwidth not available |
+| `dwc3 ...: request ... was not queued to ep...` | Gadget function queued on disabled endpoint |
+
+## Error codes in USB
+
+| errno | Name | Typical meaning in USB |
+|---|---|---|
+| -71 | `EPROTO` | Bit-stuff/CRC/timeout at protocol level |
+| -110 | `ETIMEDOUT` | No response within timeout |
+| -32 | `EPIPE` | Endpoint stalled |
+| -108 | `ESHUTDOWN` | Device or host controller gone |
+| -19 | `ENODEV` | Device removed |
+| -75 | `EOVERFLOW` | Babble — more data than expected |
+| -28 | `ENOSPC` | Not enough bus bandwidth |
+
+## Bug report checklist
+
+1. Kernel version (`uname -a`), board/SoC, controller (DWC3/xHCI…), host OS on the other side.
+2. Full `dmesg` from boot through the failure.
+3. `lsusb -v` of the device (host side) or gadget configfs dump (device side).
+4. usbmon capture and/or controller trace events covering the failure.
+5. Exact reproduction steps and frequency; cable/hub/port used.

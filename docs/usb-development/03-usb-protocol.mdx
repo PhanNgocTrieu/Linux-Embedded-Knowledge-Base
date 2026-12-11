@@ -1,0 +1,129 @@
+---
+title: USB Protocol
+description: How bits move on the USB wire — USB 2.0 signaling (NRZI, bit stuffing, J/K states), frames and microframes, packet types and PIDs, transaction structure, handshakes, split transactions, and how SuperSpeed differs with dual-simplex links and routed packets.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain USB 2.0 electrical signaling, speed detection and bus states.
+  - Identify packet types and decode the structure of IN, OUT and SETUP transactions.
+  - Understand frames, microframes and bus scheduling.
+  - Contrast USB 2.0 and SuperSpeed protocol mechanisms.
+related:
+  - usb-development/usb-architecture
+  - usb-development/usb-transfer-types
+  - usb-development/usb-enumeration
+  - usb-development/usb-debugging
+references:
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 7 "Electrical", Ch. 8 "Protocol Layer"
+  - Universal Serial Bus 3.2 Specification — Ch. 7 "Link Layer", Ch. 8 "Protocol Layer"
+  - Jan Axelson, USB Complete, 5th ed. — Ch. 2 "Inside USB Transfers", Ch. 19 "Signals and Encoding"
+---
+
+## Overview
+
+Most Linux USB work happens far above the wire, but protocol knowledge explains real problems: why a device falls back to Full Speed, why a bulk transfer is slow, what "NAK", "STALL" or "babble" mean in `dmesg`, and what a protocol analyzer shows. This page covers USB 2.0 in detail and summarizes SuperSpeed differences.
+
+## USB 2.0 signaling
+
+- Two data wires, **D+ and D−**, carry a differential signal; plus VBUS (5 V) and GND.
+- Encoding: **NRZI** — a 0 bit is a transition, a 1 bit is no transition; **bit stuffing** inserts a 0 after six consecutive 1s to keep receivers synchronized.
+- **Speed detection**: a Full-Speed device pulls D+ up via 1.5 kΩ; Low-Speed pulls D−. A High-Speed device first attaches as Full Speed, then performs the **chirp** handshake during bus reset to move to 480 Mbit/s.
+- Bus states: **J/K** (differential), **SE0** (both low — end of packet, reset if long), **idle**, **suspend** (no activity for 3 ms), **resume** (K state signaling).
+
+```mermaid
+sequenceDiagram
+  participant H as Host port
+  participant D as Device
+  D->>H: pull-up on D+ (attach as Full Speed)
+  H->>H: detect connect, debounce 100 ms
+  H->>D: bus reset (SE0 ≥ 10 ms)
+  D->>H: chirp K (I am HS-capable)
+  H->>D: alternating K-J chirps (host HS-capable)
+  D->>D: remove pull-up, enable HS terminations
+  Note over H,D: link now at High Speed (480 Mbit/s)
+```
+
+If the chirp fails (bad signal integrity, PHY tuning), the device stays at Full Speed — `dmesg` shows `new full-speed USB device` for a High-Speed device: a classic hardware/PHY problem on custom boards.
+
+## Frames and microframes
+
+The host divides time into **frames** of 1 ms (Full/Low Speed) and **microframes** of 125 µs (High Speed, 8 per frame). Each starts with a **SOF** (Start-Of-Frame) packet carrying an 11-bit frame number. Periodic transfers (interrupt, isochronous) get reserved bandwidth in each (micro)frame; bulk and control use what is left.
+
+## Packets
+
+| PID type | PIDs | Purpose |
+|---|---|---|
+| Token | `OUT`, `IN`, `SETUP`, `SOF` | Start a transaction (address + endpoint) |
+| Data | `DATA0`, `DATA1`, `DATA2`, `MDATA` | Payload with CRC16; DATA0/1 toggle detects lost handshakes |
+| Handshake | `ACK`, `NAK`, `STALL`, `NYET` | Transaction status |
+| Special | `PRE`, `ERR`, `SPLIT`, `PING` | Low-speed preamble, split transactions, HS flow control |
+
+Every packet: SYNC, PID (4 bits + complement), fields, CRC, EOP.
+
+## Transactions
+
+```mermaid
+sequenceDiagram
+  participant H as Host
+  participant D as Device endpoint
+  Note over H,D: IN transaction (device to host)
+  H->>D: IN token (addr 5, EP 2)
+  alt data ready
+    D->>H: DATA1 (up to 512 bytes, HS bulk)
+    H->>D: ACK
+  else no data
+    D->>H: NAK (host retries later)
+  else endpoint halted
+    D->>H: STALL
+  end
+  Note over H,D: OUT transaction (host to device)
+  H->>D: OUT token
+  H->>D: DATA0
+  D->>H: ACK / NAK (buffer full) / NYET
+```
+
+| Handshake | Meaning | Linux symptom |
+|---|---|---|
+| ACK | Received/sent successfully | — |
+| NAK | Not ready, try again | Normal flow control (transfer just waits) |
+| STALL | Endpoint halted or request unsupported | URB status `-EPIPE`; clear with `usb_clear_halt()` |
+| No response | Device gone or signal broken | `-EPROTO`, `-ETIME`, `-EILSEQ` |
+| Babble | Device sent more than expected | `-EOVERFLOW` |
+
+**SETUP** transactions start control transfers with an 8-byte request — see [USB Enumeration](/docs/usb-development/usb-enumeration).
+
+## Split transactions
+
+When a Low/Full-Speed device sits behind a High-Speed hub, the hub's **Transaction Translator (TT)** converts between speeds. The host issues a **start-split** to the hub, the TT performs the FS/LS transaction on its downstream port, and the host later collects the result with a **complete-split**. TT scheduling limits are a common cause of "not enough bandwidth" errors with many FS audio/HID devices behind one hub.
+
+## SuperSpeed differences
+
+| Aspect | USB 2.0 | USB 3.x SuperSpeed |
+|---|---|---|
+| Wires | One half-duplex differential pair | Two extra differential pairs: TX and RX (dual-simplex), plus USB 2.0 pair |
+| Encoding | NRZI + bit stuffing | 8b/10b (Gen 1), 128b/132b (Gen 2) |
+| Traffic | Polled, broadcast downstream | Routed to the target device; devices send **ERDY** when ready (no polling NAKs) |
+| Flow | Token → data → handshake | Data packets with **burst** (up to 16 packets) and ACK TPs; **streams** for bulk (UAS) |
+| Link power | Suspend / LPM (L1) | U0–U3 link states with fast U1/U2 transitions |
+| Link training | Chirp | LFPS signaling, link training (Polling.LFPS → Polling.Active → U0) |
+
+## Observing the protocol
+
+- **Hardware analyzers** (Total Phase Beagle, Ellisys, Teledyne LeCroy) capture packets on the wire, including NAKs and timing.
+- **usbmon** in Linux captures URB-level traffic (not individual packets) — see [USB Debugging](/docs/usb-development/usb-debugging).
+
+```bash
+sudo modprobe usbmon
+sudo cat /sys/kernel/debug/usb/usbmon/1u | head    # text format, bus 1
+# Wireshark: capture interface usbmon1
+```
+
+## Common problems
+
+| Symptom | Protocol explanation |
+|---|---|
+| HS device enumerates as FS | Chirp failed — signal integrity, PHY tuning, cable |
+| `device descriptor read/64, error -71` | `-EPROTO`: CRC/bit-stuff/timeout errors on the first control transfer — electrical problem or broken device |
+| Low throughput on bulk | Device NAKs often (slow firmware), small transfers, too many URBs not queued |
+| `cannot reset (err = -71)` repeating | Device repeatedly disconnects — power or cable |

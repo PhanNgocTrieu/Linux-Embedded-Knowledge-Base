@@ -1,0 +1,208 @@
+---
+title: Block Device Driver
+description: How block devices work in Linux — the block layer, bio and request structures, blk-mq hardware queues, gendisk registration, and a minimal RAM-backed blk-mq driver.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain the path from a filesystem read to a block driver request.
+  - Understand bio, request, request_queue, gendisk and blk-mq tag sets.
+  - Write a minimal blk-mq driver backed by RAM.
+  - Inspect block devices, queues and I/O statistics.
+related:
+  - linux-fundamentals/filesystem-hierarchy
+  - linux-device-driver/introduction-to-device-drivers
+  - usb-development/usb-mass-storage
+  - linux-kernel/dma
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 16 "Block Drivers" (pre-blk-mq API; concepts still valid)
+  - Wolfgang Mauerer, Professional Linux Kernel Architecture — Ch. 6.5 "Block Devices"
+  - Linux kernel documentation, "Multi-Queue Block IO Queueing Mechanism (blk-mq)" — https://docs.kernel.org/block/blk-mq.html
+  - drivers/block/null_blk/ and drivers/block/brd.c in the kernel source tree
+---
+
+## Overview
+
+A **block device** stores data in fixed-size, randomly addressable blocks (sectors of 512 bytes, logical blocks of 512 or 4096 bytes): eMMC, SD cards, NVMe and SATA drives, USB sticks. Unlike character devices, block devices are normally accessed through a **filesystem** and the **page cache**, and requests can be reordered, merged and queued.
+
+<Callout type="note">
+LDD3 describes the pre-2014 single-queue API (`request_fn`, `blk_init_queue`), which no longer exists. All modern block drivers use **blk-mq** (multi-queue), shown below.
+</Callout>
+
+## Architecture
+
+```mermaid
+flowchart TB
+  APP["read() / write() / mmap"] --> VFS["VFS + filesystem (ext4)"]
+  VFS --> PC["Page cache"]
+  PC -->|"submit_bio()"| BIO["struct bio<br/>(sector, segments: page+offset+len)"]
+  RAW["O_DIRECT / dd to /dev/mmcblk0"] --> BIO
+  BIO --> BL["Block layer<br/>(merging, splitting, plugging,<br/>I/O scheduler: mq-deadline, bfq, none)"]
+  BL --> SWQ["Software queues<br/>(per CPU)"]
+  SWQ --> HWQ["Hardware dispatch queues<br/>(blk_mq_hw_ctx)"]
+  HWQ -->|"queue_rq(hctx, bd)"| DRV["Block driver<br/>(mmc, nvme, usb-storage/sd)"]
+  DRV --> DEV["Device + DMA"]
+  DEV -->|"IRQ → blk_mq_complete_request()"| DONE["bio_endio → page up to date,<br/>wake waiting process"]
+```
+
+| Object | Meaning |
+|---|---|
+| `struct bio` | One I/O operation on contiguous sectors, possibly scattered across memory pages |
+| `struct request` | One or more merged bios dispatched to the driver |
+| `struct blk_mq_tag_set` | Driver's description of its hardware queues, depth and operations |
+| `struct gendisk` | The disk as seen by the system (`/dev/demoblk`, partitions, capacity) |
+| `struct request_queue` | Queue limits (block sizes, max segments, DMA alignment) and scheduler |
+
+## Implementation: RAM-backed blk-mq driver
+
+```c title="demo_blk.c (Linux 6.12)"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/blk-mq.h>
+#include <linux/blkdev.h>
+#include <linux/module.h>
+#include <linux/vmalloc.h>
+
+#define DEMO_SECTORS (16 * 1024 * 2)          /* 16 MiB in 512-byte sectors */
+
+static int demo_major;
+static struct blk_mq_tag_set tag_set;
+static struct gendisk *disk;
+static u8 *storage;                            /* RAM backing store */
+
+static blk_status_t demo_queue_rq(struct blk_mq_hw_ctx *hctx,
+				  const struct blk_mq_queue_data *bd)
+{
+	struct request *rq = bd->rq;
+	sector_t pos = blk_rq_pos(rq);
+	struct req_iterator iter;
+	struct bio_vec bv;
+
+	blk_mq_start_request(rq);
+
+	if (pos + blk_rq_sectors(rq) > DEMO_SECTORS) {
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+		return BLK_STS_OK;
+	}
+
+	rq_for_each_segment(bv, rq, iter) {      /* walk every page segment */
+		void *buf = bvec_kmap_local(&bv);
+		u8 *dst = storage + (pos << SECTOR_SHIFT);
+
+		if (rq_data_dir(rq) == WRITE)
+			memcpy(dst, buf, bv.bv_len);
+		else
+			memcpy(buf, dst, bv.bv_len);
+		kunmap_local(buf);
+		pos += bv.bv_len >> SECTOR_SHIFT;
+	}
+	blk_mq_end_request(rq, BLK_STS_OK);      /* real HW: complete from IRQ instead */
+	return BLK_STS_OK;
+}
+
+static const struct blk_mq_ops demo_mq_ops = {
+	.queue_rq = demo_queue_rq,
+};
+
+static const struct block_device_operations demo_bdops = {
+	.owner = THIS_MODULE,
+};
+
+static int __init demo_blk_init(void)
+{
+	struct queue_limits lim = {
+		.logical_block_size = 512,
+	};
+	int ret;
+
+	storage = vzalloc(DEMO_SECTORS << SECTOR_SHIFT);
+	if (!storage)
+		return -ENOMEM;
+
+	demo_major = register_blkdev(0, "demoblk");
+	if (demo_major < 0) {
+		ret = demo_major;
+		goto err_free;
+	}
+
+	tag_set.ops = &demo_mq_ops;
+	tag_set.nr_hw_queues = 1;
+	tag_set.queue_depth = 64;
+	tag_set.numa_node = NUMA_NO_NODE;
+	tag_set.flags = BLK_MQ_F_SHOULD_MERGE;
+	ret = blk_mq_alloc_tag_set(&tag_set);
+	if (ret)
+		goto err_unreg;
+
+	disk = blk_mq_alloc_disk(&tag_set, &lim, NULL);  /* 6.9+: limits passed at allocation */
+	if (IS_ERR(disk)) {
+		ret = PTR_ERR(disk);
+		goto err_tags;
+	}
+	disk->major = demo_major;
+	disk->first_minor = 0;
+	disk->minors = 16;                                 /* allow partitions */
+	disk->fops = &demo_bdops;
+	snprintf(disk->disk_name, DISK_NAME_LEN, "demoblk");
+	set_capacity(disk, DEMO_SECTORS);
+
+	ret = add_disk(disk);                              /* /dev/demoblk appears */
+	if (ret)
+		goto err_disk;
+	return 0;
+
+err_disk:
+	put_disk(disk);
+err_tags:
+	blk_mq_free_tag_set(&tag_set);
+err_unreg:
+	unregister_blkdev(demo_major, "demoblk");
+err_free:
+	vfree(storage);
+	return ret;
+}
+
+static void __exit demo_blk_exit(void)
+{
+	del_gendisk(disk);
+	put_disk(disk);
+	blk_mq_free_tag_set(&tag_set);
+	unregister_blkdev(demo_major, "demoblk");
+	vfree(storage);
+}
+
+module_init(demo_blk_init);
+module_exit(demo_blk_exit);
+MODULE_LICENSE("GPL");
+```
+
+<Callout type="version">
+The block API changes often. In **6.9** `blk_mq_alloc_disk()` gained a `struct queue_limits *` argument and limits setters like `blk_queue_logical_block_size()` were deprecated in favour of passing limits at allocation. Kernels before 6.9 use `blk_mq_alloc_disk(&tag_set, NULL)` and set limits afterwards. Compare with `drivers/block/null_blk/` in your exact kernel version.
+</Callout>
+
+### Execution sequence
+1. `register_blkdev()` reserves a major number.
+2. The **tag set** defines one hardware queue with 64 outstanding requests.
+3. `blk_mq_alloc_disk()` creates the gendisk and request queue; `add_disk()` makes it visible and scans for partitions.
+4. Each I/O arrives in `demo_queue_rq()`: the driver iterates the request's segments (pages), copies data, and completes the request. A hardware driver would instead program DMA and call `blk_mq_complete_request()` from its interrupt handler.
+
+## Testing
+
+```bash
+sudo insmod demo_blk.ko
+lsblk /dev/demoblk
+sudo mkfs.ext4 /dev/demoblk && sudo mount /dev/demoblk /mnt
+echo test | sudo tee /mnt/file && sync
+cat /sys/block/demoblk/queue/scheduler          # [mq-deadline] none ...
+cat /sys/block/demoblk/stat                     # I/O counters
+sudo fio --name=t --filename=/dev/demoblk --rw=randread --bs=4k --size=8M --direct=1
+sudo umount /mnt && sudo rmmod demo_blk
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Filesystem corruption | Wrong sector arithmetic or ignoring segment boundaries |
+| Hang on I/O | Request never completed (missing `blk_mq_end_request`/complete on error path) |
+| `BUG: scheduling while atomic` in `queue_rq` | Sleeping in `queue_rq` without `BLK_MQ_F_BLOCKING` |
+| Device busy on rmmod | Still mounted or opened |

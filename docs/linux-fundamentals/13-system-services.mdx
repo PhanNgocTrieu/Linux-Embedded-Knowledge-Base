@@ -1,0 +1,136 @@
+---
+title: System Services
+description: What daemons are, how init systems start and supervise them, and how systemd, D-Bus and udev cooperate to turn kernel events into a working system.
+difficulty: Beginner
+kernelVersion: "Any"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain what a daemon/service is and why systems need a service manager.
+  - Compare SysV init, BusyBox init and systemd.
+  - Understand how udev, D-Bus and systemd cooperate when a USB device is plugged in.
+  - Write and manage a simple service.
+related:
+  - linux-fundamentals/systemd
+  - linux-fundamentals/d-bus
+  - linux-fundamentals/udev
+  - linux-system-services/systemd-architecture
+references:
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 6 "How User Space Starts", Ch. 7 "System Configuration"
+  - Christopher Negus, Linux Bible — Ch. 15 "Starting and Stopping Services"
+  - daemon(7) manual page — https://man7.org/linux/man-pages/man7/daemon.7.html
+  - systemd documentation — https://systemd.io/
+---
+
+## Overview
+
+A **service** (or **daemon**) is a long-running background process without a controlling terminal that provides a function to the system: logging, device management, networking, time sync, your product's USB manager. A **service manager** (init system) starts services in the right order, restarts them when they fail and stops them cleanly at shutdown.
+
+## Why is it needed?
+
+Without a service manager each daemon must daemonize itself (double fork, `setsid`, PID files), there is no dependency ordering ("start the app after the network is up"), crashed daemons stay dead, and shutdown is a race. A product needs deterministic startup, supervision and resource limits — exactly what modern init systems provide.
+
+## Init systems compared
+
+| Feature | SysV init | BusyBox init | systemd |
+|---|---|---|---|
+| Configuration | Shell scripts in `/etc/init.d`, runlevels | `/etc/inittab` + `rcS` script | Declarative unit files |
+| Parallel start | No (ordered by script number) | No | Yes, dependency-based |
+| Supervision / restart | No (`respawn` only in inittab) | `respawn` in inittab | `Restart=` policies, watchdog |
+| Socket/device activation | No | No | Yes |
+| Logging | syslog | syslog (if present) | journald |
+| Resource control | `ulimit` | `ulimit` | cgroups (`MemoryMax=`, `CPUQuota=`) |
+| Footprint | Small | Tiny | Larger (several MB) |
+| Typical use | Legacy | Very small Buildroot systems | Desktop, server, most automotive (AGL, GENIVI heritage) |
+
+## Architecture: how the pieces cooperate
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant HW as USB device
+  participant K as Kernel (USB core + driver)
+  participant U as systemd-udevd
+  participant S as systemd (PID 1)
+  participant D as dbus-daemon / D-Bus broker
+  participant M as usb-manager.service
+  participant A as HMI application
+  HW->>K: device attached, enumerated
+  K->>U: uevent "add" (netlink)
+  U->>U: apply rules: permissions, symlink, TAG+="systemd"
+  U->>S: device unit becomes active
+  S->>M: start unit wanted by device (SYSTEMD_WANTS)
+  M->>K: open /dev node / read sysfs
+  M->>D: emit signal DeviceAdded(...)
+  D->>A: deliver signal to subscribers
+  A->>D: call method GetDeviceInfo()
+  D->>M: route method call
+  M-->>A: reply via D-Bus
+```
+
+- The **kernel** detects hardware and sends a **uevent**.
+- **udev** names the device, sets permissions, loads modules and tells systemd.
+- **systemd** starts services that depend on the device.
+- Services talk to applications over **D-Bus**.
+
+Each piece has its own page: [systemd](/docs/linux-fundamentals/systemd), [udev](/docs/linux-fundamentals/udev), [D-Bus](/docs/linux-fundamentals/d-bus), and the in-depth module [Linux System Services](/docs/linux-system-services/systemd-architecture).
+
+## Implementation: a minimal service
+
+```c title="hello-daemon.c"
+#include <stdio.h>
+#include <unistd.h>
+#include <signal.h>
+
+static volatile sig_atomic_t running = 1;
+static void on_term(int sig) { (void)sig; running = 0; }
+
+int main(void)
+{
+	signal(SIGTERM, on_term);            /* systemd stops services with SIGTERM */
+	setvbuf(stdout, NULL, _IOLBF, 0);    /* line-buffer: logs appear immediately in the journal */
+	while (running) {
+		printf("heartbeat\n");           /* stdout goes to journald */
+		sleep(5);
+	}
+	printf("stopping cleanly\n");
+	return 0;
+}
+```
+
+```ini title="/etc/systemd/system/hello.service"
+[Unit]
+Description=Hello demo daemon
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/hello-daemon
+Restart=on-failure
+User=nobody
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Under systemd a service should **not** daemonize itself: stay in the foreground, log to stdout/stderr, handle `SIGTERM`.
+
+## Linux commands
+
+```bash
+sudo systemctl daemon-reload            # after creating/editing a unit
+sudo systemctl enable --now hello       # start now and at every boot
+systemctl status hello                  # state, PID, last log lines
+journalctl -u hello -f                  # follow its logs
+sudo systemctl restart hello
+systemctl list-units --type=service --state=failed
+# BusyBox init equivalent: add to /etc/inittab
+#   ::respawn:/usr/local/bin/hello-daemon
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Service "active (exited)" immediately | Program forked into background; use `Type=forking` or (better) stop daemonizing |
+| No log output | stdout fully buffered — use line buffering or `fflush()` |
+| Service starts before its device exists | Add a dependency on the device unit (`BindsTo=dev-ttyACM0.device`, `After=` the same) |
+| Works manually, fails at boot | Different environment, missing `After=network-online.target`, or permission differences |

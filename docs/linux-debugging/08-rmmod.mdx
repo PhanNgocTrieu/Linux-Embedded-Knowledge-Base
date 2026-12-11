@@ -1,0 +1,91 @@
+---
+title: rmmod
+description: Removing kernel modules with rmmod — reference counts and holders, why removal fails, forced removal and its dangers, unbinding devices instead of unloading, and testing driver cleanup paths.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Unload modules and understand reference counting.
+  - Find out why a module is in use.
+  - Test driver remove paths safely, including unbind via sysfs.
+related:
+  - linux-debugging/insmod
+  - linux-debugging/modprobe
+  - linux-debugging/lsmod
+  - linux-debugging/driver-debugging
+references:
+  - rmmod(8) manual page (kmod) — https://man7.org/linux/man-pages/man8/rmmod.8.html
+  - delete_module(2) manual page — https://man7.org/linux/man-pages/man2/delete_module.2.html
+---
+
+## Overview
+
+`rmmod` removes a loaded module by calling `delete_module(2)`. The kernel refuses if the module's **reference count** is non-zero (something uses it) or if other modules depend on it. Successful removal calls the module's `module_exit()` function, which must undo everything `module_init()` and probes did.
+
+## Removal flow
+
+```mermaid
+flowchart TB
+  R["rmmod demo_usb"] --> C1{"refcount == 0<br/>and no holders?"}
+  C1 -- no --> E["Error: Module demo_usb is in use<br/>(by: other_module)"]
+  C1 -- yes --> EX["module_exit():<br/>usb_deregister() → disconnect() for each bound interface"]
+  EX --> FREE["Free module memory,<br/>remove /sys/module/demo_usb"]
+```
+
+## Usage
+
+```bash
+sudo rmmod demo_usb
+sudo modprobe -r g_ether                 # also removes now-unused dependencies
+lsmod | grep -E '^Module|demo_usb'       # 'Used by' column shows count and holders
+cat /sys/module/usbnet/refcnt
+ls /sys/module/usbnet/holders/           # modules that depend on it
+```
+
+## Why a module is "in use"
+
+| Holder | Example | How to release |
+|---|---|---|
+| Open file on a device node | `/dev/ttyACM0` open in a terminal | Close the program (`lsof /dev/ttyACM0`) |
+| Dependent module | `cdc_ncm` uses `usbnet` | Remove the dependent first |
+| Mounted filesystem | `vfat` with a mounted USB stick | `umount` |
+| Network interface up / in use | Gadget `usb0` | `ip link set usb0 down`, stop services |
+| Bound gadget | `usb_f_ncm` linked in configfs | Unbind (`echo "" > UDC`) and remove links |
+| Explicit `try_module_get()` | Framework holds the module | Stop the framework user |
+
+```bash
+sudo lsof /dev/ttyACM0
+fuser -v /dev/hidg0
+```
+
+## Unbinding instead of unloading
+
+To test a driver's remove path without unloading (or for built-in drivers):
+
+```bash
+echo -n 1-1:1.0 | sudo tee /sys/bus/usb/drivers/demo_usb/unbind
+echo -n 1-1:1.0 | sudo tee /sys/bus/usb/drivers/demo_usb/bind
+echo 38100000.usb | sudo tee /sys/bus/platform/drivers/dwc3/unbind   # platform device
+```
+
+## Forced removal
+
+`rmmod -f` (requires `CONFIG_MODULE_FORCE_UNLOAD`) removes a module even if in use. This leaves dangling references and usually crashes the kernel later — never use it outside throw-away debugging.
+
+## Testing cleanup
+
+Repeated load/unload cycles expose leaks and use-after-free bugs in exit paths:
+
+```bash
+for i in $(seq 100); do sudo insmod demo_usb.ko && sudo rmmod demo_usb || break; done
+# With CONFIG_DEBUG_KMEMLEAK:
+echo scan | sudo tee /sys/kernel/debug/kmemleak; sudo cat /sys/kernel/debug/kmemleak
+```
+
+## Common problems
+
+| Error | Cause |
+|---|---|
+| `ERROR: Module demo_usb is in use` | Refcount non-zero — find holder |
+| `ERROR: Module demo_usb is builtin` | Compiled in (`=y`) — unbind instead |
+| Kernel oops during rmmod | Bug in exit/remove path (timers, work items, IRQs not stopped) |

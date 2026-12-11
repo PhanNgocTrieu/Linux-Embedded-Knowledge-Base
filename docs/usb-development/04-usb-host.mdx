@@ -1,0 +1,148 @@
+---
+title: USB Host
+description: The host role in depth — responsibilities of a USB host, the Linux host-side stack from hardware to application, how a plugged device becomes a usable /dev node or network interface, user-space access with libusb and usbfs, and host configuration on embedded boards.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - List the responsibilities of a USB host.
+  - Trace the Linux host stack from a hotplug event to an application using the device.
+  - Access USB devices from user space with libusb and understand usbfs.
+  - Enable and verify host mode on an embedded board.
+related:
+  - usb-development/usb-core
+  - usb-development/usb-host-controller
+  - usb-development/usb-enumeration
+  - usb-development/usb-class-driver
+  - usb-development/usb-device
+references:
+  - Linux kernel documentation, "USB Host-Side API" — https://docs.kernel.org/driver-api/usb/usb.html
+  - libusb API documentation — https://libusb.sourceforge.io/api-1.0/
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 13 "USB Drivers"
+  - Jan Axelson, USB Complete, 5th ed. — Ch. 8 "Host Communications"
+---
+
+## Overview
+
+The **host** owns the bus: it detects attachments, assigns addresses, chooses configurations, schedules all transfers, and supplies power. In Linux, the host side is the oldest and largest part of the USB subsystem (`drivers/usb/core`, `drivers/usb/host`, and class drivers spread across subsystems).
+
+## Responsibilities of a host
+
+| Responsibility | Linux component |
+|---|---|
+| Detect attach/detach on ports | Hub driver (`drivers/usb/core/hub.c`) via root hub and external hubs |
+| Reset device, assign address, read descriptors | Hub driver + USB core (enumeration) |
+| Choose configuration, bind drivers | USB core + driver model (`usb_generic_driver`, interface drivers) |
+| Schedule transfers, manage bandwidth | Host controller driver (xHCI) and hardware |
+| Supply and manage VBUS power | Root hub port power, regulators, PHY |
+| Error recovery, suspend/resume | Hub driver, USB core PM |
+
+## The host stack
+
+```mermaid
+flowchart TB
+  APP["Applications<br/>mount /dev/sda1, ip link enx..., evdev reader, libusb app"] --> SUB["Kernel subsystems<br/>block/SCSI, netdev, input, ALSA, V4L2, tty"]
+  APP -->|"libusb → usbfs<br/>/dev/bus/usb/BBB/DDD"| DEVIO["usbfs (devio.c)"]
+  SUB --> CLS["USB class/interface drivers<br/>usb-storage, uas, cdc_ncm, usbhid, snd-usb-audio, uvcvideo, cdc_acm"]
+  CLS -->|"URBs"| CORE["USB core<br/>(hub driver, message.c, urb.c, driver.c)"]
+  DEVIO -->|"URBs"| CORE
+  CORE -->|"hc_driver ops"| HCD["HCD: xhci-hcd (ehci/ohci for legacy)"]
+  HCD --> HW["Host controller hardware + PHY"]
+```
+
+## From plug-in to usable device
+
+```mermaid
+sequenceDiagram
+  participant HW as Port
+  participant HUB as hub driver (khubd work)
+  participant CORE as USB core
+  participant DRV as Interface driver
+  participant UD as udev / systemd
+  HW->>HUB: port status change (connect)
+  HUB->>HUB: debounce, reset port, detect speed
+  HUB->>CORE: usb_alloc_dev, address, read descriptors
+  CORE->>CORE: usb_new_device → device_add (uevent ADD for device)
+  CORE->>CORE: generic driver chooses config, creates interfaces
+  CORE->>DRV: match id_table → probe(intf, id)
+  DRV->>DRV: register netdev / block dev / input dev
+  DRV->>UD: uevents → udev rules, modules, symlinks
+  UD->>UD: e.g. mount, NetworkManager, USB manager daemon notified
+```
+
+If no driver is built in, the uevent's `MODALIAS` (e.g. `usb:v0BDAp8153d3000dc00dsc00dp00icFFisc01ip00in00`) lets udev run `modprobe` to load a matching module automatically.
+
+## User-space access: usbfs and libusb
+
+Every USB device has a node `/dev/bus/usb/BBB/DDD` (bus, device number). Through it, a program can claim an interface and perform transfers directly — no kernel driver needed. **libusb** wraps this portably.
+
+```c title="read_serial.c — query a device's string descriptor with libusb"
+#include <libusb-1.0/libusb.h>
+#include <stdio.h>
+
+int main(void)
+{
+	libusb_context *ctx;
+	libusb_device_handle *h;
+	struct libusb_device_descriptor dd;
+	unsigned char s[256];
+
+	if (libusb_init_context(&ctx, NULL, 0) < 0)      /* libusb >= 1.0.27; older: libusb_init(&ctx) */
+		return 1;
+	h = libusb_open_device_with_vid_pid(ctx, 0x1d6b, 0x0104);
+	if (!h) {
+		fprintf(stderr, "device not found or no permission\n");
+		return 1;
+	}
+	libusb_get_device_descriptor(libusb_get_device(h), &dd);
+	if (dd.iSerialNumber &&
+	    libusb_get_string_descriptor_ascii(h, dd.iSerialNumber, s, sizeof(s)) > 0)
+		printf("serial: %s\n", s);
+
+	/* For bulk I/O: libusb_set_auto_detach_kernel_driver(h, 1);
+	 * libusb_claim_interface(h, 0); libusb_bulk_transfer(h, 0x81, buf, len, &got, 1000); */
+	libusb_close(h);
+	libusb_exit(ctx);
+	return 0;
+}
+```
+
+```bash
+gcc read_serial.c -o read_serial $(pkg-config --cflags --libs libusb-1.0)
+```
+
+Permissions for non-root access come from udev rules:
+```text title="/etc/udev/rules.d/70-mydevice.rules"
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d6b", ATTR{idProduct}=="0104", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+```
+
+Use a kernel driver when the device should integrate with a kernel subsystem (network, block, input); use libusb for vendor protocols, firmware updaters and test tools.
+
+## Host mode on an embedded board
+
+```dts
+&usb_dwc3_1 {
+	dr_mode = "host";            /* fixed host port */
+	status = "okay";
+};
+&usb3_phy1 { vbus-supply = <&reg_usb2_vbus>; status = "okay"; };
+```
+
+```bash
+dmesg | grep -iE 'xhci|new .*speed USB device'
+cat /sys/kernel/debug/usb/devices | head -20      # legacy summary of all devices
+lsusb -t
+```
+
+Check that **VBUS** is actually enabled (regulator, GPIO, or the Type-C controller in source role). No VBUS means devices never connect.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Nothing in `dmesg` on plug | No VBUS, controller in device mode, PHY not powered, port power off |
+| `new high-speed USB device` but no driver | Module missing — check `MODALIAS` and `modinfo` |
+| `over-current change` | Device draws too much, short, or OC pin misconfigured |
+| `unable to enumerate USB device` | Electrical/protocol issues during enumeration — see [USB Enumeration](/docs/usb-development/usb-enumeration) |
+| libusb `LIBUSB_ERROR_ACCESS` | udev permissions |
+| libusb `LIBUSB_ERROR_BUSY` | Kernel driver bound to interface — detach it or use auto-detach |

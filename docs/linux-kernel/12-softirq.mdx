@@ -1,0 +1,131 @@
+---
+title: Softirq
+description: Software interrupts — the statically defined, per-CPU bottom-half mechanism used by networking, block I/O, timers and RCU — when they run, ksoftirqd, concurrency rules and PREEMPT_RT behaviour.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - List the softirq vectors and the subsystems that use them.
+  - Explain when softirqs run (irq_exit, local_bh_enable, ksoftirqd).
+  - Understand concurrency of softirqs across CPUs and the locking consequences.
+  - Monitor softirq load and recognize softirq-related latency problems.
+related:
+  - linux-kernel/interrupt-handling
+  - linux-kernel/tasklet
+  - linux-kernel/workqueue
+  - linux-device-driver/network-device-driver
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 8 "Softirqs"
+  - Wolfgang Mauerer, Professional Linux Kernel Architecture — Ch. 14.2 "Software Interrupts"
+  - kernel/softirq.c and include/linux/interrupt.h in the kernel source tree
+  - Linux kernel documentation, "Real-Time preemption" — https://docs.kernel.org/core-api/real-time/index.html
+---
+
+## Overview
+
+A **softirq** is a bottom-half mechanism: work that a hard interrupt handler raises to be executed *soon*, with interrupts enabled, but still in atomic context. Softirqs are the fastest deferred-work mechanism and power the kernel's highest-throughput paths, such as the network stack.
+
+## Definition
+
+> Softirqs are a fixed set of statically registered handlers (`open_softirq()`), raised per CPU with `raise_softirq()`, and executed by `__do_softirq()` on the same CPU at well-defined points, never sleeping.
+
+Unlike tasklets or workqueues, new softirqs are **not** added by drivers — the list is fixed in `include/linux/interrupt.h`:
+
+| Vector | Used by |
+|---|---|
+| `HI_SOFTIRQ` | High-priority tasklets |
+| `TIMER_SOFTIRQ` | Timer wheel (`timer_list`) expiry |
+| `NET_TX_SOFTIRQ` | Network transmit completion |
+| `NET_RX_SOFTIRQ` | Network receive (NAPI polling) |
+| `BLOCK_SOFTIRQ` | Block I/O completion |
+| `IRQ_POLL_SOFTIRQ` | irq_poll (storage drivers) |
+| `TASKLET_SOFTIRQ` | Normal tasklets |
+| `SCHED_SOFTIRQ` | Scheduler load balancing |
+| `HRTIMER_SOFTIRQ` | hrtimers marked to expire in softirq context |
+| `RCU_SOFTIRQ` | RCU callback processing |
+
+## Why is it needed?
+
+A gigabit network interface can deliver over a million packets per second. Processing each packet fully in the hard IRQ would keep interrupts disabled too long; deferring to a thread would add scheduling overhead. Softirqs sit in between: they run immediately after the hard IRQ, with interrupts **enabled**, and the same vector can run **simultaneously on all CPUs**, giving excellent scalability.
+
+## Architecture: when do softirqs run?
+
+```mermaid
+flowchart TB
+  IRQ["Hard IRQ handler<br/>raise_softirq(NET_RX_SOFTIRQ)<br/>(sets bit in per-CPU pending mask)"] --> EXIT["irq_exit()"]
+  EXIT --> CHK{"pending and not<br/>already in softirq?"}
+  CHK -- yes --> DO["__do_softirq():<br/>run each pending vector,<br/>IRQs enabled, BH disabled"]
+  DO --> LOOP{"new softirqs raised and<br/>time budget (~2 ms) / 10 restarts left?"}
+  LOOP -- yes --> DO
+  LOOP -- no --> KS["wake ksoftirqd/N<br/>(SCHED_OTHER thread)"]
+  BH["local_bh_enable()<br/>in process context"] --> CHK
+  KS --> DO2["ksoftirqd runs pending<br/>softirqs as a normal task"]
+```
+
+Softirqs execute:
+1. On return from a hard interrupt (`irq_exit()`).
+2. When code re-enables bottom halves with `local_bh_enable()` / `spin_unlock_bh()`.
+3. In the per-CPU kernel thread **ksoftirqd/N** when the load is too high to process inline — this prevents softirqs from starving user space under heavy network traffic.
+
+## Concurrency rules
+
+- A softirq **never preempts another softirq on the same CPU**, but the **same vector can run on several CPUs at once**. Data shared by a softirq handler must use per-CPU data or spinlocks.
+- Process-context code that shares data with softirq code must disable bottom halves while holding the lock: `spin_lock_bh()`.
+- Softirq context is atomic: no sleeping, `GFP_ATOMIC` allocations only.
+
+```c
+/* Data touched both from a syscall path and from NET_RX processing */
+spin_lock_bh(&priv->lock);      /* prevents local softirq from deadlocking on this lock */
+list_add(&entry->node, &priv->pending);
+spin_unlock_bh(&priv->lock);    /* may run pending softirqs right here */
+```
+
+## Example: NAPI uses NET_RX_SOFTIRQ
+
+Network drivers do not register softirqs themselves; they use **NAPI**, which schedules polling in `NET_RX_SOFTIRQ`:
+
+```c title="NAPI pattern in a network driver (simplified)"
+static irqreturn_t mynic_irq(int irq, void *data)
+{
+	struct mynic *p = data;
+
+	mynic_disable_rx_irq(p);            /* stop further RX interrupts */
+	napi_schedule(&p->napi);            /* raise NET_RX_SOFTIRQ on this CPU */
+	return IRQ_HANDLED;
+}
+
+static int mynic_poll(struct napi_struct *napi, int budget)   /* runs in softirq */
+{
+	struct mynic *p = container_of(napi, struct mynic, napi);
+	int done = mynic_rx(p, budget);     /* build skbs, napi_gro_receive() */
+
+	if (done < budget && napi_complete_done(napi, done))
+		mynic_enable_rx_irq(p);         /* idle again: back to interrupt mode */
+	return done;
+}
+```
+
+Under load, the device stays in polling mode and interrupts are avoided entirely — the key to high packet rates. See [Network Device Driver](/docs/linux-device-driver/network-device-driver).
+
+## PREEMPT_RT behaviour
+
+On `PREEMPT_RT` kernels, softirqs are processed in the context of the thread that raised them (e.g. the threaded IRQ handler) or in ksoftirqd, and `local_bh_disable()` sections become preemptible with a per-CPU lock. This removes long non-preemptible softirq regions that would hurt real-time latency.
+
+## Linux commands
+
+```bash
+cat /proc/softirqs                      # counts per vector per CPU
+watch -n1 -d cat /proc/softirqs         # which vectors are busy right now
+top -H -p $(pgrep -d, ksoftirqd)        # ksoftirqd CPU time = softirq overload
+mpstat -P ALL 1                         # %soft column (sysstat)
+trace-cmd record -e irq:softirq_entry -e irq:softirq_exit -- sleep 5
+trace-cmd report | head
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| High `%soft` and ksoftirqd busy | Network or block traffic overload; consider RSS/RPS, interrupt coalescing, NAPI budget |
+| Latency spikes in RT tasks on non-RT kernel | Long softirq processing in irq_exit; move RT tasks to other CPUs or use `PREEMPT_RT` |
+| Deadlock on a lock shared with softirq | Process context took the lock with plain `spin_lock()`; use `spin_lock_bh()` |

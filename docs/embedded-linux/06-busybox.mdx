@@ -1,0 +1,118 @@
+---
+title: BusyBox
+description: BusyBox as the Swiss Army knife of embedded Linux — the multi-call binary design, configuring and cross-compiling, BusyBox init and inittab, mdev for hotplug, and the applets most useful on targets.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain how a single multi-call binary provides hundreds of commands.
+  - Configure, cross-compile and install BusyBox into a root filesystem.
+  - Write an inittab for BusyBox init and use mdev for device nodes.
+  - Know BusyBox limitations compared to GNU tools.
+related:
+  - embedded-linux/root-filesystem
+  - embedded-linux/cross-compilation
+  - linux-fundamentals/command-line
+  - embedded-linux/buildroot
+references:
+  - BusyBox — https://busybox.net/
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 5 "Building a Root Filesystem" (BusyBox section)
+  - Karim Yaghmour et al., Building Embedded Linux Systems, 2nd ed. — Ch. 6 (BusyBox section)
+---
+
+## Overview
+
+**BusyBox** combines tiny versions of ~400 Unix utilities — `sh` (ash), `ls`, `cp`, `mount`, `ifconfig`/`ip`, `udhcpc`, `vi`, `init`, `mdev`, `httpd` — into **one executable** of roughly 1–2 MB. It is the userland of most small embedded systems, initramfs images and rescue environments.
+
+## How a multi-call binary works
+
+```mermaid
+flowchart LR
+  L1["/bin/ls → busybox"] --> BB["/bin/busybox<br/>main(argc, argv)"]
+  L2["/bin/mount → busybox"] --> BB
+  L3["/sbin/init → busybox"] --> BB
+  BB --> D{"basename(argv[0])"}
+  D -- "ls" --> A1["ls_main()"]
+  D -- "mount" --> A2["mount_main()"]
+  D -- "init" --> A3["init_main()"]
+```
+
+Each command is a symlink (or hard link) to `busybox`; BusyBox looks at `argv[0]` to decide which applet to run. You can also call `busybox ls -l` directly. Sharing code (libbb) and one ELF header across all applets is what makes it small.
+
+## Configure and build
+
+```bash title="Cross-compile BusyBox"
+wget https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+tar xf busybox-1.36.1.tar.bz2 && cd busybox-1.36.1
+make defconfig                                  # enable most applets
+make menuconfig                                 # Settings → build static? choose applets
+make CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)"
+make CROSS_COMPILE=aarch64-linux-gnu- CONFIG_PREFIX=/path/to/rootfs install
+ls -l /path/to/rootfs/bin | head                # symlinks to busybox
+```
+
+Static linking (`CONFIG_STATIC=y`) produces a binary needing no libraries — handy for initramfs and rescue images.
+
+## BusyBox init
+
+BusyBox `init` reads `/etc/inittab` (with its own simplified syntax `id:runlevel:action:process`; id and runlevel are mostly ignored):
+
+```text title="/etc/inittab"
+::sysinit:/etc/init.d/rcS                 # run once at boot
+::respawn:/sbin/getty -L ttymxc1 115200 vt100   # restart if it exits
+::respawn:/usr/bin/my-app                 # supervise the application
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r
+::restart:/sbin/init
+```
+
+| Action | Meaning |
+|---|---|
+| `sysinit` | Run first, wait for completion |
+| `wait` / `once` | Run once (wait / don't wait) |
+| `respawn` | Restart when the process exits |
+| `askfirst` | Like respawn, but print "Please press Enter" first |
+| `shutdown`, `restart`, `ctrlaltdel` | On those events |
+
+For more complex systems (dependencies, D-Bus activation, logging), systemd replaces it — see [systemd](/docs/linux-fundamentals/systemd).
+
+## mdev: minimal hotplug
+
+`mdev` populates `/dev` and handles hotplug events according to `/etc/mdev.conf`:
+
+```text title="/etc/mdev.conf"
+# regex          uid:gid  mode  [command]
+ttyACM[0-9]*     root:dialout 0660
+sd[a-z][0-9]*    root:disk 0660 */lib/mdev/automount.sh
+```
+
+```bash
+echo /sbin/mdev > /proc/sys/kernel/hotplug   # kernel calls mdev for each uevent (simple systems)
+mdev -s                                      # scan /sys and create nodes at boot
+```
+
+With `devtmpfs`, the kernel creates nodes itself; mdev then mainly sets permissions and runs actions — the role udev plays on bigger systems (see [udev](/docs/linux-fundamentals/udev)).
+
+## Useful applets on a target
+
+```bash
+ip addr; udhcpc -i eth0             # network
+devmem 0x30200000 32                # read physical memory/register
+i2cdetect -y 0; i2cget -y 0 0x50 0  # I2C debugging (if enabled)
+watch -n1 cat /proc/interrupts
+httpd -p 8080 -h /www               # tiny web server
+```
+
+## Limitations
+
+- Options are a subset of GNU coreutils/util-linux (e.g. some `find`, `sed`, `date` flags differ) — scripts written on a desktop may break.
+- `ash` is POSIX-ish; avoid bash-only syntax (`[[ ]]`, arrays) or install bash.
+- Licensed GPLv2: distributing products means providing the BusyBox source and your configuration.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `applet not found` | Applet not enabled in config |
+| Script fails with `syntax error: unexpected "("` | bash syntax in an ash script |
+| `can't access tty; job control turned off` | Shell started on `/dev/console` instead of a real tty — use getty or `::askfirst:` with the correct tty |

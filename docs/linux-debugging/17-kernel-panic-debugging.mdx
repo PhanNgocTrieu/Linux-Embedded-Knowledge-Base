@@ -1,0 +1,152 @@
+---
+title: Kernel Panic Debugging
+description: Diagnosing kernel oopses, BUGs, WARNs and panics — reading an oops report, decoding addresses with faddr2line and decode_stacktrace.sh, panic and watchdog settings, capturing crashes with pstore/ramoops and kdump, lockups and hung tasks, and debugging options such as KASAN and lockdep.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Read an oops report and locate the faulting source line.
+  - Configure panic, watchdog and lockup detection behavior.
+  - Preserve crash information across reboots with pstore/ramoops or kdump.
+  - Use sanitizers and lock debugging to find root causes.
+related:
+  - linux-debugging/dmesg
+  - linux-debugging/driver-debugging
+  - linux-kernel/kernel-synchronization
+  - linux-kernel/memory-management
+references:
+  - Linux kernel documentation, "Bug hunting" — https://docs.kernel.org/admin-guide/bug-hunting.html
+  - Linux kernel documentation, "Ramoops oops/panic logger" — https://docs.kernel.org/admin-guide/ramoops.html
+  - Linux kernel documentation, "Documentation for Kdump" — https://docs.kernel.org/admin-guide/kdump/kdump.html
+  - Linux kernel documentation, "The Kernel Address Sanitizer (KASAN)" — https://docs.kernel.org/dev-tools/kasan.html
+---
+
+## Overview
+
+When the kernel detects a fatal inconsistency it prints a report and either kills the offending task (**oops**) or stops the system (**panic**). On embedded devices crashes often happen once in the field without a console attached, so the strategy is twofold: **preserve** the report, then **decode** it to a source line.
+
+## Severity ladder
+
+```mermaid
+flowchart LR
+  W["WARN / WARN_ON<br/>stack trace, continues<br/>(taint W)"] --> O["Oops<br/>bad access in kernel,<br/>task killed (taint D)"]
+  O --> P["Panic<br/>system halted or rebooted"]
+  O -. "panic_on_oops=1<br/>or oops in interrupt/idle/init" .-> P
+  L["Soft/hard lockup,<br/>hung task"] -. "softlockup_panic / hung_task_panic" .-> P
+```
+
+## Anatomy of an oops
+
+```text
+Unable to handle kernel NULL pointer dereference at virtual address 0000000000000010
+Mem abort info:
+  ESR = 0x0000000096000006
+...
+Internal error: Oops: 0000000096000006 [#1] PREEMPT SMP
+Modules linked in: demo_usb(O) usb_f_ncm u_ether libcomposite dwc3 ...
+CPU: 2 UID: 0 PID: 715 Comm: kworker/2:2 Tainted: G           O       6.12.10 #1
+Hardware name: Example Head Unit (DT)
+Workqueue: events demo_work_fn [demo_usb]
+pc : demo_work_fn+0x2c/0x90 [demo_usb]
+lr : process_one_work+0x150/0x2c0
+sp : ffff80008345bd60
+...
+Call trace:
+ demo_work_fn+0x2c/0x90 [demo_usb]
+ process_one_work+0x150/0x2c0
+ worker_thread+0x2c4/0x3d0
+ kthread+0x110/0x120
+ ret_from_fork+0x10/0x20
+Code: f9400a60 b4000140 f9400800 (b9401000)
+```
+
+| Element | Meaning |
+|---|---|
+| First line | Fault type and address (`0x10` → NULL pointer + offset 16: a field of a NULL struct) |
+| `[#1]` | First oops since boot (later ones may be consequences) |
+| `Tainted:` | Flags (O out-of-tree, P proprietary, W earlier warning, D earlier oops) |
+| `Comm`, `PID`, `Workqueue` | Context: which task/work item |
+| `pc` | Faulting instruction: `function+offset/size [module]` |
+| `Call trace` | How we got there |
+| `Code:` | Instruction bytes; the one in `()` faulted |
+
+## Decoding to source lines
+
+```bash
+# In-tree or module built with debug info (CONFIG_DEBUG_INFO)
+./scripts/faddr2line drivers/usb/demo/demo_usb.ko demo_work_fn+0x2c/0x90
+# demo_work_fn+0x2c/0x90:
+# demo_work_fn at drivers/usb/demo/demo_usb.c:142
+
+# Whole trace (pipe the dmesg text)
+./scripts/decode_stacktrace.sh vmlinux /path/to/modules/dir < oops.txt
+
+# Cross-compiled targets: use the cross gdb/addr2line
+aarch64-linux-gnu-gdb vmlinux -ex 'list *(usb_hcd_giveback_urb+0x3c)' -batch
+```
+
+Keep the exact `vmlinux` and unstripped `.ko` files of every released build — without them field oopses cannot be decoded.
+
+## Panic behavior
+
+| Setting | Effect |
+|---|---|
+| `panic=10` (cmdline) / `kernel.panic` | Reboot N seconds after panic (0 = hang) — products usually reboot |
+| `oops=panic` / `kernel.panic_on_oops=1` | Escalate every oops to panic (safer state than continuing) |
+| `kernel.panic_on_warn=1` | Panic on WARN (testing/fuzzing) |
+| `softlockup_panic=1`, `kernel.hung_task_panic=1` | Panic on lockups/hung tasks |
+| Hardware watchdog (`CONFIG_WATCHDOG`, systemd `RuntimeWatchdogSec`) | Reset if the kernel stops feeding it |
+
+## Preserving crashes
+
+```mermaid
+flowchart LR
+  C["Crash"] --> PS["pstore / ramoops:<br/>log copied to reserved RAM<br/>(survives warm reset)"]
+  C --> KD["kdump:<br/>boot capture kernel,<br/>save /proc/vmcore"]
+  C --> SC["Serial console log /<br/>netconsole"]
+  PS --> AFTER["After reboot: /sys/fs/pstore/dmesg-ramoops-0"]
+  KD --> CR["Analyze with crash / gdb"]
+```
+
+```dts title="ramoops reserved memory (example)"
+reserved-memory {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	ranges;
+	ramoops@b0000000 {
+		compatible = "ramoops";
+		reg = <0x0 0xb0000000 0x0 0x100000>;
+		record-size = <0x20000>;
+		console-size = <0x20000>;
+		pmsg-size = <0x20000>;
+	};
+};
+```
+
+```bash
+ls /sys/fs/pstore/            # dmesg-ramoops-0, console-ramoops-0 after a crash + reboot
+systemctl status systemd-pstore    # copies records to /var/lib/systemd/pstore
+```
+
+kdump (`crashkernel=256M` + kexec-tools) captures the full memory image — powerful but memory-hungry; pstore is the typical embedded choice.
+
+## Finding root causes
+
+| Debug option | Finds |
+|---|---|
+| `CONFIG_KASAN` | Use-after-free, out-of-bounds accesses (slow, debug builds) |
+| `CONFIG_PROVE_LOCKING` (lockdep) | Lock ordering problems, sleeping while atomic |
+| `CONFIG_DEBUG_ATOMIC_SLEEP` | `might_sleep()` violations |
+| `CONFIG_DEBUG_OBJECTS_*` | Timers/work freed while active |
+| `CONFIG_KFENCE` | Low-overhead sampling memory error detector (usable in production) |
+| `CONFIG_DETECT_HUNG_TASK`, `CONFIG_SOFTLOCKUP_DETECTOR` | Stuck tasks / CPUs |
+
+## Common oops patterns in drivers
+
+| Report | Typical cause |
+|---|---|
+| NULL dereference at small offset | Using a pointer that was never set or already cleared (`intfdata` after disconnect) |
+| `Unable to handle kernel paging request` at a freed-looking address | Use-after-free (e.g. URB completion after free) |
+| `BUG: scheduling while atomic` | Sleeping in IRQ/spinlock/URB completion |
+| `BUG: spinlock recursion` / lockdep splat | Lock taken twice / inverted order |
+| Panic in `irq` context | Bug in an interrupt handler — always panics (`Fatal exception in interrupt`) |

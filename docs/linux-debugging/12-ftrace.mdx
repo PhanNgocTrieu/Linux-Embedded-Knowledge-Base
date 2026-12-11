@@ -1,0 +1,133 @@
+---
+title: ftrace
+description: The kernel's built-in tracer — tracefs layout, function and function_graph tracers, filtering, trace events (tracepoints) and their filters, kprobes and dynamic events, latency tracers, trace_printk, the ring buffer, and boot-time tracing on embedded systems.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Navigate tracefs and enable tracers and events.
+  - Trace kernel function flow for a driver with function_graph and filters.
+  - Use trace events and kprobes to observe specific behavior with low overhead.
+  - Measure latencies (irqsoff, wakeup) and trace from boot.
+related:
+  - linux-debugging/trace-cmd
+  - linux-debugging/perf
+  - linux-debugging/driver-debugging
+  - linux-debugging/debugfs
+references:
+  - Linux kernel documentation, "ftrace - Function Tracer" — https://docs.kernel.org/trace/ftrace.html
+  - Linux kernel documentation, "Event Tracing" — https://docs.kernel.org/trace/events.html
+  - Linux kernel documentation, "Kprobe-based Event Tracing" — https://docs.kernel.org/trace/kprobetrace.html
+  - Linux kernel documentation, "Boot-time tracing" — https://docs.kernel.org/trace/boottime-trace.html
+---
+
+## Overview
+
+**ftrace** is the tracing framework inside the Linux kernel. Without extra tools it can record every kernel function call, thousands of predefined **trace events**, dynamic probes on almost any instruction, and scheduling/interrupt latencies — all controlled by writing to files in **tracefs** (`/sys/kernel/tracing`). It is ideal for understanding driver behavior: *which functions run when I plug the cable, in what order, how long does each take?*
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph Sources["Instrumentation"]
+    FN["Function entry/exit<br/>(mcount / fentry patching)"]
+    TP["Static tracepoints<br/>(TRACE_EVENT in subsystems)"]
+    KP["kprobes / fprobes / uprobes<br/>(dynamic)"]
+    LAT["Latency hooks<br/>(irqsoff, preemptoff, wakeup)"]
+  end
+  Sources --> RB["Per-CPU ring buffer"]
+  CTRL["tracefs control files<br/>current_tracer, set_ftrace_filter,<br/>events/*/enable, filter"] --> Sources
+  RB --> OUT["trace (snapshot), trace_pipe (consuming),<br/>per_cpu/cpuN/trace_pipe_raw (binary)"]
+  OUT --> TOOLS["cat · trace-cmd · KernelShark · perf"]
+```
+
+## tracefs basics
+
+```bash
+mount | grep tracefs || sudo mount -t tracefs nodev /sys/kernel/tracing
+cd /sys/kernel/tracing
+cat available_tracers          # e.g. function_graph function nop (+ irqsoff wakeup ...)
+cat current_tracer
+echo 1 > tracing_on            # 0 to pause recording
+echo > trace                   # clear buffer
+echo 8192 > buffer_size_kb     # per-CPU buffer size
+```
+
+## Function graph for a driver
+
+```bash
+cd /sys/kernel/tracing
+echo function_graph > current_tracer
+echo 'dwc3_*' > set_ftrace_filter            # only these functions (globs allowed)
+echo ':mod:dwc3' >> set_ftrace_filter        # or all functions of a module
+echo 2 > max_graph_depth 2>/dev/null || true
+echo > trace; echo 1 > tracing_on
+# ... reproduce: plug the cable ...
+echo 0 > tracing_on
+head -50 trace
+#  1)               |  dwc3_gadget_interrupt() {
+#  1)   0.875 us    |    dwc3_ep0_interrupt();
+#  1) + 12.500 us   |  }
+echo nop > current_tracer; echo > set_ftrace_filter
+```
+
+Use `set_graph_function` to trace everything **called from** one function (e.g. `usb_new_device`), and `set_ftrace_pid` to restrict to a process.
+
+## Trace events
+
+```bash
+ls events/ | head                               # subsystems: sched irq usb? xhci-hcd dwc3 gadget typec ...
+ls events/dwc3/
+echo 1 > events/dwc3/dwc3_ctrl_req/enable       # one event
+echo 1 > events/xhci-hcd/enable                 # all events of a subsystem
+cat events/sched/sched_switch/format            # fields available for filters
+echo 'prev_comm == "usb-manager"' > events/sched/sched_switch/filter
+echo 1 > events/sched/sched_switch/enable
+cat trace_pipe                                  # stream (consumes entries)
+```
+
+Events are cheap (static, compiled in) and stable in format — prefer them over function tracing for production-like analysis.
+
+## Dynamic events: kprobes
+
+```bash
+# Log every call of the dwc3 mode-switch work function and the role-switch return value
+echo 'p:myprobe __dwc3_set_mode' >> kprobe_events
+echo 'r:myret usb_role_switch_set_role ret=$retval' >> kprobe_events
+echo 1 > events/kprobes/enable
+cat trace_pipe
+echo 0 > events/kprobes/enable; echo > kprobe_events
+```
+
+`$argN` and typed fetch arguments depend on architecture and kernel version (BTF-based arguments arrived in 6.x for fprobe/kprobe events) — see the kprobetrace documentation of your kernel.
+
+## Printing from your own code
+
+```c
+trace_printk("ep%d queued %u bytes\n", ep->number, req->length);  /* debug only: goes to ftrace buffer, fast */
+```
+
+The kernel prints a warning banner when `trace_printk` is compiled in — remove before shipping.
+
+## Latency tracers
+
+```bash
+echo irqsoff > current_tracer          # longest interrupts-disabled section (CONFIG_IRQSOFF_TRACER)
+echo 0 > tracing_max_latency; echo 1 > tracing_on
+sleep 10; cat tracing_max_latency; head -40 trace
+echo wakeup_rt > current_tracer        # RT task wakeup latency
+```
+
+## Boot-time tracing
+
+Kernel command line: `trace_event=xhci-hcd,dwc3 trace_buf_size=16M ftrace=function_graph ftrace_filter=dwc3_*` — the trace is available in tracefs after boot, ideal for probe-time issues. `tp_printk` sends events to the console as well (useful when the system crashes).
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| tracefs missing | `CONFIG_FTRACE`/`CONFIG_TRACING` off, or not mounted |
+| `function_graph` not available | `CONFIG_FUNCTION_GRAPH_TRACER` off |
+| Filter write fails `Invalid argument` | Function is `notrace`, inlined or not in `available_filter_functions` |
+| Lost events | Buffer too small — increase `buffer_size_kb`, filter more |
+| System slows down massively | Unfiltered function tracer — always filter |

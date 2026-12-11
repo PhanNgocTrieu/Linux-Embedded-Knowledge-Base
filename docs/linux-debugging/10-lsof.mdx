@@ -1,0 +1,82 @@
+---
+title: lsof
+description: Finding open files, sockets and device nodes with lsof — per-process and per-file queries, network sockets, deleted-but-open files, device users blocking unmount or module removal, and /proc-based alternatives on minimal targets.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - List files, sockets and devices opened by a process.
+  - Find which process holds a file, device or mount point.
+  - Diagnose descriptor leaks and deleted files consuming space.
+  - Use /proc/PID/fd when lsof is unavailable.
+related:
+  - linux-fundamentals/file-descriptors
+  - linux-debugging/rmmod
+  - linux-debugging/strace
+  - linux-system-programming/socket-programming
+references:
+  - lsof(8) manual page — https://man7.org/linux/man-pages/man8/lsof.8.html
+  - proc(5) manual page, /proc/pid/fd — https://man7.org/linux/man-pages/man5/proc.5.html
+---
+
+## Overview
+
+`lsof` ("list open files") shows which processes have which files open — and in Linux "files" include regular files, directories, device nodes, pipes, sockets, eventfds and more. It answers questions such as "who keeps `/dev/ttyACM0` busy?", "why can't I unmount the USB stick?", or "is my daemon leaking sockets?".
+
+## Data source
+
+```mermaid
+flowchart LR
+  P["/proc/PID/fd/* (symlinks)"] --> L["lsof"]
+  F["/proc/PID/fdinfo/*<br/>(flags, position)"] --> L
+  N["/proc/net/tcp, udp, unix"] --> L
+  M["/proc/PID/maps<br/>(mapped files)"] --> L
+```
+
+## Common queries
+
+```bash
+sudo lsof /dev/ttyACM0                   # who has this device open
+sudo lsof +D /media/usb                  # everything open below a directory (slow on big trees)
+sudo lsof /media/usb                     # processes using a mount point
+sudo lsof -p "$(pidof usb-manager)"      # all files of a process
+sudo lsof -c usb-man                     # by command name prefix
+sudo lsof -i                             # network sockets
+sudo lsof -i :8080 -sTCP:LISTEN          # who listens on port 8080
+sudo lsof -U | grep dbus                 # Unix sockets
+sudo lsof +L1                            # deleted files still open (disk space not freed)
+sudo lsof -t /dev/hidg0                  # PIDs only (for scripting)
+```
+
+## Columns
+
+| Column | Meaning |
+|---|---|
+| `FD` | Descriptor number + mode (`3u` read/write, `4r`, `5w`), or `cwd`, `txt` (executable), `mem` (mapped) |
+| `TYPE` | `REG`, `DIR`, `CHR` (char device), `BLK`, `FIFO`, `unix`, `IPv4`, `IPv6`, `a_inode` (eventfd, epoll) |
+| `DEVICE` | Major,minor numbers |
+| `NAME` | Path, socket address or description |
+
+## Typical debugging uses
+
+- **`umount: target is busy`** → `lsof /media/usb` or `fuser -vm /media/usb`.
+- **Module removal blocked** → find processes holding its device nodes (see [rmmod](/docs/linux-debugging/rmmod)).
+- **Descriptor leak** → count over time: `ls /proc/$(pidof app)/fd | wc -l`; compare with `ulimit -n`; `EMFILE` errors confirm.
+- **Disk full but du disagrees** → `lsof +L1` shows deleted log files still held open (restart or truncate via `/proc/PID/fd/N`).
+
+## Without lsof (BusyBox targets)
+
+```bash
+ls -l /proc/*/fd 2>/dev/null | grep ttyGS0
+for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q hidg0 && echo "${p#/proc/} $(cat $p/comm)"; done
+cat /proc/$(pidof usb-manager)/fdinfo/3
+fuser -m /media/usb                     # BusyBox fuser applet
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| lsof shows nothing for a busy device | Run as root; holder may be a kernel user (mount, gadget binding, network stack) |
+| Very slow output | Name resolution — use `-n -P` (no DNS/port names) |
+| Warnings about FUSE/gvfs | Harmless; add `-w` |

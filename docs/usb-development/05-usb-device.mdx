@@ -1,0 +1,111 @@
+---
+title: USB Device
+description: The device (peripheral) role — what a USB device must implement, device-side state machine, how an embedded Linux board becomes a USB device through the gadget framework, typical device-mode use cases, and the contrast with microcontroller USB stacks.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - List what a USB device must implement to be compliant.
+  - Describe the USB device state machine from Attached to Configured.
+  - Understand how Linux implements the device role with UDC and gadget drivers.
+  - Choose device-mode functions for common embedded use cases.
+related:
+  - usb-development/usb-gadget
+  - usb-development/usb-function-driver
+  - usb-development/usb-host
+  - usb-development/usb-enumeration
+  - usb-development/usb-drd
+references:
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 9 "USB Device Framework"
+  - Linux kernel documentation, "USB Gadget API for Linux" — https://docs.kernel.org/driver-api/usb/gadget.html
+  - Jan Axelson, USB Complete, 5th ed. — Ch. 4 "Enumeration", Ch. 6 "Device Controllers"
+---
+
+## Overview
+
+A **USB device** responds to the host: it answers standard requests on endpoint 0, reports descriptors, and moves data on its endpoints when the host asks. On microcontrollers this is a small firmware library; on an embedded Linux SoC it is the **gadget framework**, which lets a full Linux system appear to a PC or phone as a network adapter, serial port, storage device, HID or any combination.
+
+## What a device must implement
+
+1. **Electrical attach**: pull-up on D+ (Full/High Speed), High-Speed chirp, SuperSpeed link training.
+2. **Endpoint 0 control** handling: standard requests (`GET_DESCRIPTOR`, `SET_ADDRESS`, `SET_CONFIGURATION`, `GET_STATUS`, `SET/CLEAR_FEATURE`, `SET_INTERFACE`), plus class/vendor requests.
+3. **Descriptors**: device, configuration, interface, endpoint, string, BOS (USB 2.01+/3.x), class-specific ones.
+4. **Data endpoints** for its functions.
+5. **Bus events**: reset, suspend/resume (low power in suspend), remote wakeup if advertised.
+
+## Device state machine
+
+```mermaid
+stateDiagram-v2
+  state "Default" as DefaultState
+  [*] --> Attached: cable connected
+  Attached --> Powered: VBUS present
+  Powered --> DefaultState: bus reset (address 0)
+  DefaultState --> Address: SET_ADDRESS
+  Address --> Configured: SET_CONFIGURATION (non-zero)
+  Configured --> Address: SET_CONFIGURATION 0
+  Configured --> Suspended: no bus activity 3 ms
+  Address --> Suspended: no bus activity 3 ms
+  Suspended --> Configured: resume
+  Configured --> DefaultState: bus reset
+  Powered --> [*]: VBUS removed
+```
+
+Linux exposes this as `/sys/class/udc/<udc>/state` with values such as `not attached`, `powered`, `default`, `addressed`, `configured`, `suspended`.
+
+## Linux device-side stack
+
+```mermaid
+flowchart TB
+  US["User space<br/>configfs setup (USB manager / script),<br/>FunctionFS daemons (adbd, MTP), network/tty users"] --> CFG["configfs / FunctionFS"]
+  CFG --> COMP["Composite framework<br/>(libcomposite: descriptors, EP0, configurations)"]
+  COMP --> FN["Function drivers<br/>f_ncm, f_ecm, f_rndis, f_acm, f_mass_storage, f_hid, f_fs, f_uac2, f_uvc"]
+  FN -->|"usb_ep_queue(usb_request)"| GAPI["Gadget API<br/>(usb_gadget, usb_ep)"]
+  GAPI --> UDC["UDC driver<br/>dwc3 (gadget part), chipidea udc, cdns3, musb, dwc2"]
+  UDC --> HW["Device controller + PHY"]
+```
+
+| Layer | Role |
+|---|---|
+| UDC (USB Device Controller) driver | Hardware: endpoints, FIFOs, DMA, bus events |
+| Gadget API | Hardware-independent interface: `usb_gadget`, `usb_ep`, `usb_request` |
+| Composite framework | Builds descriptors from multiple functions, handles standard requests |
+| Function drivers | Implement one function each (network, serial, storage) |
+| configfs | User space composes gadgets from functions at runtime |
+
+The details are in [USB Gadget](/docs/usb-development/usb-gadget) and [USB Function Driver](/docs/usb-development/usb-function-driver).
+
+## Typical embedded device-mode use cases
+
+| Use case | Functions |
+|---|---|
+| Debug/console over USB | ACM (serial) |
+| Network to PC/phone (SSH, app protocols, CarPlay-like links) | NCM (modern), ECM (Linux/macOS), RNDIS (legacy Windows) |
+| Expose storage / logs / update image | Mass Storage |
+| Keyboard/mouse/custom HID | HID |
+| Android-style debugging and media | FunctionFS (adbd, MTP responder) |
+| USB microphone/speaker, webcam | UAC2, UVC |
+
+## Host role vs device role on the same SoC
+
+Many SoC controllers (DWC3, ChipIdea, CDNS3, MUSB) can switch roles. A device mode only works if the controller is in **peripheral** role and **VBUS from the host** is detected. In DT, set `dr_mode = "peripheral"` for a fixed device port, or `"otg"` + role switch for dual-role — see [USB DRD](/docs/usb-development/usb-drd).
+
+## Verifying device mode
+
+```bash
+ls /sys/class/udc/                          # e.g. 38100000.usb
+cat /sys/class/udc/38100000.usb/state       # 'not attached' before cable
+cat /sys/class/udc/38100000.usb/current_speed
+cat /sys/class/udc/38100000.usb/function    # bound gadget driver
+# on the host PC
+lsusb; dmesg | tail
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| No `/sys/class/udc` entries | Controller in host mode, gadget support (`CONFIG_USB_GADGET`, `CONFIG_USB_DWC3_GADGET`) not enabled |
+| State stays `not attached` | VBUS detection missing (no VBUS sense line/extcon/role switch), cable charge-only |
+| Host reports `device descriptor read/64, error -110` | Gadget bound but EP0 not responding — UDC/PHY clock or interrupt issue |
+| Works on Linux host, not Windows | Missing Windows-friendly descriptors (IAD, OS descriptors) for the chosen function |

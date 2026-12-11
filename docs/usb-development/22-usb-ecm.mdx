@@ -1,0 +1,96 @@
+---
+title: USB ECM
+description: CDC Ethernet Control Model — interfaces and descriptors, one Ethernet frame per USB transfer, packet filters and notifications, the cdc_ether host driver and f_ecm gadget function, host compatibility, and performance limits compared with NCM.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe how ECM carries Ethernet frames over USB bulk endpoints.
+  - Configure an ECM gadget and bring up the network on both ends.
+  - Understand ECM's MAC addressing, filters and link notifications.
+  - Know when ECM is preferable or inferior to NCM and RNDIS.
+related:
+  - usb-development/usb-cdc
+  - usb-development/usb-ncm
+  - usb-development/usb-rndis
+  - embedded-linux/networking
+references:
+  - USB-IF, Universal Serial Bus Communications Class Subclass Specification for Ethernet Control Model Devices, Revision 1.2
+  - drivers/net/usb/cdc_ether.c and drivers/usb/gadget/function/f_ecm.c in the kernel source tree
+  - Linux kernel documentation, "Linux USB gadget testing — ECM function" — https://docs.kernel.org/usb/gadget-testing.html
+---
+
+## Overview
+
+**ECM** (Ethernet Control Model) is the simplest standard way to tunnel Ethernet over USB: each Ethernet frame is sent as one USB bulk transfer. It is supported natively by Linux and macOS hosts; Windows only gained a generic driver for NCM, not ECM, so ECM gadgets are usually paired with RNDIS or replaced by NCM for Windows hosts.
+
+## Function layout
+
+```mermaid
+flowchart TB
+  CI["Communication interface<br/>class 0x02 subclass 0x06"] --> HD["Header + Union + Ethernet Networking<br/>(iMACAddress, wMaxSegmentSize 1514)"]
+  CI --> NOTIF["Interrupt IN: NETWORK_CONNECTION,<br/>CONNECTION_SPEED_CHANGE"]
+  DI["Data interface class 0x0A"] --> ALT0["alt 0: no endpoints → link down"]
+  DI --> ALT1["alt 1: bulk IN + bulk OUT → link up"]
+```
+
+Selecting **alt 1** on the data interface activates the network function; the host does this when its netdev is brought up.
+
+## Data framing
+
+```mermaid
+flowchart LR
+  F1["Ethernet frame 1514 B"] --> T1["bulk transfer:<br/>512 + 512 + 490 (short packet ends frame)"]
+  F2["Ethernet frame 1024 B<br/>(multiple of 512)"] --> T2["512 + 512 + ZLP"]
+```
+
+One frame per transfer, terminated by a short packet or ZLP. Every frame costs at least one transfer completion and interrupt on both sides — which limits throughput at high packet rates. NCM fixes this by aggregating frames — see [USB NCM](/docs/usb-development/usb-ncm).
+
+## MAC addresses
+
+The device reports **its host-side MAC address** through the `iMACAddress` string descriptor (12 hex digits). The gadget has a second MAC for its own `usb0` interface. In configfs:
+
+```bash
+echo 02:22:82:ff:ff:01 > functions/ecm.usb0/host_addr   # MAC the PC's interface gets
+echo 02:22:82:ff:ff:02 > functions/ecm.usb0/dev_addr    # MAC of usb0 on the board
+cat functions/ecm.usb0/ifname                           # usb0 (after binding)
+```
+
+Use locally administered addresses (second-lowest bit of the first byte set) and keep them **stable per device** (derive from a serial number) so the host does not create a new network profile on every plug.
+
+## Setup end to end
+
+```bash title="Board (gadget)"
+G=/sys/kernel/config/usb_gadget/g1
+mkdir -p $G/functions/ecm.usb0 && ln -s $G/functions/ecm.usb0 $G/configs/c.1/
+ls /sys/class/udc > $G/UDC
+ip addr add 192.168.7.2/24 dev usb0 && ip link set usb0 up
+```
+
+```bash title="Linux host"
+dmesg | tail -3      # cdc_ether 1-1:1.0 usb0: register 'cdc_ether' ... CDC Ethernet Device, 02:22:82:ff:ff:01
+ip link              # often renamed to enx022282ffff01 by systemd predictable names
+sudo ip addr add 192.168.7.1/24 dev enx022282ffff01 && sudo ip link set enx022282ffff01 up
+ping 192.168.7.2
+```
+
+## Host and gadget drivers
+
+| Side | Driver | Notes |
+|---|---|---|
+| Host | `cdc_ether` (usbnet minidriver) | Also handles some vendor "ECM-like" devices via quirks |
+| Gadget | `usb_f_ecm` (`f_ecm.c`) + `u_ether` | `u_ether` provides the netdev, shared with NCM/RNDIS/EEM functions |
+| Gadget (subset) | `usb_f_ecm_subset` | "CDC Subset" for hardware that lacks a status endpoint |
+
+## Performance
+
+ECM throughput on High Speed is typically far below the 480 Mbit/s raw rate (often 100–250 Mbit/s depending on CPU and UDC) due to per-frame overhead. Options: move to NCM, enable interrupt moderation on the UDC side where supported, and use SuperSpeed.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Windows: "unknown device" | No in-box ECM driver — use NCM (Windows 10 2004+) or add RNDIS configuration |
+| macOS sees interface but no traffic | Ensure the function is in the first configuration selected; check `host_addr` |
+| New network profile on every plug | Random MAC each boot — set fixed `host_addr`/`dev_addr` |
+| Link down on host | Host did not select alt 1 (interface not brought up) |

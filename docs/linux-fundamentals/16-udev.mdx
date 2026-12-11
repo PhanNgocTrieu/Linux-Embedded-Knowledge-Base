@@ -1,0 +1,123 @@
+---
+title: udev
+description: How Linux turns kernel device events into /dev nodes, stable names, permissions, module loading and service activation — uevents, devtmpfs, the udev database and rules.
+difficulty: Beginner
+kernelVersion: "6.12 LTS / systemd-udevd 255+"
+lastUpdated: 2026-12-11
+objectives:
+  - Follow the path from a hotplug event in the kernel to a device node with the right permissions.
+  - Understand the roles of devtmpfs, uevents, modalias and the udev database.
+  - Inspect devices with udevadm and write a simple rule.
+  - Know the embedded alternatives (mdev, static /dev).
+related:
+  - linux-fundamentals/system-services
+  - linux-system-services/udev-rules
+  - linux-system-services/device-management
+  - linux-debugging/udevadm
+  - linux-device-driver/sysfs
+references:
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 3.5 "udev"
+  - udev(7) — https://www.freedesktop.org/software/systemd/man/latest/udev.html
+  - udevadm(8) — https://www.freedesktop.org/software/systemd/man/latest/udevadm.html
+  - Linux kernel documentation, "Kernel driver model — kobject and uevent" — https://docs.kernel.org/core-api/kobject.html
+---
+
+## Overview
+
+Devices come and go at runtime: USB sticks, modems, phones in a car. The kernel discovers them and creates a **device** object in its driver model; but naming the `/dev` node, setting permissions, creating stable symlinks, loading firmware/modules and starting services are **policy** decisions, made in user space by **udev** (`systemd-udevd`).
+
+## Why is it needed?
+
+- Kernel names are not stable: the first USB serial adapter is `ttyUSB0` today, `ttyUSB1` tomorrow. udev creates stable aliases such as `/dev/serial/by-id/usb-FTDI_...`.
+- Permissions are policy: which group may access the camera?
+- Drivers for hotplugged devices must be loaded automatically: udev runs `modprobe` with the device's **modalias**.
+- Services need to know when hardware appears (see [systemd](/docs/linux-fundamentals/systemd)).
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph K["Kernel"]
+    BUS["Bus driver (e.g. USB core)<br/>discovers device"] --> DM["Driver model: device_add()<br/>kobject in /sys"]
+    DM --> DT["devtmpfs: creates /dev node<br/>(root:root, default mode)"]
+    DM --> UE["kobject_uevent(KOBJ_ADD)<br/>ACTION, DEVPATH, SUBSYSTEM,<br/>MODALIAS, DEVNAME, MAJOR/MINOR"]
+  end
+  UE -->|"netlink (NETLINK_KOBJECT_UEVENT)"| UD
+  subgraph US["User space"]
+    UD["systemd-udevd<br/>rules engine"] --> R1["builtin: kmod load<br/>(modalias → modprobe)"]
+    UD --> R2["set OWNER/GROUP/MODE"]
+    UD --> R3["create symlinks<br/>/dev/serial/by-id/..."]
+    UD --> R4["rename net interfaces<br/>(enx…, eth0 → end0)"]
+    UD --> DB["/run/udev/data database"]
+    UD -->|"re-broadcast (libudev monitor)"| L["Listeners: systemd, usb-manager,<br/>NetworkManager, UDisks"]
+  end
+```
+
+## Working principles
+
+1. A bus driver (USB, PCI, platform, …) registers a new `struct device` with `device_add()`.
+2. The driver model creates its directory in `/sys/devices/...`, and if the device has a device number, **devtmpfs** creates `/dev/NAME` immediately (so early boot works without udev).
+3. The kernel sends a **uevent** — a set of `KEY=value` strings — over a netlink socket.
+4. `systemd-udevd` receives it, reads attributes from sysfs, runs its **rules** (`/usr/lib/udev/rules.d`, overridden by `/etc/udev/rules.d`) in lexical order, and applies the result.
+5. If the device has a `MODALIAS` and no driver yet, the rules call `kmod load`, which matches it against `/lib/modules/$(uname -r)/modules.alias` and loads the right module. The driver then probes and may create *child* devices, generating more uevents.
+6. udev stores its view in its database and re-broadcasts the processed event to libudev listeners.
+
+### Example uevent for a USB interface
+
+```console
+$ udevadm monitor --kernel --property
+KERNEL[1234.567] add      /devices/platform/soc/38100000.usb/xhci-hcd.0.auto/usb1/1-1/1-1:1.0 (usb)
+ACTION=add
+DEVPATH=/devices/platform/soc/38100000.usb/xhci-hcd.0.auto/usb1/1-1/1-1:1.0
+SUBSYSTEM=usb
+DEVTYPE=usb_interface
+PRODUCT=bda/8153/3100
+INTERFACE=255/255/0
+MODALIAS=usb:v0BDAp8153d3100dc00dsc00dp00icFFiscFFip00in00
+```
+
+The `MODALIAS` encodes vendor (`v0BDA`), product (`p8153`), device class and interface class; the `r8152` driver declares a matching `MODULE_DEVICE_TABLE(usb, ...)`, so `modprobe` finds it.
+
+## Implementation: a simple rule
+
+```text title="/etc/udev/rules.d/99-my-sensor.rules"
+# Stable name + group access for a USB-serial sensor, identified by serial number
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", \
+  ATTRS{serial}=="A50285BI", SYMLINK+="sensor0", GROUP="dialout", MODE="0660"
+```
+
+- `==` matches, `=`/`+=` assign.
+- `ATTRS{}` searches the device **and its parents** in sysfs (the tty's parent USB device has `idVendor`).
+- Reload: `udevadm control --reload` then `udevadm trigger --subsystem-match=tty`.
+
+Rule syntax in depth: [udev Rules](/docs/linux-system-services/udev-rules).
+
+## Linux commands
+
+```bash
+udevadm monitor --kernel --udev --property      # watch events live (plug a device)
+udevadm info /dev/ttyUSB0                       # properties of a device
+udevadm info -a /dev/ttyUSB0 | less             # attribute walk up the parent chain (for writing rules)
+udevadm test /sys/class/tty/ttyUSB0             # dry-run rules, show which ones apply
+udevadm trigger --action=add --subsystem-match=usb
+udevadm settle                                  # wait until the event queue is empty
+ls -l /dev/serial/by-id/ /dev/disk/by-uuid/     # stable symlinks created by rules
+```
+
+## Embedded alternatives
+
+| Option | When |
+|---|---|
+| `systemd-udevd` | systemd-based images |
+| `eudev` | udev without systemd (some Gentoo/Buildroot setups) |
+| BusyBox `mdev` | Tiny systems; configured by `/etc/mdev.conf`; set as hotplug helper via `/proc/sys/kernel/hotplug` |
+| devtmpfs only | Fixed hardware, no hotplug policy needed |
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Rule ignored | File name not ending in `.rules`, matching on `ATTR` instead of `ATTRS` for parent attributes, or no reload/trigger |
+| Device node exists but wrong permissions | Rule ordering — a later rule overrides; use a higher number prefix |
+| Module not auto-loaded | Driver lacks `MODULE_DEVICE_TABLE`, or `depmod -a` not run after installing it |
+| Long-running script in `RUN+=` killed | udev kills long tasks; start a systemd service via `SYSTEMD_WANTS` instead |

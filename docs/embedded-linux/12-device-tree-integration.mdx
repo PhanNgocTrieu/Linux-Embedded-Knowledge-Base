@@ -1,0 +1,199 @@
+---
+title: Device Tree Integration
+description: Integrating device trees into an embedded product — creating a board DTS from SoC and EVK files, pinmux, enabling USB/Type-C and other peripherals, building and installing DTBs, overlays applied by U-Boot, and keeping vendor and upstream trees in sync.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Create a board DTS by including SoC .dtsi files and overriding nodes.
+  - Describe pin multiplexing, regulators and a dual-role USB port with Type-C.
+  - Build, validate and deploy DTBs and overlays.
+  - Manage DT changes across kernel and U-Boot.
+related:
+  - linux-device-driver/device-tree
+  - embedded-linux/board-bring-up
+  - usb-development/usb-role-switch
+  - usb-development/type-c
+  - usb-development/usb-drd
+references:
+  - Linux kernel documentation, "Devicetree" — https://docs.kernel.org/devicetree/index.html
+  - Linux kernel documentation, "Devicetree Overlay Notes" — https://docs.kernel.org/devicetree/overlay-notes.html
+  - U-Boot documentation, "Device Tree Overlays" — https://docs.u-boot.org/en/latest/usage/fdt_overlays.html
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 3 "Introducing Device Trees"
+---
+
+## Overview
+
+The DT syntax and driver APIs are covered in [Device Tree](/docs/linux-device-driver/device-tree). This page is about the **product workflow**: where your board file lives, how it is composed from SoC files, how to describe a typical embedded USB setup, and how DTBs reach the target.
+
+## File composition
+
+```mermaid
+flowchart TB
+  SOC["arch/arm64/boot/dts/freescale/imx8mp.dtsi<br/>SoC: every IP block, mostly disabled"] --> BOARD
+  PINS["imx8mp-pinfunc.h<br/>pin function macros"] --> BOARD
+  BIND["include/dt-bindings/...<br/>gpio, interrupt, clock IDs"] --> BOARD
+  BOARD["myboard.dts<br/>enable + configure blocks,<br/>add external chips"] --> DTC["dtc (via make dtbs)"]
+  DTC --> DTB["myboard.dtb"]
+  OVL["camera.dtso (overlay)"] --> DTBO["camera.dtbo"]
+  DTB --> UB["U-Boot loads DTB,<br/>applies overlays,<br/>fixes /chosen"]
+  DTBO --> UB
+  UB --> K["Kernel"]
+```
+
+## A board DTS
+
+```dts title="arch/arm64/boot/dts/freescale/imx8mp-myboard.dts (excerpt)"
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/usb/pd.h>
+#include "imx8mp.dtsi"
+
+/ {
+	model = "Example Head Unit";
+	compatible = "example,headunit", "fsl,imx8mp";
+
+	chosen {
+		stdout-path = &uart2;
+	};
+
+	reg_usb1_vbus: regulator-usb1-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb1_vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio1 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&i2c2 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_i2c2>;
+	status = "okay";
+
+	tcpc@50 {
+		compatible = "nxp,ptn5110", "tcpci";
+		reg = <0x50>;
+		interrupt-parent = <&gpio4>;
+		interrupts = <19 IRQ_TYPE_LEVEL_LOW>;
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			power-role = "dual";
+			data-role = "dual";
+			try-power-role = "sink";
+			source-pdos = <PDO_FIXED(5000, 900, PDO_FIXED_USB_COMM)>;
+			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)>;
+			op-sink-microwatt = <15000000>;
+
+			port {
+				typec_dr_sw: endpoint {
+					remote-endpoint = <&usb3_drd_sw>;
+				};
+			};
+		};
+	};
+};
+
+&usb3_phy0 {
+	vbus-supply = <&reg_usb1_vbus>;
+	status = "okay";
+};
+
+&usb3_0 {
+	status = "okay";
+};
+
+&usb_dwc3_0 {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	status = "okay";
+
+	port {
+		usb3_drd_sw: endpoint {
+			remote-endpoint = <&typec_dr_sw>;
+		};
+	};
+};
+
+&iomuxc {
+	pinctrl_i2c2: i2c2grp {
+		fsl,pins = <
+			MX8MP_IOMUXC_I2C2_SCL__I2C2_SCL		0x400001c2
+			MX8MP_IOMUXC_I2C2_SDA__I2C2_SDA		0x400001c2
+		>;
+	};
+};
+```
+
+Key points:
+- `&label { ... }` overrides nodes defined in the SoC `.dtsi`; mostly just setting `status = "okay"` and board-specific properties.
+- The **graph** (`port`/`endpoint` with `remote-endpoint`) connects the Type-C connector to the DWC3 controller so the TCPM framework can switch data role through the **USB role switch** — see [USB Role Switch](/docs/usb-development/usb-role-switch).
+- The exact node labels (`usb_dwc3_0`, `usb3_phy0`) and pad configuration values come from the SoC `.dtsi` and reference manual; always check them in your kernel version.
+
+## Building and validating
+
+```bash
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- freescale/imx8mp-myboard.dtb   # add to the directory's Makefile: dtb-$(CONFIG_ARCH_MXC) += imx8mp-myboard.dtb
+make ARCH=arm64 dtbs_check DT_SCHEMA_FILES=usb/                                  # schema validation
+dtc -I dtb -O dts arch/arm64/boot/dts/freescale/imx8mp-myboard.dtb | less          # decompile
+fdtdump myboard.dtb | head
+```
+
+On the target, the live tree is visible at `/proc/device-tree` (→ `/sys/firmware/devicetree/base`):
+
+```bash
+cat /proc/device-tree/model; echo
+ls /proc/device-tree/soc@0/
+dtc -I fs -O dts /sys/firmware/devicetree/base 2>/dev/null | grep -A5 usb-c-connector
+```
+
+## Overlays
+
+Overlays add or modify nodes for optional hardware (camera module, display variant) without separate DTBs per combination.
+
+```dts title="camera.dtso"
+/dts-v1/;
+/plugin/;
+
+&i2c3 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+	camera@3c {
+		compatible = "ovti,ov5640";
+		reg = <0x3c>;
+	};
+};
+```
+
+```text title="U-Boot applying an overlay"
+=> load mmc 2:1 ${fdt_addr_r} imx8mp-myboard.dtb
+=> fdt addr ${fdt_addr_r} ; fdt resize 8192
+=> load mmc 2:1 ${fdtoverlay_addr_r} camera.dtbo
+=> fdt apply ${fdtoverlay_addr_r}
+```
+
+Base DTBs must be compiled with symbols (`DTC_FLAGS += -@`, the kernel does this for files built with overlay support) so that `&label` references in overlays can be resolved. Kernel `.dtso` files build to `.dtbo` (since 6.2; earlier kernels used `.dts` for overlays too).
+
+## Workflow tips
+
+- Keep the board DTS in your kernel tree/layer, not as an out-of-tree blob; upstream it if possible.
+- Use the same DTB source for U-Boot (`OF_UPSTREAM`) and Linux to avoid divergence.
+- Separate SoC-variant and board-variant common parts into your own `.dtsi` files.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `Label or path usb_dwc3_0 not found` | Label differs in this kernel's SoC dtsi |
+| Overlay fails: `FDT_ERR_NOTFOUND` | Base DTB built without `-@` symbols |
+| Node in DT but no driver probe | `status` not okay, wrong `compatible`, driver not built, deferred supplier |
+| Pin works in U-Boot, not Linux | Linux pinctrl group missing; U-Boot set it up but Linux reprogrammed pads |

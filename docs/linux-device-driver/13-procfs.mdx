@@ -1,0 +1,129 @@
+---
+title: Procfs
+description: The /proc filesystem — process information and legacy kernel interfaces, why new drivers should not add /proc files, and how to create read-only seq_file entries when appropriate.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Know the main /proc files used for system and process diagnostics.
+  - Understand when procfs is (and is not) the right interface for a driver.
+  - Implement a /proc entry with seq_file and proc_ops correctly.
+related:
+  - linux-device-driver/sysfs
+  - linux-device-driver/debugfs
+  - linux-fundamentals/process-management
+  - linux-debugging/performance-analysis
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 4 "Using the /proc Filesystem", "The seq_file Interface"
+  - proc(5) manual page — https://man7.org/linux/man-pages/man5/proc.5.html
+  - Linux kernel documentation, "The seq_file Interface" — https://docs.kernel.org/filesystems/seq_file.html
+  - include/linux/proc_fs.h and fs/proc/ in the kernel source tree
+---
+
+## Overview
+
+**procfs** (`/proc`) was the original way for the kernel to export information: per-process directories (`/proc/PID/`) and a large collection of system files (`/proc/meminfo`, `/proc/interrupts`). It predates sysfs and debugfs. Today the rule is:
+
+- **Process information** → procfs (its primary purpose).
+- **Device attributes** → sysfs.
+- **Debug information** → debugfs.
+- **Tunable kernel parameters** → `/proc/sys` via sysctl (still procfs).
+
+New drivers should normally **not** add files to `/proc`. You will, however, read procfs constantly while debugging.
+
+## Useful /proc files
+
+| File | Content |
+|---|---|
+| `/proc/PID/status`, `maps`, `smaps_rollup`, `fd/`, `stack`, `sched`, `limits` | Per-process state |
+| `/proc/cmdline` | Kernel command line |
+| `/proc/meminfo`, `/proc/buddyinfo`, `/proc/slabinfo`, `/proc/vmstat` | Memory |
+| `/proc/interrupts`, `/proc/softirqs` | Interrupt statistics |
+| `/proc/devices` | Registered character and block majors |
+| `/proc/modules` | Loaded modules (source of `lsmod`) |
+| `/proc/iomem`, `/proc/ioports` | Physical address map, claimed regions |
+| `/proc/net/dev`, `/proc/net/softnet_stat` | Network statistics |
+| `/proc/sys/...` | sysctl tunables (`kernel/printk`, `vm/swappiness`, `net/ipv4/ip_forward`) |
+| `/proc/config.gz` | Kernel config (if `CONFIG_IKCONFIG_PROC`) |
+| `/proc/kallsyms` | Kernel symbols (addresses hidden unless permitted) |
+
+## Architecture
+
+```mermaid
+flowchart LR
+  U["cat /proc/demo_stats"] --> VFS["VFS"] --> PROC["procfs (fs/proc)<br/>proc_dir_entry"]
+  PROC --> OPS["proc_ops<br/>(proc_open → single_open)"]
+  OPS --> SEQ["seq_file core<br/>buffers, handles partial reads,<br/>offsets, overflow → retry"]
+  SEQ --> SHOW["driver show(m, v):<br/>seq_printf(...)"]
+```
+
+**seq_file** solves the hard part of read-only text files: output larger than one page, partial reads and `lseek`. The driver only implements a `show()` callback (or `start/next/stop/show` iterators for long lists).
+
+## Implementation
+
+```c title="demo_proc.c"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+
+static atomic_t events = ATOMIC_INIT(0);
+
+static int demo_stats_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "events: %d\n", atomic_read(&events));
+	seq_puts(m, "state: running\n");
+	return 0;
+}
+
+static struct proc_dir_entry *entry;
+
+static int __init demo_proc_init(void)
+{
+	/* proc_create_single() wraps single_open + seq_file for a one-shot show() */
+	entry = proc_create_single("demo_stats", 0444, NULL, demo_stats_show);
+	return entry ? 0 : -ENOMEM;
+}
+
+static void __exit demo_proc_exit(void)
+{
+	proc_remove(entry);
+}
+
+module_init(demo_proc_init);
+module_exit(demo_proc_exit);
+MODULE_LICENSE("GPL");
+```
+
+<Callout type="version">
+Since Linux 5.6 procfs files use `struct proc_ops` (with `proc_open`, `proc_read`, `proc_lseek`, `proc_release`) instead of `struct file_operations`. Old examples passing `file_operations` to `proc_create()` no longer compile.
+</Callout>
+
+For a writable entry with custom handlers:
+```c
+static const struct proc_ops demo_ops = {
+	.proc_open    = demo_open,          /* typically single_open(file, show, data) */
+	.proc_read    = seq_read,
+	.proc_write   = demo_write,
+	.proc_lseek   = seq_lseek,
+	.proc_release = single_release,
+};
+proc_create("demo_ctl", 0644, NULL, &demo_ops);
+```
+
+## Testing
+
+```bash
+sudo insmod demo_proc.ko && cat /proc/demo_stats
+sysctl -a 2>/dev/null | grep printk           # sysctl view of /proc/sys
+echo 8 | sudo tee /proc/sys/kernel/printk      # console loglevel
+cat /proc/self/status | head
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Old driver fails to build with `proc_create` | Needs `proc_ops` (5.6+) |
+| Output truncated or duplicated | Hand-written `read` handler without seq_file |
+| Reviewer rejects new /proc file | Use sysfs/debugfs instead |

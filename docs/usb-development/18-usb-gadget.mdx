@@ -1,0 +1,186 @@
+---
+title: USB Gadget
+description: The Linux USB gadget framework — UDC drivers, the gadget API, the composite framework, configfs-based gadget composition step by step, FunctionFS for user-space functions, legacy gadget modules, binding to a UDC, and gadget debugging.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe the layers of the gadget framework and their responsibilities.
+  - Build a composite gadget with configfs, including strings, configurations, functions and OS descriptors.
+  - Bind and unbind gadgets to UDCs and handle role changes.
+  - Implement a user-space function with FunctionFS and debug gadget problems.
+related:
+  - usb-development/usb-device
+  - usb-development/usb-function-driver
+  - usb-development/usb-ncm
+  - usb-development/usb-drd
+  - usb-development/usb-manager-architecture
+references:
+  - Linux kernel documentation, "USB Gadget API for Linux" — https://docs.kernel.org/driver-api/usb/gadget.html
+  - Linux kernel documentation, "Linux USB gadget configured through configfs" — https://docs.kernel.org/usb/gadget_configfs.html
+  - Linux kernel documentation, "Linux USB gadget testing" — https://docs.kernel.org/usb/gadget-testing.html
+  - Linux kernel documentation, "FunctionFS" — https://docs.kernel.org/usb/functionfs.html
+  - libusbgx — https://github.com/linux-usb-gadgets/libusbgx
+---
+
+## Overview
+
+The **gadget framework** (`drivers/usb/gadget/`) lets Linux act as a USB device. It separates hardware (UDC drivers) from functions (network, serial, storage), and lets user space **compose** a device from functions at runtime through **configfs**. Android phones, automotive head units, single-board computers in "USB OTG mode", and BMCs all use it.
+
+## Layers
+
+```mermaid
+flowchart TB
+  subgraph User["User space"]
+    US1["USB manager / script<br/>(writes configfs)"]
+    US2["FunctionFS daemons<br/>(adbd, MTP, custom protocol)"]
+    US3["Users of function outputs<br/>(usb0 netdev, /dev/ttyGS0, /dev/hidg0)"]
+  end
+  subgraph Kernel["Kernel"]
+    CFS["configfs: /sys/kernel/config/usb_gadget"]
+    COMP["Composite framework (libcomposite)<br/>device/config descriptors, EP0 standard requests,<br/>strings, OS descriptors"]
+    FUNCS["Function drivers (usb_f_*.ko)<br/>ncm, ecm, rndis, acm, mass_storage, hid, fs, uac2, uvc, midi"]
+    GAPI["Gadget API: usb_gadget, usb_gadget_ops, usb_ep, usb_request"]
+    UDC["UDC core (udc/core.c) + UDC driver<br/>dwc3, dwc2, chipidea, cdns3, musb, renesas_usb3"]
+  end
+  US1 --> CFS --> COMP
+  US2 --> FUNCS
+  FUNCS --> US3
+  COMP --> FUNCS --> GAPI --> UDC
+  UDC --> HW["Device controller + PHY → cable → host"]
+```
+
+| Concept | Description |
+|---|---|
+| **UDC** | USB Device Controller and its driver; one gadget can be bound to one UDC at a time (`/sys/class/udc/`) |
+| **Gadget driver** | Whatever binds to a UDC — normally the composite framework (configfs or a legacy module) |
+| **Function** | A reusable piece (`struct usb_function`) providing interfaces, endpoints, descriptors and behavior |
+| **Function instance** | A configured copy of a function (`functions/ncm.usb0`) |
+| **Configuration** | Set of function instances linked into `configs/c.N` |
+
+## Building a gadget with configfs
+
+```bash title="Composite gadget: NCM + ACM, with Microsoft OS descriptors"
+#!/bin/sh
+set -e
+modprobe libcomposite
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+G=/sys/kernel/config/usb_gadget/headunit
+mkdir -p $G && cd $G
+
+# Device descriptor
+echo 0x1d6b > idVendor          # replace with your own VID/PID in products
+echo 0x0104 > idProduct
+echo 0x0100 > bcdDevice
+echo 0x0200 > bcdUSB
+echo 0xEF > bDeviceClass        # Miscellaneous / IAD composite
+echo 0x02 > bDeviceSubClass
+echo 0x01 > bDeviceProtocol
+
+mkdir -p strings/0x409
+echo "0123456789" > strings/0x409/serialnumber
+echo "Example"    > strings/0x409/manufacturer
+echo "Head Unit"  > strings/0x409/product
+
+# Configuration
+mkdir -p configs/c.1/strings/0x409
+echo "NCM+ACM" > configs/c.1/strings/0x409/configuration
+echo 250 > configs/c.1/MaxPower
+
+# Functions
+mkdir -p functions/ncm.usb0 functions/acm.gs0
+echo "02:22:82:ff:ff:20" > functions/ncm.usb0/dev_addr     # board-side MAC (optional)
+echo "02:22:82:ff:ff:21" > functions/ncm.usb0/host_addr    # host-side MAC (optional)
+
+# Microsoft OS descriptors so Windows binds its NCM driver automatically (Win10 2004+ has UsbNcm)
+echo 1 > os_desc/use
+echo 0xcd > os_desc/b_vendor_code
+echo MSFT100 > os_desc/qw_sign
+echo WINNCM > functions/ncm.usb0/os_desc/interface.ncm/compatible_id
+ln -s configs/c.1 os_desc/
+
+ln -s functions/ncm.usb0 configs/c.1/
+ln -s functions/acm.gs0  configs/c.1/
+
+# Bind to a UDC (enables pull-up → host sees the device)
+ls /sys/class/udc | head -n1 > UDC
+```
+
+```bash title="Teardown (reverse order)"
+cd /sys/kernel/config/usb_gadget/headunit
+echo "" > UDC
+rm configs/c.1/ncm.usb0 configs/c.1/acm.gs0 os_desc/c.1
+rmdir configs/c.1/strings/0x409 configs/c.1 functions/ncm.usb0 functions/acm.gs0 strings/0x409
+cd .. && rmdir headunit
+```
+
+<Callout type="tip">
+Use **libusbgx** (C library + `gadget-import`/`gadget-export` tools and schemes) or **gt** to manage gadgets declaratively instead of fragile shell scripts. systemd units can run the setup when the UDC appears.
+</Callout>
+
+## Binding lifecycle
+
+```mermaid
+sequenceDiagram
+  participant U as User space
+  participant C as configfs/composite
+  participant F as Functions
+  participant D as UDC driver
+  participant H as Host
+  U->>C: write UDC name to UDC
+  C->>F: bind(): allocate interface IDs, usb_ep_autoconfig endpoints, set descriptors
+  C->>D: usb_gadget_probe_driver → udc_start
+  D->>H: pull-up D+ (soft connect) when VBUS present
+  H->>D: reset, enumeration (SETUP packets)
+  D->>C: setup() callback for EP0 requests
+  C-->>H: descriptors, then SET_CONFIGURATION calls set_alt of each function
+  Note over F: function active: usb0 up, ttyGS0 usable
+  U->>C: write empty string to UDC
+  C->>D: udc_stop, pull-up off (host sees disconnect)
+  C->>F: unbind()
+```
+
+Writing to `UDC` fails with `EBUSY` if the UDC is already used, and with `ENODEV` if the UDC does not exist (e.g. controller currently in **host** role). In dual-role systems the UDC appears/disappears or the controller switches roles underneath — see [USB Role Switch](/docs/usb-development/usb-role-switch). A USB manager handles these transitions — see [USB Manager Architecture](/docs/usb-development/usb-manager-architecture).
+
+## FunctionFS: functions in user space
+
+FunctionFS lets a user-space program implement a function's descriptors and endpoint I/O. adbd and MTP responders use it.
+
+```bash
+mkdir functions/ffs.vendor && ln -s functions/ffs.vendor configs/c.1/
+mkdir -p /dev/usb-ffs/vendor
+mount -t functionfs vendor /dev/usb-ffs/vendor
+# The daemon writes descriptors + strings to /dev/usb-ffs/vendor/ep0,
+# then opens ep1, ep2 ... for bulk I/O. Only after that can the gadget be bound to the UDC.
+```
+
+## Legacy gadget modules
+
+Before configfs, fixed-function modules existed: `g_ether`, `g_serial`, `g_mass_storage`, `g_hid`, `g_multi`, `g_zero` (test). They remain useful for quick tests:
+
+```bash
+modprobe g_ether          # one-line network gadget (ECM/RNDIS)
+modprobe g_zero           # source/sink loopback for testing with host-side usbtest
+```
+
+## Inspecting gadget state
+
+```bash
+cat /sys/class/udc/*/state                 # configured / not attached / suspended ...
+cat /sys/class/udc/*/current_speed         # high-speed, super-speed
+cat /sys/class/udc/*/function              # bound gadget name
+cat /sys/kernel/config/usb_gadget/*/UDC
+ls /sys/kernel/debug/usb/                  # dwc3 debugfs: link_state, mode, ep*/ (TRB rings)
+echo 1 > /sys/kernel/tracing/events/gadget/enable   # gadget core trace events
+echo 1 > /sys/kernel/tracing/events/dwc3/enable     # controller-level trace events
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `echo ... > UDC` → `No such device` | Wrong name or controller in host role / gadget support not built |
+| `Device or resource busy` | Another gadget bound to that UDC |
+| Host sees nothing after binding | No VBUS detected, pull-up not enabled (role switch says host/none), cable |
+| `usb_ep_autoconfig` failure → bind error | Not enough endpoints for all functions on this UDC |
+| Windows shows unknown device | Missing IAD/OS descriptors or unsupported class combination |

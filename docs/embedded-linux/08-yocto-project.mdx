@@ -1,0 +1,174 @@
+---
+title: Yocto Project
+description: Building custom Linux distributions with the Yocto Project and OpenEmbedded — BitBake, layers, recipes, bbappends, machines, distros and images, the task pipeline, devtool workflow, SDK generation and license compliance.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain the roles of Poky, OpenEmbedded-Core, BitBake and layers.
+  - Build an image for a machine and add packages to it.
+  - Write a recipe and a bbappend; customize the kernel with config fragments and patches.
+  - Use devtool for iterative development and generate an SDK for application developers.
+related:
+  - embedded-linux/buildroot
+  - embedded-linux/toolchain
+  - embedded-linux/kernel-configuration
+  - embedded-linux/firmware-update
+references:
+  - Yocto Project documentation — https://docs.yoctoproject.org/
+  - Yocto Project Reference Manual, "Variables Glossary" — https://docs.yoctoproject.org/ref-manual/variables.html
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — Ch. 6–7 (Buildroot & Yocto)
+  - Bootlin, "Yocto Project and OpenEmbedded development" training — https://bootlin.com/training/yocto/
+---
+
+## Overview
+
+The **Yocto Project** is an umbrella project providing tools and metadata to build **your own Linux distribution**. Unlike Buildroot, it produces binary packages (rpm/ipk/deb), supports multiple images and machines from one configuration, generates SDKs, and tracks licenses — at the cost of complexity and build time. Most SoC vendors (NXP, TI, Renesas, Qualcomm, ST) ship their BSPs as Yocto layers, and automotive platforms (AGL) are built with it.
+
+Releases are named and appear every six months; LTS releases are supported for 4 years: **Kirkstone 4.0** (2022), **Scarthgap 5.0** (2024), and **Wrynose** (the 2026 LTS).
+
+<Callout type="verify">
+Check the current release table at https://wiki.yoctoproject.org/wiki/Releases before starting a product, and pick an LTS release whose kernel version suits your BSP.
+</Callout>
+
+## Components
+
+| Component | Role |
+|---|---|
+| **BitBake** | Task executor/scheduler (like make, for metadata) |
+| **OpenEmbedded-Core (oe-core)** | Core recipes and classes (`meta/`) |
+| **Poky** | Reference distribution = BitBake + oe-core + meta-poky + meta-yocto-bsp |
+| **Layers** (`meta-*`) | Collections of recipes/configuration: BSP layers (`meta-freescale`), software layers (`meta-openembedded`, `meta-qt6`), your product layer |
+| **Recipe** (`.bb`) | How to build one piece of software |
+| **bbappend** | Modify a recipe from another layer without editing it |
+| **MACHINE** | Hardware target (`conf/machine/*.conf`) |
+| **DISTRO** | Policy: init system, libc, features (`conf/distro/*.conf`) |
+| **Image** | A recipe producing a rootfs (`core-image-minimal`, your `product-image.bb`) |
+
+## Build flow
+
+```mermaid
+flowchart LR
+  L["Layers<br/>(bblayers.conf)"] --> BB["BitBake parses<br/>recipes & classes"]
+  C["local.conf<br/>MACHINE, DISTRO"] --> BB
+  BB --> T["Per recipe tasks:<br/>do_fetch → do_unpack → do_patch →<br/>do_configure → do_compile → do_install"]
+  T --> P["do_package → .rpm/.ipk"]
+  P --> R["do_rootfs (image recipe)<br/>install packages"]
+  R --> I["do_image_* → .wic / .ext4 / .tar"]
+  T -.->|"shared state cache (sstate)"| T
+```
+
+The **sstate cache** stores task outputs keyed by a hash of their inputs; unchanged recipes are restored instead of rebuilt, making subsequent builds fast.
+
+## First build
+
+```bash
+git clone -b scarthgap https://git.yoctoproject.org/poky && cd poky
+source oe-init-build-env build          # creates build/conf/{local,bblayers}.conf
+# in conf/local.conf: MACHINE ?= "qemuarm64"
+bitbake core-image-minimal              # hours on first build
+runqemu qemuarm64 nographic
+```
+
+For a real board, add the BSP layer (`bitbake-layers add-layer ../meta-freescale`) and set `MACHINE = "imx8mp-lpddr4-evk"`. Many vendors use `repo` manifests or `kas` YAML files to pin all layers to exact revisions — strongly recommended for reproducibility.
+
+## Your product layer
+
+```bash
+bitbake-layers create-layer ../meta-myproduct
+bitbake-layers add-layer ../meta-myproduct
+```
+
+```text title="meta-myproduct/recipes-core/images/product-image.bb"
+SUMMARY = "Head unit product image"
+LICENSE = "MIT"
+inherit core-image
+
+IMAGE_FEATURES += "ssh-server-dropbear"
+IMAGE_INSTALL:append = " usb-manager usbutils libusbgx-config"
+```
+
+## Writing a recipe
+
+```text title="meta-myproduct/recipes-connectivity/usb-manager/usb-manager_1.2.0.bb"
+SUMMARY = "USB role and gadget manager daemon"
+LICENSE = "MIT"
+LIC_FILES_CHKSUM = "file://LICENSE;md5=<md5 of the license file>"
+
+SRC_URI = "git://github.com/example/usb-manager.git;protocol=https;branch=main \
+           file://usb-manager.service"
+SRCREV = "<commit hash>"
+S = "${WORKDIR}/git"
+
+DEPENDS = "systemd libusb1"
+inherit meson pkgconfig systemd
+
+SYSTEMD_SERVICE:${PN} = "usb-manager.service"
+
+do_install:append() {
+    install -Dm 0644 ${WORKDIR}/usb-manager.service ${D}${systemd_system_unitdir}/usb-manager.service
+}
+```
+
+<Callout type="version">
+Variable override syntax uses `:` since Honister (3.4): `IMAGE_INSTALL:append`, `RDEPENDS:${PN}`. Older layers use `_append` and `_${PN}` and are not parsed by current releases. In Styhead (5.1)+ the default `S`/`WORKDIR` layout for fetched files changed (`UNPACKDIR`); check the migration guide of your release.
+</Callout>
+
+## Customizing the kernel with a bbappend
+
+```text title="meta-myproduct/recipes-kernel/linux/linux-imx_%.bbappend"
+FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
+SRC_URI += "file://usb-dualrole.cfg \
+            file://0001-arm64-dts-myboard-add-typec-controller.patch"
+```
+
+```text title="files/usb-dualrole.cfg (config fragment)"
+CONFIG_USB_DWC3_DUAL_ROLE=y
+CONFIG_TYPEC=y
+CONFIG_TYPEC_TCPM=y
+CONFIG_USB_ROLE_SWITCH=y
+CONFIG_USB_CONFIGFS_NCM=y
+```
+
+Config fragments work with recipes inheriting `kernel-yocto`; vendor kernel recipes may instead use a full `defconfig` — check the BSP's documentation.
+
+## devtool workflow
+
+```bash
+devtool modify linux-imx                 # check out kernel source into workspace/
+# edit, then:
+devtool build linux-imx
+devtool deploy-target linux-imx root@192.168.1.50    # (for apps; kernels usually reflash)
+devtool finish linux-imx ../meta-myproduct           # turn your commits into patches + bbappend
+devtool add https://github.com/example/tool.git      # create a new recipe automatically
+```
+
+## SDK for application developers
+
+```bash
+bitbake product-image -c populate_sdk
+./tmp/deploy/sdk/poky-glibc-x86_64-product-image-cortexa53-...-toolchain-5.0.sh
+source /opt/poky/5.0/environment-setup-cortexa53-poky-linux
+$CC hello.c -o hello                     # cross compiler with correct sysroot and flags
+```
+
+## Useful commands
+
+```bash
+bitbake -e usb-manager | grep ^S=           # expanded variable values
+bitbake -c listtasks usb-manager
+bitbake -c cleansstate usb-manager && bitbake usb-manager
+bitbake-layers show-layers; bitbake-layers show-appends
+oe-pkgdata-util find-path /usr/bin/lsusb    # which package ships a file
+```
+
+License manifests are written to `tmp/deploy/licenses/<image>/license.manifest`; `INCOMPATIBLE_LICENSE = "GPL-3.0* LGPL-3.0*"` enforces license policies.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `Nothing PROVIDES 'xyz'` | Layer providing it not in `bblayers.conf`, or name typo |
+| `LIC_FILES_CHKSUM` mismatch | License file changed upstream — re-verify, update md5 |
+| `do_fetch` fails | Network/proxy, moved upstream; use `PREMIRRORS`/own mirror |
+| Builds take forever, disk full | Share `DL_DIR` and `SSTATE_DIR` between builds; `INHERIT += "rm_work"` |

@@ -1,0 +1,428 @@
+---
+title: USB Manager Architecture
+description: Designing a user-space USB manager for embedded and automotive Linux products — its place between applications and the Linux USB subsystem, responsibilities, event sources, role and gadget state machines, policy, D-Bus API, systemd integration, security, error recovery, and a reference implementation skeleton with sd-device and sd-bus.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Place a USB manager in the full stack from application to hardware and define its boundaries.
+  - Design the event model, role/gadget state machines and policy engine.
+  - Expose a stable D-Bus API and integrate with systemd and udev.
+  - Implement robust error handling, security policy and observability.
+related:
+  - usb-development/usb-role-switch
+  - usb-development/type-c
+  - usb-development/usb-gadget
+  - usb-development/usb-drd
+  - usb-development/usb-ncm
+  - linux-system-services/d-bus-service
+  - linux-system-services/udev-rules
+references:
+  - Linux kernel documentation, "Linux USB gadget configured through configfs" — https://docs.kernel.org/usb/gadget_configfs.html
+  - Linux kernel documentation, "USB Type-C connector class" — https://docs.kernel.org/driver-api/usb/typec.html
+  - sd-device(3), sd-bus(3) and sd-event(3) manual pages (systemd) — https://www.freedesktop.org/software/systemd/man/latest/
+  - D-Bus Specification — https://dbus.freedesktop.org/doc/dbus-specification.html
+  - libusbgx — https://github.com/linux-usb-gadgets/libusbgx
+  - USBGuard documentation — https://usbguard.github.io/
+---
+
+## Overview
+
+The Linux kernel provides **mechanisms** for USB: host and gadget stacks, role switches, Type-C ports, configfs. It deliberately does not decide **policy**: *Which role should this port take when a phone is connected? Which gadget functions should be exposed? Which devices are allowed? What does the HMI show?* In products — automotive head units, infotainment systems, industrial HMIs, docking stations — a user-space **USB manager** daemon owns these decisions.
+
+A USB manager is an **architectural component**, not one specific open-source project. Android's framework (`UsbService`, `UsbDeviceManager`, `UsbPortManager`) is one well-known realization; automotive Linux platforms typically implement their own service with similar responsibilities. This page describes a vendor-neutral design built only on upstream kernel interfaces.
+
+## The USB stack, end to end
+
+```mermaid
+flowchart TB
+  APP["Applications<br/>HMI, media player, phone projection,<br/>diagnostics, software update"]
+  UM["USB Manager (user-space daemon)<br/>policy · state machines · D-Bus API ·<br/>gadget composition · device classification"]
+  subgraph KERNEL["Linux USB Subsystem (kernel)"]
+    direction TB
+    IF["Kernel interfaces<br/>sysfs (typec, usb_role, udc, usb devices) · configfs (usb_gadget) ·<br/>uevents (netlink) · usbfs · FunctionFS"]
+    CORE["USB core / gadget core / Type-C class / role switch class"]
+    CLS["Class drivers & gadget functions<br/>cdc_ncm, usb-storage, usbhid, snd-usb-audio ·<br/>f_ncm, f_fs, f_acm, f_mass_storage"]
+    HCD["Host controller drivers (xhci-hcd) ·<br/>UDC drivers (dwc3 gadget) · DRD (dwc3 drd)"]
+    PHYD["PHY drivers (generic PHY) · TCPM/UCSI"]
+  end
+  HW["Hardware<br/>DRD controller · USB 2/3 PHYs · Type-C port controller ·<br/>VBUS switch · connector"]
+  APP <-->|"D-Bus methods, properties, signals"| UM
+  UM <-->|"read/write attributes, uevents"| IF
+  IF --- CORE
+  CORE --> CLS
+  CLS --> HCD
+  HCD --> PHYD
+  PHYD --> HW
+```
+
+Read top-down, this is the relationship **Application → USB Manager → Linux USB Subsystem → Class Driver → Host Controller (or UDC) → PHY → Hardware**:
+
+| Layer | Owns | Must not do |
+|---|---|---|
+| Application | User-facing features (show "phone connected", start projection) | Touch sysfs/configfs directly |
+| USB Manager | Policy, orchestration, state, API | Implement protocols already in the kernel |
+| Linux USB subsystem | Mechanisms, enumeration, role switching, gadget framework | Product policy |
+| Class driver / function | Translate USB to kernel subsystems (netdev, block, input) | Decide roles |
+| Host controller / UDC | Scheduling transfers / endpoint handling | — |
+| PHY / Type-C controller | Signaling, CC detection, PD | — |
+| Hardware | Electrical interface | — |
+
+## Responsibilities
+
+| Area | Responsibilities |
+|---|---|
+| **Port & role management** | Track Type-C ports and partners; decide data role (host/device) per policy; request DR_Swap/PR_Swap; handle fixed-role ports |
+| **Gadget management** | Compose gadgets (NCM, ACM, FunctionFS, mass storage) in configfs; bind/unbind UDC on role changes; manage FunctionFS daemons |
+| **Host device management** | Classify attached devices (phone, storage, HID, audio, hub); enforce allow/deny policy; notify consumers (media indexer, updater) |
+| **Network setup for USB links** | Configure `usb0`/`enx*` interfaces (addresses, routes) or delegate to systemd-networkd |
+| **API** | D-Bus interface for applications: state, events, commands |
+| **Power** | Charging policy, VBUS control (through Type-C/power-supply), suspend/resume coordination |
+| **Diagnostics** | Logs (journal), counters, error states, debug dumps |
+
+## Event sources
+
+```mermaid
+flowchart LR
+  subgraph Kernel
+    U1["uevents: usb (add/remove devices, interfaces)"]
+    U2["uevents: typec (port, partner, cable, data_role)"]
+    U3["uevents: usb_role (role change)"]
+    U4["uevents: udc (UDC add/remove, state)"]
+    U5["uevents: net (usb0 / enx* up/down)"]
+    U6["uevents: power_supply (charger type, current)"]
+  end
+  subgraph UM["USB Manager"]
+    MON["sd-device monitor<br/>(udev-processed events)"]
+    Q["Event queue<br/>(serialized)"]
+    SM["State machines"]
+  end
+  U1 & U2 & U3 & U4 & U5 & U6 --> MON --> Q --> SM
+  T["Timers (enumeration timeout,<br/>debounce)"] --> Q
+  DB["D-Bus requests from apps"] --> Q
+```
+
+Design rule: **serialize all events through one queue** handled by one state machine per port. Kernel events can arrive in surprising orders (role change before partner add, UDC removal during gadget bind); a serialized design makes them tractable.
+
+## Port state machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> Detached
+  Detached --> Attaching: typec partner add / VBUS / ID
+  Attaching --> HostActive: role = host, devices enumerate
+  Attaching --> DeviceActive: role = device, gadget bound, UDC configured
+  HostActive --> Swapping: policy wants device role (DR_Swap)
+  DeviceActive --> Swapping: policy wants host role
+  Swapping --> HostActive: swap done, role host
+  Swapping --> DeviceActive: swap done, role device
+  Swapping --> Error: timeout / rejected
+  HostActive --> Detached: partner removed
+  DeviceActive --> Detached: partner removed / VBUS lost
+  Error --> Detached: recovery (reset port, default role)
+```
+
+Each state has entry/exit actions, e.g. entering `DeviceActive` binds the gadget and starts the projection network; leaving it unbinds the gadget and stops dependent services **before** the controller drops the UDC.
+
+## Policy engine
+
+Keep policy declarative and data-driven so product variants differ only in configuration:
+
+```yaml title="/etc/usb-manager/policy.yaml (example format of your own design)"
+ports:
+  port0:                       # /sys/class/typec/port0
+    default_role: device
+    allow_role_swap: true
+    gadget: projection         # gadget profile below
+  rear-usb-a:                  # fixed host port, matched by sysfs path
+    path: platform/32f10108.usb/38200000.usb/xhci-hcd.1.auto/usb1/1-1
+    role: host
+gadgets:
+  projection:
+    vid: "0x1d6b"              # use your own assigned VID/PID in products
+    pid: "0x0104"
+    functions: [ncm, ffs.vendor]
+  service:
+    functions: [acm, ncm]
+devices:
+  deny_classes: [0xE0]         # e.g. block wireless controllers on the rear port
+  storage: { mount: ro, consumers: [media-indexer, updater] }
+```
+
+Policy decisions examples:
+- Phone attached on port0 with PD and data role swap capability → swap so phone is host, head unit is device (projection over NCM).
+- USB stick on rear port → allow, notify media indexer; if it contains a signed update bundle → notify updater.
+- Unknown HID on an automotive port → deny (attack surface).
+
+## D-Bus API
+
+```xml title="com.example.UsbManager1.xml (introspection)"
+<node>
+  <interface name="com.example.UsbManager1">
+    <method name="GetPorts">
+      <arg name="ports" type="a(ssss)" direction="out"/>  <!-- id, role, partner, state -->
+    </method>
+    <method name="SetRole">
+      <arg name="port" type="s" direction="in"/>
+      <arg name="role" type="s" direction="in"/>         <!-- host | device -->
+    </method>
+    <method name="SetGadgetProfile">
+      <arg name="port" type="s" direction="in"/>
+      <arg name="profile" type="s" direction="in"/>
+    </method>
+    <signal name="PortChanged">
+      <arg name="port" type="s"/>
+      <arg name="state" type="s"/>
+    </signal>
+    <signal name="DeviceAttached">
+      <arg name="port" type="s"/>
+      <arg name="device" type="a{sv}"/>                   <!-- vid, pid, class, serial, syspath -->
+    </signal>
+    <property name="Version" type="s" access="read"/>
+  </interface>
+</node>
+```
+
+Guidelines: version the interface name (`...UsbManager1`), keep methods asynchronous-friendly (return quickly, report completion via signals), restrict privileged methods with D-Bus policy or polkit — see [D-Bus Service](/docs/linux-system-services/d-bus-service).
+
+## Reference implementation skeleton
+
+```c title="usb-manager.c — event loop with sd-event, sd-device and sd-bus (condensed)"
+#include <errno.h>
+#include <systemd/sd-bus.h>
+#include <systemd/sd-device.h>
+#include <systemd/sd-event.h>
+#include <stdio.h>
+#include <string.h>
+
+struct manager {
+	sd_event *event;
+	sd_bus *bus;
+	sd_device_monitor *monitor;
+	char role[16];
+};
+
+static int write_attr(const char *path, const char *val)
+{
+	FILE *f = fopen(path, "we");
+	int r;
+
+	if (!f)
+		return -1;
+	r = fputs(val, f) < 0 ? -1 : 0;
+	return fclose(f) || r ? -1 : 0;
+}
+
+static void emit_port_changed(struct manager *m, const char *port, const char *state)
+{
+	sd_bus_emit_signal(m->bus, "/com/example/UsbManager1", "com.example.UsbManager1",
+			   "PortChanged", "ss", port, state);
+}
+
+static int on_uevent(sd_device_monitor *mon, sd_device *dev, void *userdata)
+{
+	struct manager *m = userdata;
+	const char *subsystem = NULL, *sysname = NULL;
+	sd_device_action_t action;
+
+	sd_device_get_subsystem(dev, &subsystem);
+	sd_device_get_sysname(dev, &sysname);
+	if (sd_device_get_action(dev, &action) < 0)
+		return 0;
+
+	if (subsystem && strcmp(subsystem, "usb_role") == 0 && action == SD_DEVICE_CHANGE) {
+		const char *role = NULL;
+
+		if (sd_device_get_sysattr_value(dev, "role", &role) >= 0 && role) {
+			snprintf(m->role, sizeof(m->role), "%s", role);
+			/* state machine: device role → bind gadget; host role → unbind */
+			if (strcmp(role, "device") == 0)
+				write_attr("/sys/kernel/config/usb_gadget/projection/UDC", "38100000.usb");
+			emit_port_changed(m, "port0", role);
+		}
+	} else if (subsystem && strcmp(subsystem, "typec") == 0) {
+		/* port0-partner add/remove, data_role changes → feed port state machine */
+		emit_port_changed(m, sysname ? sysname : "?", action == SD_DEVICE_REMOVE ? "detached" : "changed");
+	}
+	return 0;
+}
+
+static int method_set_role(sd_bus_message *msg, void *userdata, sd_bus_error *err)
+{
+	const char *port, *role;
+	char path[128];
+	int r = sd_bus_message_read(msg, "ss", &port, &role);
+
+	if (r < 0)
+		return r;
+	if (strcmp(role, "host") && strcmp(role, "device"))
+		return sd_bus_error_set(err, SD_BUS_ERROR_INVALID_ARGS, "role must be host or device");
+	snprintf(path, sizeof(path), "/sys/class/typec/%s/data_role", port);
+	if (write_attr(path, role) < 0)                    /* triggers PD DR_Swap */
+		return sd_bus_error_set_errno(err, -EIO);
+	return sd_bus_reply_method_return(msg, "");
+}
+
+static int prop_version(sd_bus *bus, const char *path, const char *iface, const char *prop,
+			sd_bus_message *reply, void *userdata, sd_bus_error *err)
+{
+	return sd_bus_message_append(reply, "s", "1.0");
+}
+
+static const sd_bus_vtable manager_vtable[] = {
+	SD_BUS_VTABLE_START(0),
+	SD_BUS_METHOD("SetRole", "ss", "", method_set_role, 0),
+	SD_BUS_SIGNAL("PortChanged", "ss", 0),
+	SD_BUS_PROPERTY("Version", "s", prop_version, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+	SD_BUS_VTABLE_END
+};
+
+int main(void)
+{
+	struct manager m = { .role = "none" };
+	int r;
+
+	sd_event_default(&m.event);
+
+	r = sd_bus_open_system(&m.bus);
+	if (r < 0)
+		return 1;
+	sd_bus_add_object_vtable(m.bus, NULL, "/com/example/UsbManager1",
+				 "com.example.UsbManager1", manager_vtable, &m);
+	sd_bus_request_name(m.bus, "com.example.UsbManager1", 0);
+	sd_bus_attach_event(m.bus, m.event, SD_EVENT_PRIORITY_NORMAL);
+
+	sd_device_monitor_new(&m.monitor);
+	sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "usb_role", NULL);
+	sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "typec", NULL);
+	sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "udc", NULL);
+	sd_device_monitor_filter_add_match_subsystem_devtype(m.monitor, "usb", "usb_device");
+	sd_device_monitor_attach_event(m.monitor, m.event);
+	sd_device_monitor_start(m.monitor, on_uevent, &m);
+
+	/* In a real daemon, also enumerate current state at start-up (sd_device_enumerator),
+	 * because events that happened before start are not replayed. */
+	r = sd_event_loop(m.event);
+
+	sd_device_monitor_unref(m.monitor);
+	sd_bus_unref(m.bus);
+	sd_event_unref(m.event);
+	return r < 0 ? 1 : 0;
+}
+```
+
+```bash
+gcc usb-manager.c -o usb-manager $(pkg-config --cflags --libs libsystemd)
+```
+
+<Callout type="note">
+The skeleton writes configfs and sysfs directly to stay self-contained. A production daemon uses libusbgx for gadget composition, error-checks every call, performs the **initial enumeration** of existing devices at start-up, and moves blocking work (writing `UDC`, which can take time) off the main loop or into a well-bounded step of the state machine.
+</Callout>
+
+## systemd integration
+
+```ini title="/etc/systemd/system/usb-manager.service"
+[Unit]
+Description=USB policy and role manager
+After=systemd-udevd.service dbus.service
+Wants=systemd-udevd.service
+# Gadget configfs needs the module; the UDC may appear later (handled by events)
+After=sys-kernel-config.mount
+
+[Service]
+Type=dbus
+BusName=com.example.UsbManager1
+ExecStartPre=/sbin/modprobe libcomposite
+ExecStart=/usr/bin/usb-manager
+Restart=on-failure
+RestartSec=1
+# Hardening: needs write access to sysfs/configfs only
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/sys/kernel/config /sys/class/typec /sys/class/usb_role
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```text title="/etc/dbus-1/system.d/com.example.UsbManager1.conf (policy)"
+<busconfig>
+  <policy user="root">
+    <allow own="com.example.UsbManager1"/>
+  </policy>
+  <policy group="usbmgr-clients">
+    <allow send_destination="com.example.UsbManager1"/>
+  </policy>
+</busconfig>
+```
+
+## Key end-to-end flows
+
+```mermaid
+sequenceDiagram
+  participant P as Phone
+  participant K as Kernel (TCPM, dwc3, gadget)
+  participant M as USB Manager
+  participant A as Projection app
+  P->>K: plug in (CC attach), PD contract
+  K-->>M: typec partner add, usb_role=host
+  M->>M: policy: phone on port0 → wants device role
+  M->>K: data_role = device (DR_Swap)
+  K-->>M: usb_role=device, udc add
+  M->>K: bind gadget 'projection' (NCM + FunctionFS)
+  P->>K: enumerates head unit as NCM device
+  K-->>M: net usb0 up, udc state configured
+  M-->>A: D-Bus PortChanged(port0, device-active)
+  A->>A: start session over usb0
+  P->>K: unplug
+  K-->>M: partner remove, udc state not attached
+  M->>K: unbind gadget, role back to default
+  M-->>A: PortChanged(port0, detached)
+```
+
+## Security
+
+- **Device authorization**: deny new devices by default on exposed ports (`/sys/bus/usb/devices/usbN/authorized_default = 0`) and authorize per policy, or use **USBGuard** for rule-based allow/deny.
+- **Least privilege**: run the manager with only the capabilities it needs; restrict D-Bus methods.
+- **Gadget exposure**: never expose debug functions (ACM shell, ADB) in production profiles; require authentication for service profiles.
+- **Input validation**: treat descriptor strings from devices as untrusted data in logs and UIs.
+
+## Error handling and recovery
+
+| Failure | Strategy |
+|---|---|
+| Enumeration timeout in device role | Unbind/rebind gadget; after N attempts, request role reset or fall back to host role |
+| DR_Swap rejected by partner | Stay in current role; report capability to apps |
+| UDC disappears while binding | Event-driven retry when `udc` add event arrives |
+| Kernel driver errors (`-71` storms) | Rate-limit, port power cycle via hub/Type-C, report diagnostic code |
+| Manager crash | systemd restart; on start, rebuild state from sysfs (idempotent design) |
+
+## Observability
+
+- Structured logs to the journal (`sd_journal_send` with fields like `USB_PORT=port0`, `USB_STATE=device-active`).
+- D-Bus properties exposing current state and counters for diagnostics tools.
+- A debug method dumping the state machine history plus relevant sysfs (typec, usb_role, udc state) for field issues.
+
+```bash
+journalctl -u usb-manager -f
+busctl introspect com.example.UsbManager1 /com/example/UsbManager1
+busctl call com.example.UsbManager1 /com/example/UsbManager1 com.example.UsbManager1 SetRole ss port0 device
+busctl monitor com.example.UsbManager1
+```
+
+## Testing strategy
+
+- **Unit tests** of the state machine with recorded event sequences (including out-of-order events).
+- **Hardware-in-the-loop**: programmable USB switches/hubs (`uhubctl`), Type-C testers, multiple phones and PCs; automated plug/unplug cycles (thousands of iterations).
+- **Fault injection**: kill the daemon mid-swap, unload gadget modules, remove UDC.
+- **Host OS matrix** for gadget profiles: Windows, macOS, Linux, Android, iOS (as applicable).
+
+## Common pitfalls
+
+| Pitfall | Consequence |
+|---|---|
+| Two components controlling the role (kernel TCPM policy and manager both writing) | Role flapping |
+| Not handling start-up state (only listening to events) | Manager unaware of devices attached before it started |
+| Blocking the event loop on slow sysfs writes | Missed events, D-Bus timeouts |
+| Hard-coding sysfs names (UDC name, port numbers) | Breaks on another board/kernel; discover via sysfs and configuration |

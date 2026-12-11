@@ -1,0 +1,135 @@
+---
+title: D-Bus Interface
+description: Designing D-Bus interfaces — introspection XML, naming conventions, methods vs properties vs signals, the standard interfaces (Properties, ObjectManager, Introspectable, Peer), annotations, errors, versioning and API evolution, and generating code from XML.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Write introspection XML following D-Bus naming conventions.
+  - Choose between methods, properties and signals for each part of an API.
+  - Use the standard Properties and ObjectManager interfaces correctly.
+  - Version and evolve interfaces without breaking clients.
+related:
+  - linux-system-services/d-bus-architecture
+  - linux-system-services/d-bus-method
+  - linux-system-services/d-bus-signal
+  - linux-system-services/d-bus-service
+  - usb-development/usb-manager-architecture
+references:
+  - D-Bus Specification, "Introspection Data Format" and "Standard Interfaces" — https://dbus.freedesktop.org/doc/dbus-specification.html
+  - freedesktop.org, "D-Bus API Design Guidelines" — https://dbus.freedesktop.org/doc/dbus-api-design.html
+  - GIO documentation, gdbus-codegen — https://docs.gtk.org/gio/
+---
+
+## Overview
+
+A D-Bus **interface** is a named contract — like an abstract class — listing methods, signals and properties. Good interfaces make services easy to use, observe and evolve; bad ones create chatty, racy clients. The interface definition is captured in **introspection XML**, which is both documentation and input for code generators.
+
+## Introspection XML
+
+```xml title="com.example.UsbManager1.Port.xml"
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <!--
+    com.example.UsbManager1.Port:
+    One USB port managed by the USB manager. Objects live at
+    /com/example/UsbManager1/ports/<name>.
+  -->
+  <interface name="com.example.UsbManager1.Port">
+    <!-- Current data role: "host", "device" or "none". -->
+    <property name="Role" type="s" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true"/>
+    </property>
+    <property name="PartnerConnected" type="b" access="read"/>
+    <property name="GadgetProfile" type="s" access="readwrite"/>
+
+    <!-- Request a data role change. Completes when the swap finished or failed. -->
+    <method name="SetRole">
+      <arg name="role" type="s" direction="in"/>
+    </method>
+
+    <!-- Emitted when a device is attached in host role. -->
+    <signal name="DeviceAttached">
+      <arg name="info" type="a{sv}"/>
+    </signal>
+  </interface>
+</node>
+```
+
+## Naming conventions
+
+| Element | Convention | Example |
+|---|---|---|
+| Bus name | Reverse DNS, version suffix | `com.example.UsbManager1` |
+| Interface | Reverse DNS, CamelCase components | `com.example.UsbManager1.Port` |
+| Object path | Slash-separated, `[A-Za-z0-9_]` only | `/com/example/UsbManager1/ports/port0` |
+| Members | CamelCase | `SetRole`, `DeviceAttached`, `PartnerConnected` |
+| Errors | Interface-like names | `com.example.UsbManager1.Error.SwapRejected` |
+
+Path elements cannot contain `-` or `.`; escape names from the outside world (sd-bus: `sd_bus_path_encode()`).
+
+## Methods, properties, signals
+
+```mermaid
+flowchart TB
+  Q{"What is it?"} --> ST["A piece of state clients<br/>want to read and watch"] --> P["Property<br/>(+ PropertiesChanged)"]
+  Q --> AC["An action / request<br/>with a result"] --> M["Method"]
+  Q --> EV["A one-off event<br/>(not state)"] --> S["Signal"]
+```
+
+- Prefer **properties** for state (`Role`, `PartnerConnected`): clients get the initial value with `GetAll` and updates via `org.freedesktop.DBus.Properties.PropertiesChanged` — no race between "read" and "subscribe" if they subscribe first.
+- Use **methods** for actions; long operations return quickly and report completion by property change or signal (or return when done if the duration is bounded).
+- Use **signals** for events that are not state (`DeviceAttached` with details).
+
+## Standard interfaces
+
+| Interface | Purpose |
+|---|---|
+| `org.freedesktop.DBus.Introspectable` | `Introspect()` returns the XML |
+| `org.freedesktop.DBus.Properties` | `Get`, `Set`, `GetAll`, signal `PropertiesChanged` |
+| `org.freedesktop.DBus.ObjectManager` | `GetManagedObjects()`, signals `InterfacesAdded`/`InterfacesRemoved` — ideal for dynamic objects like ports or devices |
+| `org.freedesktop.DBus.Peer` | `Ping`, `GetMachineId` |
+
+With ObjectManager, a client discovers all ports and their properties in one call and then follows additions/removals — BlueZ, NetworkManager and UDisks2 work this way.
+
+## Annotations
+
+| Annotation | Meaning |
+|---|---|
+| `org.freedesktop.DBus.Deprecated` | Member is deprecated |
+| `org.freedesktop.DBus.Method.NoReply` | Caller should not expect a reply |
+| `org.freedesktop.DBus.Property.EmitsChangedSignal` | `true`, `invalidates`, `const`, `false` |
+
+## Errors
+
+Return named errors with a human-readable message; clients branch on the name, never on the message text:
+
+```c
+return sd_bus_error_setf(error, "com.example.UsbManager1.Error.SwapRejected",
+			 "Partner rejected data role swap on %s", port);
+```
+
+## Versioning and evolution
+
+- Adding methods, properties, signals or **optional** dictionary keys is compatible.
+- Changing signatures, removing members or changing semantics is **not**: create `com.example.UsbManager2` (or a new interface `...Port2`) and keep the old one during a transition.
+- `a{sv}` "options" arguments give room for extension without new signatures.
+
+## Code generation
+
+```bash
+gdbus-codegen --interface-prefix com.example. --generate-c-code usbmgr-gen \
+  --c-namespace UsbMgr com.example.UsbManager1.Port.xml        # GLib/GIO
+qdbusxml2cpp -p portproxy com.example.UsbManager1.Port.xml      # Qt client proxy
+```
+
+sd-bus uses hand-written vtables (see [D-Bus Service](/docs/linux-system-services/d-bus-service)); keep the XML as the reviewed source of truth and test that `Introspect()` output matches it.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Clients poll for state | Missing properties/PropertiesChanged |
+| Race: client misses event between Get and subscribe | Subscribe (AddMatch) first, then read |
+| `Invalid object path` | Hyphens/dots in path elements — encode them |

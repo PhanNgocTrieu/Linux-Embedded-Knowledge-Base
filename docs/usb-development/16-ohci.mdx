@@ -1,0 +1,97 @@
+---
+title: OHCI
+description: The Open Host Controller Interface for USB 1.1 — endpoint and transfer descriptors, the HCCA, list processing and frame scheduling, OHCI as a companion to EHCI, the Linux ohci-hcd driver family, and when OHCI still matters in embedded systems.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe OHCI's endpoint descriptor lists and the HCCA.
+  - Understand how OHCI cooperates with EHCI as a companion controller.
+  - Configure ohci-hcd on embedded platforms.
+  - Recognize when Low/Full-Speed issues point to the companion controller.
+related:
+  - usb-development/usb-host-controller
+  - usb-development/ehci
+  - usb-development/xhci
+  - usb-development/usb-hid
+references:
+  - Compaq, Microsoft, National Semiconductor, OpenHCI Open Host Controller Interface Specification for USB, Release 1.0a
+  - drivers/usb/host/ohci-hcd.c, ohci-q.c in the kernel source tree
+---
+
+## Overview
+
+**OHCI** (1996) defines a USB 1.1 (Low-Speed 1.5 Mbit/s and Full-Speed 12 Mbit/s) host controller that does more work in hardware than Intel's UHCI. Today OHCI matters mainly as the **companion controller** next to EHCI on SoCs and older chipsets: keyboards, mice, many HID devices, some audio and serial adapters are Full/Low-Speed devices handled by OHCI on such systems.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  DRV["ohci-hcd"] --> REGS["Registers<br/>HcControl, HcCommandStatus,<br/>HcInterruptStatus, HcHCCA,<br/>HcControlHeadED, HcBulkHeadED,<br/>HcRhPortStatus[n]"]
+  REGS --> HCCA["HCCA (256 bytes in RAM)<br/>32 interrupt list heads,<br/>frame number, done head"]
+  REGS --> CTRL["Control ED list"]
+  REGS --> BULK["Bulk ED list"]
+  HCCA --> INT["Interrupt ED tree<br/>(1, 2, 4 ... 32 ms polling)"]
+  INT --> ISO["Isochronous EDs (at the end)"]
+  CTRL --> ED1["ED (endpoint)"] --> TD1["TD → TD → TD"]
+  BULK --> ED2["ED"] --> TD2["TD → TD"]
+  TD1 -. "completed TDs" .-> DONE["Done queue → HCCA done head → interrupt"]
+```
+
+| Structure | Purpose |
+|---|---|
+| **ED** (Endpoint Descriptor) | One per endpoint: address, endpoint number, speed, max packet, TD queue head/tail |
+| **TD** (General Transfer Descriptor) | Buffer pointer and length, toggle, condition code |
+| **Isochronous TD** | Up to 8 frames of iso packets |
+| **HCCA** | Host Controller Communications Area: 32 interrupt list heads indexed by frame number (giving polling intervals 1–32 ms), done-queue head |
+
+Each 1 ms frame the controller processes periodic lists first (interrupt, isochronous), then control and bulk lists with a configurable ratio. Completed TDs are moved to a **done queue** reported through the HCCA.
+
+## OHCI as EHCI companion on SoCs
+
+```mermaid
+flowchart LR
+  PORT["Physical port<br/>(shared PHY)"] --> ROUTE{"device speed?"}
+  ROUTE -- "HS" --> EHCI["EHCI owns port"]
+  ROUTE -- "FS/LS" --> OHCI["OHCI owns port<br/>(PORT_OWNER handoff)"]
+```
+
+Both controllers must be enabled in the device tree for a port to support every speed:
+
+```dts
+ohci1: usb@1c14400 {
+	compatible = "allwinner,sun8i-h3-ohci", "generic-ohci";
+	reg = <0x01c14400 0x100>;
+	interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_HIGH>;
+	clocks = <&ccu CLK_BUS_EHCI1>, <&ccu CLK_BUS_OHCI1>, <&ccu CLK_USB_OHCI1>;
+	resets = <&ccu RST_BUS_EHCI1>, <&ccu RST_BUS_OHCI1>;
+	phys = <&usbphy 1>;
+	phy-names = "usb";
+	status = "okay";
+};
+```
+
+## Linux driver family
+
+| Module | Role |
+|---|---|
+| `ohci-hcd` | Core logic (`ohci-hcd.c`, `ohci-q.c` lists, `ohci-hub.c` root hub, `ohci-mem.c`) |
+| `ohci-platform` | Generic DT/platform glue (`generic-ohci`) |
+| `ohci-pci` | PCI glue |
+| SoC-specific (`ohci-at91`, `ohci-exynos`, `ohci-omap`...) | Vendor glue where needed |
+
+## Inspecting OHCI
+
+```bash
+ls /sys/kernel/debug/usb/ohci/*/        # async  periodic  registers
+cat /sys/kernel/debug/usb/ohci/*/registers
+lsusb -t                                # FS/LS devices appear on the OHCI bus (12M / 1.5M)
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| HS devices work, keyboard/mouse does not | OHCI node disabled or its driver missing |
+| `ohci-platform: init err` | Missing clocks/resets/PHY for companion |
+| `unrecoverable error` / `remote wakeup` storms | Controller misconfiguration, PM issues |

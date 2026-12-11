@@ -1,0 +1,136 @@
+---
+title: Embedded Networking
+description: Networking on embedded Linux devices — Ethernet MAC/PHY and device tree, configuration with systemd-networkd/ifupdown/NetworkManager, USB networking (ECM/NCM/RNDIS gadgets), Wi-Fi basics, NFS root for development, and network debugging on targets.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe an Ethernet MAC + PHY in the device tree and verify the link.
+  - Configure static and DHCP addressing on embedded targets.
+  - Set up USB networking between a board and a host.
+  - Debug network problems with standard target tools.
+related:
+  - linux-fundamentals/networking
+  - linux-device-driver/network-device-driver
+  - usb-development/usb-ncm
+  - usb-development/usb-ecm
+  - linux-system-programming/socket-programming
+references:
+  - Linux kernel documentation, "PHY Abstraction Layer" — https://docs.kernel.org/networking/phy.html
+  - Linux kernel documentation, "Linux USB gadget configured through configfs" — https://docs.kernel.org/usb/gadget_configfs.html
+  - systemd.network(5) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html
+  - Frank Vasquez, Chris Simmonds, Mastering Embedded Linux Programming, 3rd ed. — (networking and development setup sections)
+---
+
+## Overview
+
+Embedded devices use networking for product features (telematics, CarPlay/Android Auto over USB/Wi-Fi, OTA updates) and for development (SSH, NFS root, gdbserver). The Linux network stack is the same as on servers; what differs is the **hardware description** (MAC, PHY, MDIO in DT), **USB-based links** and lightweight configuration.
+
+## Ethernet hardware model
+
+```mermaid
+flowchart LR
+  CPU["Network stack"] --> MAC["Ethernet MAC<br/>(in SoC, e.g. FEC / EQOS / stmmac)"]
+  MAC -- "RGMII / RMII data" --> PHY["PHY chip<br/>(e.g. Realtek, Microchip)"]
+  MAC -- "MDIO management bus" --> PHY
+  PHY --> MAG["Magnetics + RJ45<br/>or automotive 100BASE-T1"]
+```
+
+```dts title="Ethernet in the board DTS"
+&eqos {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_eqos>;
+	phy-mode = "rgmii-id";              /* RGMII with internal delays in PHY */
+	phy-handle = <&ethphy0>;
+	status = "okay";
+
+	mdio {
+		compatible = "snps,dwmac-mdio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ethphy0: ethernet-phy@1 {
+			compatible = "ethernet-phy-ieee802.3-c22";
+			reg = <1>;                  /* PHY address on MDIO */
+			reset-gpios = <&gpio4 22 GPIO_ACTIVE_LOW>;
+			reset-assert-us = <10000>;
+		};
+	};
+};
+```
+
+Wrong `phy-mode` (RGMII delay configuration) is the classic cause of "link up but no packets".
+
+## Configuring the interface
+
+```ini title="/etc/systemd/network/10-eth0.network"
+[Match]
+Name=eth0
+
+[Network]
+DHCP=ipv4
+# or static:
+# Address=192.168.1.50/24
+# Gateway=192.168.1.1
+```
+
+Lightweight alternatives: BusyBox `ifup` with `/etc/network/interfaces`, or a simple script with `ip` and `udhcpc`. NetworkManager/ConnMan suit devices with Wi-Fi and cellular management.
+
+## USB networking
+
+A board with a USB device-capable port can expose a network interface to a PC or phone through a USB gadget — no Ethernet needed:
+
+```mermaid
+flowchart LR
+  subgraph Board["Board (USB gadget)"]
+    APP1["SSH, app"] --> US0["usb0 (u_ether)"]
+    US0 --> FN["f_ncm / f_ecm / f_rndis"]
+    FN --> UDC["UDC (DWC3, ChipIdea)"]
+  end
+  UDC == "USB cable" ==> HC["Host controller"]
+  subgraph Host["PC / phone (USB host)"]
+    HC --> CD["cdc_ncm / cdc_ether / rndis_host"]
+    CD --> ETH["enx... interface"]
+  end
+```
+
+```bash title="Minimal NCM gadget via configfs (board)"
+modprobe libcomposite
+cd /sys/kernel/config/usb_gadget && mkdir g1 && cd g1
+echo 0x1d6b > idVendor; echo 0x0104 > idProduct          # Linux Foundation multifunction composite gadget
+mkdir -p strings/0x409 && echo "Example" > strings/0x409/manufacturer && echo "HeadUnit" > strings/0x409/product
+mkdir -p configs/c.1 functions/ncm.usb0
+ln -s functions/ncm.usb0 configs/c.1/
+ls /sys/class/udc > UDC                                   # bind to the first UDC
+ip addr add 192.168.7.2/24 dev usb0 && ip link set usb0 up
+```
+
+On the host, `ip addr add 192.168.7.1/24 dev enx...`. Details of NCM vs ECM vs RNDIS: [USB NCM](/docs/usb-development/usb-ncm), [USB ECM](/docs/usb-development/usb-ecm), [USB RNDIS](/docs/usb-development/usb-rndis).
+
+## NFS root for development
+
+```bash title="Host /etc/exports"
+/srv/nfs/rootfs  192.168.1.0/24(rw,no_root_squash,no_subtree_check)
+```
+Kernel arguments: `root=/dev/nfs nfsroot=192.168.1.10:/srv/nfs/rootfs,v3,tcp ip=dhcp rw` (requires `CONFIG_ROOT_NFS=y` and the Ethernet driver built-in).
+
+## Debugging on target
+
+```bash
+ip -s link show eth0                   # counters, errors
+ethtool eth0; ethtool -S eth0          # link speed, driver statistics
+cat /sys/class/net/eth0/carrier
+dmesg | grep -iE 'eth|phy|stmmac|fec'
+ping -c3 192.168.1.10; ss -tulpn
+tcpdump -i usb0 -n                     # if available on target
+iperf3 -c 192.168.1.10                 # throughput
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `could not attach to PHY` | Wrong MDIO address, PHY in reset, missing PHY driver |
+| Link up, no traffic, CRC errors | RGMII delays wrong (`rgmii` vs `rgmii-id`) |
+| `usb0` exists but host sees nothing | Gadget not bound to UDC, controller in host mode, cable/role issue |
+| Windows host does not recognize gadget | RNDIS/NCM driver expectations — need OS descriptors or a different function |

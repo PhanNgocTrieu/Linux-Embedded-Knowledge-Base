@@ -1,0 +1,213 @@
+---
+title: SPI Driver
+description: The Linux SPI subsystem — controllers and protocol drivers, spi_device and modes, spi_message/spi_transfer, synchronous and asynchronous transfers, regmap-spi, device tree bindings and spidev for user space.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Understand SPI signalling (modes, chip select, full duplex) and the Linux SPI model.
+  - Describe SPI devices in the device tree.
+  - Write a protocol driver using spi_write_then_read, spi_sync and spi_message.
+  - Test with spidev and debug timing issues.
+related:
+  - linux-device-driver/i2c-driver
+  - linux-device-driver/device-tree
+  - linux-kernel/dma
+references:
+  - John Madieu, Linux Device Driver Development, 2nd ed. — Ch. 9 "Writing SPI Device Drivers"
+  - Sreekrishnan Venkateswaran, Essential Linux Device Drivers — Ch. 8 (SPI section)
+  - Linux kernel documentation, "Overview of Linux kernel SPI support" — https://docs.kernel.org/spi/spi-summary.html
+  - include/linux/spi/spi.h, drivers/spi/spi.c in the kernel source tree
+---
+
+## Overview
+
+**SPI** (Serial Peripheral Interface) is a synchronous, full-duplex bus with a clock (SCLK), two data lines (MOSI/MISO, called COPI/CIPO in newer documents) and one **chip select** per device. It is faster than I2C (tens of MHz) and used for flash memory, displays, ADCs/DACs, CAN controllers (MCP251x), Ethernet controllers, and sensors.
+
+## SPI modes
+
+| Mode | CPOL | CPHA | Clock idle | Data sampled on |
+|---|---|---|---|---|
+| 0 | 0 | 0 | Low | Rising edge |
+| 1 | 0 | 1 | Low | Falling edge |
+| 2 | 1 | 0 | High | Falling edge |
+| 3 | 1 | 1 | High | Rising edge |
+
+The datasheet of the device dictates the mode; a wrong mode typically yields shifted or garbage data.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph Protocol["Protocol (device) drivers"]
+    P1["mcp251x CAN"]
+    P2["spi-nor flash"]
+    P3["demo ADC driver"]
+    SD["spidev → /dev/spidevB.C"]
+  end
+  CORE["SPI core (drivers/spi/spi.c)<br/>message queue, DMA mapping,<br/>chip-select handling, DT instantiation"]
+  subgraph Ctrl["Controller drivers"]
+    C1["spi-imx (ECSPI)"]
+    C2["spi-fsl-lpspi"]
+    C3["spi-gpio"]
+  end
+  P1 & P2 & P3 & SD --> CORE --> C1 & C2 & C3
+  C1 --> BUS["SCLK · MOSI · MISO · CS0/CS1"]
+```
+
+| Object | Description |
+|---|---|
+| `struct spi_controller` | Bus controller (formerly `spi_master`) |
+| `struct spi_device` | Device on a chip select with mode, max speed, bits per word |
+| `struct spi_driver` | Protocol driver |
+| `struct spi_transfer` | One buffer pair (tx, rx), length, speed, delays, cs_change |
+| `struct spi_message` | Atomic sequence of transfers with CS held active |
+
+## Device tree
+
+```dts
+&ecspi1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_ecspi1>;
+	cs-gpios = <&gpio5 9 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	adc@0 {
+		compatible = "demo,adc12";
+		reg = <0>;                          /* chip select index */
+		spi-max-frequency = <10000000>;     /* 10 MHz */
+		spi-cpol;                           /* mode 3 = cpol + cpha */
+		spi-cpha;
+	};
+};
+```
+
+## Implementation: 12-bit ADC protocol driver
+
+```c title="demo_adc.c"
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Fictional ADC: send command byte 0x80 | (channel << 4), receive 2 bytes,
+ * result = 12 bits right-aligned. Exposes in_voltageN_raw via a sysfs attribute.
+ */
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/spi/spi.h>
+
+struct demo_adc {
+	struct spi_device *spi;
+	struct mutex lock;
+	u8 tx[3] __aligned(ARCH_DMA_MINALIGN);   /* DMA-safe buffers: separate cache lines */
+	u8 rx[3];
+};
+
+static int demo_adc_read_channel(struct demo_adc *adc, unsigned int ch)
+{
+	struct spi_transfer xfer = {
+		.tx_buf = adc->tx,
+		.rx_buf = adc->rx,
+		.len = 3,                          /* full duplex: 1 cmd byte + 2 data bytes */
+	};
+	int ret;
+
+	mutex_lock(&adc->lock);                /* buffers are shared per device */
+	adc->tx[0] = 0x80 | (ch << 4);
+	adc->tx[1] = adc->tx[2] = 0;
+	ret = spi_sync_transfer(adc->spi, &xfer, 1);
+	if (!ret)
+		ret = ((adc->rx[1] << 8) | adc->rx[2]) & 0x0fff;
+	mutex_unlock(&adc->lock);
+	return ret;
+}
+
+static ssize_t in_voltage0_raw_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct demo_adc *adc = spi_get_drvdata(to_spi_device(dev));
+	int val = demo_adc_read_channel(adc, 0);
+
+	return val < 0 ? val : sysfs_emit(buf, "%d\n", val);
+}
+static DEVICE_ATTR_RO(in_voltage0_raw);
+
+static struct attribute *demo_adc_attrs[] = { &dev_attr_in_voltage0_raw.attr, NULL };
+ATTRIBUTE_GROUPS(demo_adc);
+
+static int demo_adc_probe(struct spi_device *spi)
+{
+	struct demo_adc *adc;
+	int ret;
+
+	spi->bits_per_word = 8;
+	ret = spi_setup(spi);                  /* apply mode/speed from DT */
+	if (ret)
+		return ret;
+
+	adc = devm_kzalloc(&spi->dev, sizeof(*adc), GFP_KERNEL);
+	if (!adc)
+		return -ENOMEM;
+	adc->spi = spi;
+	mutex_init(&adc->lock);
+	spi_set_drvdata(spi, adc);
+
+	ret = demo_adc_read_channel(adc, 0);   /* sanity check */
+	if (ret < 0)
+		return dev_err_probe(&spi->dev, ret, "ADC not responding\n");
+	dev_info(&spi->dev, "mode %u, %u Hz, ch0=%d\n", spi->mode & SPI_MODE_X_MASK,
+		 spi->max_speed_hz, ret);
+	return 0;
+}
+
+static const struct of_device_id demo_adc_of_match[] = {
+	{ .compatible = "demo,adc12" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, demo_adc_of_match);
+
+static const struct spi_device_id demo_adc_ids[] = {
+	{ "adc12" },
+	{ }
+};
+MODULE_DEVICE_TABLE(spi, demo_adc_ids);
+
+static struct spi_driver demo_adc_driver = {
+	.driver = {
+		.name = "demo-adc",
+		.of_match_table = demo_adc_of_match,
+		.dev_groups = demo_adc_groups,
+	},
+	.probe = demo_adc_probe,
+	.id_table = demo_adc_ids,
+};
+module_spi_driver(demo_adc_driver);
+MODULE_LICENSE("GPL");
+```
+
+### Notes on the implementation
+- **DMA-safe buffers**: SPI controllers often use DMA, so transfer buffers must not be on the stack and should be cache-line aligned (`ARCH_DMA_MINALIGN`, or allocated with `kmalloc`). Helpers like `spi_write_then_read()` copy through an internal bounce buffer and accept any memory, at the cost of a copy.
+- **Locking**: `spi_sync()` itself is safe to call concurrently, but our shared buffers are not — hence the mutex.
+- **Context**: `spi_sync*()` sleeps; from atomic context use `spi_async()` with a completion callback.
+- In a real driver, an ADC should register with the **IIO** subsystem (`devm_iio_device_register`) instead of a custom sysfs attribute; the custom attribute keeps the example small.
+
+## User space: spidev
+
+For prototyping, bind a device to `spidev` (with a compatible listed in `drivers/spi/spidev.c`, or via `driver_override`) and use `/dev/spidevB.C`:
+
+```bash
+spidev_test -D /dev/spidev0.0 -s 1000000 -p '\x80\x00\x00' -v   # tools/spi/spidev_test.c
+```
+
+## Debugging
+
+```bash
+ls /sys/bus/spi/devices/                     # spi0.0, spi0.1 ...
+cat /sys/bus/spi/devices/spi0.0/modalias
+echo 1 > /sys/kernel/tracing/events/spi/enable; cat /sys/kernel/tracing/trace_pipe
+cat /sys/class/spi_master/spi0/statistics/transfers
+```
+
+| Symptom | Cause |
+|---|---|
+| All bytes 0xFF or 0x00 | MISO not connected/pinmuxed, device not selected (CS polarity), device unpowered |
+| Data shifted by one bit | Wrong SPI mode (CPHA) |
+| Works slowly, fails at high speed | Signal integrity; reduce `spi-max-frequency` |
+| `spi_sync` called from IRQ → BUG | Use threaded IRQ or `spi_async` |

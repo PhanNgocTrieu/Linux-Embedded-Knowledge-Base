@@ -1,0 +1,213 @@
+---
+title: Kernel Architecture
+description: The internal architecture of the Linux kernel — execution contexts, core subsystems and how they interact, the device model, kernel/user interfaces, and the design principles that shape kernel code.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Name the kernel's core subsystems and describe how they depend on each other.
+  - Distinguish process context, interrupt context and softirq context and what each may do.
+  - Explain how the device model (bus, device, driver, class) organizes hardware support.
+  - Understand kernel design rules — no libc, small fixed stacks, no floating point, concurrency everywhere.
+related:
+  - linux-fundamentals/linux-architecture
+  - linux-kernel/kernel-source-tree
+  - linux-kernel/kernel-module
+  - linux-kernel/interrupt-handling
+  - linux-kernel/memory-management
+  - linux-device-driver/introduction-to-device-drivers
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 1 "Introduction", Ch. 2 "Getting Started with the Kernel"
+  - Wolfgang Mauerer, Professional Linux Kernel Architecture — Ch. 1 "Introduction and Overview"
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 1 "An Introduction to Device Drivers", Ch. 14 "The Linux Device Model"
+  - Linux kernel documentation, "Unreliable Guide To Hacking The Linux Kernel" — https://docs.kernel.org/kernel-hacking/hacking.html
+  - Linux kernel documentation, "Driver Model" — https://docs.kernel.org/driver-api/driver-model/index.html
+---
+
+## Overview
+
+The Linux kernel is a single large program (tens of millions of lines, most of them drivers) that runs in privileged mode and implements every service user space depends on. Although **monolithic** — all subsystems share one address space and call each other directly — it is highly **structured**: subsystems communicate through well-defined internal APIs and tables of function pointers (`file_operations`, `net_device_ops`, `usb_driver`), and much of the code can be built as loadable modules.
+
+## Why understanding the architecture matters
+
+Kernel bugs rarely come from complex algorithms; they come from violating **context rules** (sleeping in an interrupt handler), **concurrency** (missing lock), **lifetime** (use-after-free when a USB device disappears) and **API contracts** (returning the wrong error code from `probe`). Knowing the architecture tells you which rules apply to the code you are writing.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph UAPI["Kernel ↔ user interfaces"]
+    SC["System calls"]
+    VFSI["/dev, /proc, /sys,<br/>debugfs, configfs"]
+    NLI["Netlink, uevents"]
+  end
+  subgraph CORE["Core subsystems"]
+    SCHED["Scheduler & process mgmt<br/>kernel/sched, kernel/fork.c"]
+    MM["Memory management<br/>mm/"]
+    VFS["VFS & filesystems<br/>fs/"]
+    NET["Network stack<br/>net/"]
+    IPC["IPC<br/>ipc/"]
+    SEC["Security (LSM)<br/>security/"]
+    BLK["Block layer<br/>block/"]
+  end
+  subgraph INFRA["Kernel infrastructure"]
+    IRQ["IRQ subsystem<br/>kernel/irq"]
+    TIME["Timers, hrtimers<br/>kernel/time"]
+    LOCK["Locking, RCU<br/>kernel/locking, kernel/rcu"]
+    WQ["Workqueues, kthreads"]
+    DM["Device model<br/>drivers/base"]
+  end
+  subgraph DRV["Drivers (drivers/)"]
+    BUSES["Bus cores: platform, PCI,<br/>USB core, I2C, SPI"]
+    DEVD["Device drivers"]
+  end
+  ARCH["Architecture code: arch/arm64, arch/x86<br/>entry, exceptions, MMU, context switch, barriers"]
+  UAPI --> CORE
+  CORE --> INFRA
+  CORE --> DRV
+  DRV --> INFRA
+  INFRA --> ARCH
+  CORE --> ARCH
+```
+
+### How to read the diagram
+- **Interfaces** (top) are the only paths from user space. They are thin: they validate arguments and call into a core subsystem.
+- **Core subsystems** implement policy-free mechanisms: scheduling, memory, files, networking.
+- **Infrastructure** is used by everyone: interrupts, timers, locking, deferred work, the device model.
+- **Drivers** plug into the cores through *framework APIs* — a network driver registers a `net_device` with `net/`, a block driver registers a `gendisk` with `block/`, a USB function registers with the USB core.
+- **Arch code** isolates everything CPU-specific so that the rest of the kernel is portable.
+
+## Execution contexts
+
+Every piece of kernel code runs in one of a few **contexts**, and the context determines what it is allowed to do:
+
+```mermaid
+flowchart LR
+  subgraph PC["Process context"]
+    P1["System call on behalf of a task<br/>(current = calling task)"]
+    P2["Kernel threads: kworker, kthreads,<br/>threaded IRQ handlers"]
+  end
+  subgraph AC["Atomic context"]
+    H["Hard IRQ handler<br/>(interrupts disabled locally)"]
+    S["Softirq / tasklet<br/>(after IRQ or in ksoftirqd)"]
+    L["Any code holding a spinlock<br/>or with preemption disabled"]
+  end
+  P1 -- "may sleep: mutex, kmalloc(GFP_KERNEL),<br/>copy_from_user, msleep" --> OK1["✓"]
+  H -- "must NOT sleep: only spinlocks,<br/>GFP_ATOMIC, no user memory" --> NO1["✗ sleep"]
+```
+
+| Context | `in_interrupt()` | May sleep? | Typical code |
+|---|---|---|---|
+| Process context (syscall) | no | Yes | `read()`/`ioctl()` handlers, `probe()` |
+| Kernel thread / workqueue | no | Yes | Deferred work, threaded IRQ |
+| Softirq / tasklet | yes | **No** | Network RX, timers, block completion |
+| Hard IRQ | yes | **No** | Top-half interrupt handler |
+
+"Sleeping" means anything that can call `schedule()`: taking a mutex, `kmalloc(GFP_KERNEL)`, `copy_to_user()` (may fault), `msleep()`, waiting on I/O. Doing it in atomic context triggers `BUG: sleeping function called from invalid context` (with `CONFIG_DEBUG_ATOMIC_SLEEP`) or deadlocks.
+
+## Core concepts
+
+### Kernel programming constraints
+| Constraint | Consequence |
+|---|---|
+| No C library | Use kernel equivalents: `printk`/`pr_info`, `kmalloc`, `memcpy`, `snprintf`, `kstrtoint` |
+| Small fixed kernel stack (16 KB on Arm64/x86-64) | No large local arrays, no deep recursion |
+| No floating point by default | FP registers belong to user space; special `kernel_fpu_begin()` sections only |
+| Concurrency everywhere | SMP, preemption, interrupts — protect shared data |
+| No memory protection between subsystems | A stray pointer corrupts anything → panic |
+| Stable user ABI, **unstable** internal API | Out-of-tree modules must follow kernel changes |
+
+### Object orientation in C
+The kernel uses structs of function pointers as "interfaces" and embeds generic structures in specific ones, recovering the outer object with `container_of()`:
+
+```c
+struct my_dev {
+	int status;
+	struct cdev cdev;           /* generic object embedded in my object */
+};
+
+static int my_open(struct inode *inode, struct file *file)
+{
+	/* from the embedded cdev back to the containing my_dev */
+	struct my_dev *dev = container_of(inode->i_cdev, struct my_dev, cdev);
+	file->private_data = dev;
+	return 0;
+}
+```
+
+### Reference counting and lifetime
+Objects that can be reached from several places (devices, files, modules, sk_buffs) are **reference counted** (`kref`, `refcount_t`, `get_device()`/`put_device()`). The object is freed only when the last reference is dropped. Hot-pluggable hardware (USB) makes this essential: a device can disappear while a process still has its node open.
+
+## The device model
+
+The device model (`drivers/base/`) gives a uniform structure to all hardware:
+
+```mermaid
+flowchart TB
+  BUS["struct bus_type<br/>(platform, pci, usb, i2c, spi)"]
+  DEV["struct device<br/>(one per piece of hardware)"]
+  DRV["struct device_driver<br/>(probe, remove, pm ops)"]
+  CLS["struct class<br/>(net, input, tty, usb_role)"]
+  BUS -- "match(dev, drv)" --> DEV
+  BUS --> DRV
+  DRV -- "probe(dev) when matched" --> DEV
+  DEV -- "registered in" --> CLS
+  DEV -- "kobject → /sys/devices/..." --> SYSFS["sysfs tree"]
+  DEV -- "uevent" --> UDEV["udev"]
+```
+
+1. A **bus** knows how to enumerate devices (USB, PCI) or is told about them (platform devices from the device tree).
+2. When a device and driver are registered on the same bus, the bus's `match()` compares IDs (compatible strings, vendor/product IDs).
+3. On a match, the driver's `probe()` runs; it acquires resources and registers with a **class/framework**, which creates user-visible interfaces.
+4. Every device is a **kobject**, which appears in `/sys` and generates uevents.
+
+Details: [Introduction to Device Drivers](/docs/linux-device-driver/introduction-to-device-drivers) and [Platform Driver](/docs/linux-device-driver/platform-driver).
+
+## Interaction between subsystems: example
+
+Receiving a USB network packet touches almost every layer:
+
+```mermaid
+sequenceDiagram
+  participant HW as xHCI controller
+  participant IRQ as IRQ subsystem
+  participant HCD as xhci-hcd (USB host driver)
+  participant CORE as USB core
+  participant CDC as cdc_ncm (class driver)
+  participant NET as Network stack
+  participant APP as Application
+  HW->>IRQ: MSI / GIC interrupt
+  IRQ->>HCD: xhci_irq() (hard IRQ)
+  HCD->>CORE: usb_hcd_giveback_urb()
+  CORE->>CDC: URB completion callback
+  CDC->>NET: usbnet: skb queued, NAPI/tasklet/softirq
+  NET->>NET: IP → TCP → socket receive queue (softirq)
+  NET->>APP: wake reader, recv() returns data
+```
+
+## Linux commands
+
+```bash
+uname -r; cat /proc/version
+cat /proc/interrupts                      # IRQ subsystem
+cat /proc/softirqs                        # softirq activity per CPU
+ls /sys/bus/*/drivers | head              # drivers per bus
+cat /proc/slabinfo | head                 # slab allocator caches (root)
+ps -eo pid,comm | grep -E '\[(kworker|ksoftirqd|rcu)'
+zcat /proc/config.gz | grep -E 'CONFIG_PREEMPT(_RT)?=|CONFIG_SMP='
+```
+
+## Debugging hints
+
+- Enable `CONFIG_DEBUG_ATOMIC_SLEEP`, `CONFIG_PROVE_LOCKING` (lockdep), `CONFIG_KASAN` and `CONFIG_DEBUG_OBJECTS` in development kernels: they turn silent context, locking and memory bugs into clear reports.
+- Read oops messages carefully: they include the context (`in_interrupt`), the call trace and the registers — see [Kernel Panic Debugging](/docs/linux-debugging/kernel-panic-debugging).
+
+## Common problems
+
+| Message / symptom | Meaning |
+|---|---|
+| `BUG: scheduling while atomic` | Code slept while holding a spinlock or in IRQ/softirq context |
+| `BUG: sleeping function called from invalid context` | Same, detected earlier by `might_sleep()` |
+| `Unable to handle kernel NULL pointer dereference` | Classic oops; often lifetime/probe-order bug |
+| `possible circular locking dependency detected` | lockdep found a potential deadlock |
+| Module fails with `Unknown symbol` | Using an internal API not exported (or `EXPORT_SYMBOL_GPL` from a non-GPL module) |

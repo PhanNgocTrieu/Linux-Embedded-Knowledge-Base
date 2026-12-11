@@ -1,0 +1,118 @@
+---
+title: USB Hub
+description: USB hubs and the Linux hub driver — hub architecture, port status and change bits, hub class requests, transaction translators, USB 3 hubs as two hubs, root hubs, port power control, and debugging hub and port problems.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain hub functions — repeater, controller, transaction translator.
+  - Follow how the Linux hub driver detects and handles port events.
+  - Understand why USB 3.x hubs appear twice and how port peering works.
+  - Control port power and debug unstable ports.
+related:
+  - usb-development/usb-architecture
+  - usb-development/usb-enumeration
+  - usb-development/usb-core
+  - usb-development/usb-power-management
+references:
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 11 "Hub Specification"
+  - Universal Serial Bus 3.2 Specification — Ch. 10 "Hub, Host Downstream Port, and Device Upstream Port Specification"
+  - drivers/usb/core/hub.c in the kernel source tree
+  - Linux kernel documentation, "USB port sysfs attributes" — https://docs.kernel.org/ABI/testing/sysfs-bus-usb.html
+---
+
+## Overview
+
+A **hub** is a USB device (class `0x09`) that provides additional ports. Every host controller contains a **root hub**; external hubs extend the tree. In Linux, the **hub driver** (`drivers/usb/core/hub.c`) is the heart of enumeration and hotplug: it handles both root hubs and external hubs uniformly.
+
+## Hub architecture
+
+```mermaid
+flowchart TB
+  UP["Upstream port<br/>(to host)"] --> REP["Hub repeater<br/>(forwards traffic)"]
+  UP --> CTRL["Hub controller<br/>(EP0 + interrupt EP for status)"]
+  REP --> TT["Transaction Translator(s)<br/>(HS ↔ FS/LS)"]
+  REP --> DP1["Downstream port 1"]
+  REP --> DP2["Downstream port 2"]
+  TT --> DP3["Downstream port 3 (FS device)"]
+  CTRL -.->|"port status, power, reset"| DP1
+  CTRL -.-> DP2
+  CTRL -.-> DP3
+```
+
+- **Status change endpoint**: an interrupt IN endpoint reporting a bitmap of ports with changes.
+- **Port status**: connection, enable, suspend, over-current, reset, power, speed — each with a *change* bit.
+- **Hub class requests**: `GET_PORT_STATUS`, `SET_PORT_FEATURE(PORT_RESET / PORT_POWER / PORT_SUSPEND)`, `CLEAR_PORT_FEATURE(C_PORT_CONNECTION ...)`.
+- **TT**: single-TT (shared by all ports) or multi-TT (one per port, better for many FS devices).
+
+## Linux hub driver flow
+
+```mermaid
+sequenceDiagram
+  participant HUB as Hub interrupt EP / root hub
+  participant HD as hub_irq → hub_event (workqueue)
+  participant P as port handling
+  participant CORE as USB core
+  HUB->>HD: status change bitmap (port 3)
+  HD->>P: GET_PORT_STATUS(3)
+  P->>P: connect change → debounce (stable 100 ms)
+  P->>P: SET_PORT_FEATURE(PORT_RESET), wait reset complete, read speed
+  P->>CORE: hub_port_connect → usb_alloc_dev, hub_port_init (address + descriptors)
+  CORE->>CORE: usb_new_device → driver binding
+  P->>HD: CLEAR_PORT_FEATURE(C_PORT_CONNECTION)
+```
+
+Hub events are processed in the `hub_event` work item on a dedicated workqueue (historically the `khubd` thread).
+
+## USB 3.x hubs are two hubs
+
+A USB 3 hub contains a **USB 2.0 hub** and a **SuperSpeed hub** in one package, sharing connectors. Linux enumerates both:
+
+```bash
+lsusb -t
+# /:  Bus 02.Port 1: Dev 1, Class=root_hub, Driver=xhci-hcd/4p, 5000M
+#     |__ Port 2: Dev 3, If 0, Class=Hub, Driver=hub/4p, 5000M
+# /:  Bus 01.Port 1: Dev 1, Class=root_hub, Driver=xhci-hcd/4p, 480M
+#     |__ Port 2: Dev 2, If 0, Class=Hub, Driver=hub/4p, 480M
+```
+
+Each xHCI controller similarly registers two root hubs (USB 2 bus and USB 3 bus). The ports that share a connector are **peers**; `/sys/.../port2/peer` links them, which matters for power management (both must be off before turning off VBUS).
+
+## Ports in sysfs
+
+```bash
+ls /sys/bus/usb/devices/1-0:1.0/          # usb1-port1 ... (root hub ports)
+P=/sys/bus/usb/devices/1-0:1.0/usb1-port2
+cat $P/connect_type        # hotplug / hardwired / not used
+cat $P/over_current_count
+cat $P/state 2>/dev/null   # port state (newer kernels)
+echo 1 > $P/disable        # logically disable port (power off if hub supports per-port power)
+cat $P/quirks
+```
+
+## Port power control
+
+- **Per-port power switching**: some hubs can switch VBUS per port; others gang all ports or cannot switch at all.
+- Linux may power off unused ports when runtime PM allows (`power/control` = `auto`, `pm_qos_no_power_off` = 0).
+- Tools like `uhubctl` use hub class requests to toggle port power — useful for automated testing.
+
+```bash
+sudo uhubctl                       # list hubs with per-port power support
+sudo uhubctl -l 1-1 -p 2 -a cycle  # power cycle port 2 of hub 1-1
+```
+
+## Debugging
+
+```bash
+dmesg -w | grep -E 'hub|usb [0-9]-'
+echo 'file hub.c +p' | sudo tee /sys/kernel/debug/dynamic_debug/control   # verbose hub messages
+cat /sys/kernel/debug/usb/devices | grep -A2 'Cls=09'
+```
+
+| Message | Meaning |
+|---|---|
+| `hub 1-1:1.0: USB hub found` / `4 ports detected` | Hub bound |
+| `usb 1-1-port2: over-current condition` | Over-current on that port |
+| `usb 1-1-port3: disabled by hub (EMI?), re-enabling...` | Signal problem on port; often cable/EMI |
+| `usb 1-1-port1: Cannot enable. Maybe the USB cable is bad?` | Enumeration failed after retries |
+| `hub 1-1:1.0: hub_ext_port_status failed (err = -71)` | Hub itself unreachable — upstream link problem |

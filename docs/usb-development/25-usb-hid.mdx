@@ -1,0 +1,138 @@
+---
+title: USB HID
+description: The Human Interface Device class — report descriptors and their items, input/output/feature reports, boot protocol, the Linux HID stack (usbhid, hid-core, hid-generic, hidraw, uhid), writing quirks and HID drivers, and building a HID gadget with f_hid.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Read a HID report descriptor and understand usage pages and usages.
+  - Explain the path of a HID report from the device to an input event.
+  - Access HID devices with hidraw and inject devices with uhid.
+  - Implement a keyboard gadget with f_hid.
+related:
+  - usb-development/usb-class-driver
+  - linux-device-driver/input-driver
+  - usb-development/usb-transfer-types
+  - usb-development/usb-gadget
+references:
+  - USB-IF, Device Class Definition for Human Interface Devices (HID), Version 1.11
+  - USB-IF, HID Usage Tables — https://usb.org/document-library/hid-usage-tables-15
+  - Linux kernel documentation, "Human Interface Devices (HID)" — https://docs.kernel.org/hid/index.html
+  - Linux kernel documentation, "Linux USB HID gadget driver" — https://docs.kernel.org/usb/gadget_hid.html
+---
+
+## Overview
+
+**HID** covers keyboards, mice, game controllers, touchscreens, sensors, UPSes, and many custom devices that exchange small reports. Its strength is the **report descriptor**: the device describes the layout and meaning of its data, so a generic host driver can interpret it. HID is transport-independent: the same HID core serves USB, Bluetooth, I2C-HID and virtual devices.
+
+## Report descriptor
+
+```text title="Boot keyboard report descriptor (annotated)"
+05 01        Usage Page (Generic Desktop)
+09 06        Usage (Keyboard)
+A1 01        Collection (Application)
+05 07          Usage Page (Keyboard/Keypad)
+19 E0 29 E7    Usage Min (Left Ctrl) .. Max (Right GUI)
+15 00 25 01    Logical Min 0, Max 1
+75 01 95 08    Report Size 1, Count 8
+81 02          Input (Data, Var, Abs)       ; 1 byte modifiers
+95 01 75 08    Count 1, Size 8
+81 01          Input (Constant)             ; reserved byte
+95 05 75 01    Count 5, Size 1
+05 08 19 01 29 05  Usage Page (LEDs), Usage 1..5
+91 02          Output (Data, Var, Abs)      ; LED states from host
+95 01 75 03 91 01  Output padding 3 bits
+95 06 75 08    Count 6, Size 8
+15 00 25 65    Logical 0..101
+05 07 19 00 29 65  Usage Page (Keyboard), Usage 0..101
+81 00          Input (Data, Array)          ; 6 key codes
+C0           End Collection
+```
+
+| Concept | Meaning |
+|---|---|
+| Usage page / usage | What a field means (Generic Desktop → X axis, Keyboard → key 'A') |
+| Report size/count | Bits per field, number of fields |
+| Input / Output / Feature | Device→host data, host→device data, configuration data (via control transfers) |
+| Report ID | Prefix byte distinguishing multiple report layouts |
+| Boot protocol | Fixed simple format for keyboards/mice usable by BIOS (subclass 1, protocol 1/2) |
+
+## Linux HID stack
+
+```mermaid
+flowchart TB
+  DEV["USB HID device<br/>interrupt IN endpoint"] --> UH["usbhid<br/>(USB transport, URBs, GET/SET_REPORT)"]
+  BT["Bluetooth HIDP"] --> CORE
+  I2C["i2c-hid"] --> CORE
+  UHID["uhid (user-space devices)"] --> CORE
+  UH --> CORE["hid-core<br/>parse report descriptor,<br/>map usages"]
+  CORE --> SPEC["Device driver:<br/>hid-generic or specific<br/>(hid-multitouch, hid-logitech-*, hid-sony ...)"]
+  SPEC --> INPUT["hid-input → input subsystem<br/>/dev/input/eventX"]
+  CORE --> RAW["hidraw → /dev/hidrawN<br/>(raw reports to user space)"]
+```
+
+## Accessing HID from user space
+
+```bash
+ls /sys/bus/hid/devices/                     # 0003:046D:C52B.0001 (bus:VID:PID.instance)
+cat /sys/bus/hid/devices/*/report_descriptor | xxd | head
+sudo evtest /dev/input/event5                # decoded input events
+sudo hid-decode /sys/bus/hid/devices/0003:*/report_descriptor 2>/dev/null   # from hid-tools
+```
+
+```c title="hidraw: send an output report and read input"
+#include <fcntl.h>
+#include <linux/hidraw.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+int main(void)
+{
+	int fd = open("/dev/hidraw0", O_RDWR);
+	struct hidraw_devinfo info;
+	unsigned char out[2] = { 0x00, 0x02 };   /* report ID 0, payload */
+	unsigned char in[64];
+
+	ioctl(fd, HIDIOCGRAWINFO, &info);
+	printf("bus %d vid %04hx pid %04hx\n", info.bustype, info.vendor, info.product);
+	write(fd, out, sizeof(out));
+	ssize_t n = read(fd, in, sizeof(in));   /* blocks until an input report arrives */
+	printf("got %zd bytes\n", n);
+	close(fd);
+	return 0;
+}
+```
+
+`uhid` (`/dev/uhid`) does the reverse: user space creates a virtual HID device (used by BlueZ for BLE HID and by test suites).
+
+## Quirks and specific drivers
+
+Broken devices are handled by quirks (`usbhid.quirks=VID:PID:flags`, e.g. `0x4` = `HID_QUIRK_NOGET`) or by a HID driver that fixes the report descriptor in `report_fixup()` or processes reports in `raw_event()`. HID-BPF (6.3+) allows fixing descriptors with eBPF programs without a kernel driver.
+
+## HID gadget (board acts as keyboard)
+
+```bash title="Configure f_hid"
+G=/sys/kernel/config/usb_gadget/g1
+mkdir -p $G/functions/hid.kbd
+echo 1 > $G/functions/hid.kbd/protocol      # keyboard
+echo 1 > $G/functions/hid.kbd/subclass      # boot interface
+echo 8 > $G/functions/hid.kbd/report_length
+printf '\x05\x01\x09\x06\xa1\x01\x05\x07\x19\xe0\x29\xe7\x15\x00\x25\x01\x75\x01\x95\x08\x81\x02\x95\x01\x75\x08\x81\x03\x95\x06\x75\x08\x15\x00\x25\x65\x05\x07\x19\x00\x29\x65\x81\x00\xc0' \
+  > $G/functions/hid.kbd/report_desc
+ln -s $G/functions/hid.kbd $G/configs/c.1/
+```
+
+```bash title="Type the letter 'a' on the host"
+printf '\x00\x00\x04\x00\x00\x00\x00\x00' > /dev/hidg0   # key down: usage 0x04 = 'a'
+printf '\x00\x00\x00\x00\x00\x00\x00\x00' > /dev/hidg0   # key up
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Device works but some buttons missing | Report descriptor uses usages hid-input does not map — needs specific driver or HID-BPF fix |
+| `hid-generic: probe failed -32` / timeouts at boot | Device STALLs GET_REPORT/SET_IDLE — use quirks |
+| hidg write returns `EAGAIN`/blocks | Host not polling (not configured, suspended) |
+| hidraw permission denied | udev rule needed (`KERNEL=="hidraw*"`, `ATTRS{idVendor}==...`) |

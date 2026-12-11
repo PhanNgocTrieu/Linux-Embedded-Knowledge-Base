@@ -1,0 +1,166 @@
+---
+title: USB Role Switch
+description: The Linux USB role switch class — providers and consumers, the usb_role_switch API, connecting role sources to controllers through fwnode graphs, the sysfs interface, writing a role-switch provider, and integrating role notifications into user space.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain the provider/consumer model of the USB role switch class.
+  - Use the usb_role_switch API to register a switch and to set roles from a source driver.
+  - Describe role-switch connections in the device tree with graph endpoints.
+  - Observe role changes from user space and integrate them with a USB manager.
+related:
+  - usb-development/usb-drd
+  - usb-development/type-c
+  - usb-development/usb-otg
+  - usb-development/usb-manager-architecture
+  - embedded-linux/device-tree-integration
+references:
+  - Linux kernel documentation, "USB Type-C connector class — USB Role Switch" — https://docs.kernel.org/driver-api/usb/typec.html
+  - include/linux/usb/role.h and drivers/usb/roles/class.c in the kernel source tree
+  - Linux kernel ABI documentation, sysfs-class-usb_role — https://docs.kernel.org/admin-guide/abi-testing.html
+---
+
+## Overview
+
+Several different components may know which USB data role a port should have: a Type-C port controller after CC detection, a GPIO-based connector driver reading ID/VBUS, an extcon, a PMIC, or user space. Several different controllers may need to act on it: DWC3, CDNS3, ChipIdea, a USB mux. The **USB role switch class** (`drivers/usb/roles/`, since 4.19) decouples them: a **provider** (the controller or mux) registers a switch; a **consumer** (the role source) looks it up and calls `usb_role_switch_set_role()`.
+
+## Model
+
+```mermaid
+flowchart LR
+  subgraph Sources["Consumers (role sources)"]
+    TCPM["Type-C: tcpm / ucsi / fusb302 / tps6598x"]
+    CONN["usb-conn-gpio (ID/VBUS GPIOs)"]
+    US["User space (sysfs, if allowed)"]
+  end
+  subgraph Class["usb_role_switch class"]
+    SW["struct usb_role_switch<br/>/sys/class/usb_role/NAME/role"]
+  end
+  subgraph Providers["Providers"]
+    DWC3["dwc3 (drd.c)"]
+    CDNS["cdns3"]
+    CI["chipidea"]
+    MUX["intel_xhci_usb_role_switch,<br/>GPIO/ext mux drivers"]
+  end
+  TCPM -->|"set_role"| SW
+  CONN -->|"set_role"| SW
+  US -->|"write role"| SW
+  SW -->|"desc.set()"| DWC3
+  SW -.-> CDNS
+  SW -.-> CI
+  SW -.-> MUX
+```
+
+Roles: `USB_ROLE_NONE`, `USB_ROLE_HOST`, `USB_ROLE_DEVICE`.
+
+## Provider API
+
+```c title="Registering a role switch in a controller driver"
+#include <linux/usb/role.h>
+
+static int demo_role_set(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct demo_ctrl *c = usb_role_switch_get_drvdata(sw);
+
+	/* do the heavy lifting in a work item; this may be called from a source's IRQ thread */
+	c->pending_role = role;
+	queue_work(system_freezable_wq, &c->role_work);
+	return 0;
+}
+
+static enum usb_role demo_role_get(struct usb_role_switch *sw)
+{
+	struct demo_ctrl *c = usb_role_switch_get_drvdata(sw);
+
+	return c->current_role;
+}
+
+static int demo_register_role_switch(struct demo_ctrl *c)
+{
+	struct usb_role_switch_desc desc = {
+		.fwnode = dev_fwnode(c->dev),       /* matched via graph/fwnode by consumers */
+		.set = demo_role_set,
+		.get = demo_role_get,
+		.allow_userspace_control = true,    /* /sys/class/usb_role/.../role writable */
+		.driver_data = c,
+	};
+
+	c->role_sw = usb_role_switch_register(c->dev, &desc);
+	return PTR_ERR_OR_ZERO(c->role_sw);
+}
+/* remove: usb_role_switch_unregister(c->role_sw); */
+```
+
+## Consumer API
+
+```c title="Role source (e.g. a connector or Type-C driver)"
+struct usb_role_switch *sw;
+
+sw = fwnode_usb_role_switch_get(dev_fwnode(dev));   /* follows the graph to the provider */
+if (IS_ERR(sw))
+	return PTR_ERR(sw);           /* -EPROBE_DEFER until the provider registers */
+if (!sw)
+	return -ENODEV;               /* no switch described for this device */
+
+/* in the event handler (process context) */
+usb_role_switch_set_role(sw, id_grounded ? USB_ROLE_HOST :
+			     vbus_present ? USB_ROLE_DEVICE : USB_ROLE_NONE);
+
+/* teardown */
+usb_role_switch_put(sw);
+```
+
+Other helpers: `usb_role_switch_get(dev)` (DT `usb-role-switch` phandle or graph), `usb_role_switch_get_role()`, `usb_role_string()`.
+
+<Callout type="version">
+`usb_role_switch_get()` and `fwnode_usb_role_switch_get()` return `NULL` when no switch is described and an `ERR_PTR` on failure; check both cases. Earlier kernels (≤ 5.x) differed in details — read `drivers/usb/roles/class.c` of your kernel.
+</Callout>
+
+## Device tree connection
+
+```dts
+&usb_dwc3_0 {
+	usb-role-switch;                         /* provider */
+	port { drd_ep: endpoint { remote-endpoint = <&conn_ep>; }; };
+};
+
+connector {                                  /* consumer: usb-conn-gpio or Type-C connector */
+	compatible = "gpio-usb-b-connector", "usb-b-connector";
+	id-gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>;
+	port { conn_ep: endpoint { remote-endpoint = <&drd_ep>; }; };
+};
+```
+
+For Type-C, the `usb-c-connector` node's port 0 (USB 2/3 data) connects to the controller in the same way — see [Type-C](/docs/usb-development/type-c).
+
+## sysfs and user space
+
+```bash
+ls /sys/class/usb_role/
+# 38100000.usb-role-switch
+cat /sys/class/usb_role/38100000.usb-role-switch/role       # device
+udevadm monitor --kernel --subsystem-match=usb_role          # change events on role changes
+```
+
+A USB manager can subscribe to these uevents (via udev/sd-device or netlink) to start/stop gadget configuration and host-side services:
+
+```mermaid
+sequenceDiagram
+  participant K as Kernel role switch
+  participant UD as udev
+  participant M as USB manager
+  K->>UD: uevent CHANGE (usb_role), role=host
+  UD->>M: sd-device monitor callback
+  M->>M: read role attribute, stop gadget services, start host services
+  M-->>M: publish new state on D-Bus (e.g. RoleChanged signal)
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Connector driver defers forever | Provider never registered (missing `usb-role-switch` property or driver) |
+| Writing `role` returns `EOPNOTSUPP` | `allow_userspace_control` false — role owned by kernel source |
+| Role set but nothing happens | Provider's `set` only queues work that fails — check dmesg of controller driver |
+| Two sources fight over the role | Both GPIO connector and Type-C configured — keep one source |

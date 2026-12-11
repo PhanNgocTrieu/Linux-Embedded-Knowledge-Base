@@ -1,0 +1,139 @@
+---
+title: USB Power Management
+description: Power management across the USB stack — bus suspend and resume, remote wakeup, Link Power Management (L1, U1/U2), runtime autosuspend of USB devices and interfaces in Linux, driver support with usb_autopm, host controller and gadget-side PM, VBUS and charging, and debugging PM issues.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain USB suspend/resume, remote wakeup and link power states.
+  - Configure and observe USB runtime autosuspend in Linux.
+  - Add autosuspend support to a USB interface driver.
+  - Debug devices that fail after suspend or prevent system sleep.
+related:
+  - linux-device-driver/runtime-pm
+  - linux-device-driver/power-management
+  - usb-development/usb-core
+  - usb-development/usb-hub
+  - usb-development/type-c
+references:
+  - Linux kernel documentation, "Power Management for USB" — https://docs.kernel.org/driver-api/usb/power-management.html
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 7.1.7.6 "Suspending", Ch. 9.1.1.6; USB 2.0 LPM ECN
+  - Universal Serial Bus 3.2 Specification — Ch. 7.2.4 "Link Power Management"
+---
+
+## Overview
+
+USB defines power-saving at several levels: a device can be **suspended** (bus idle, < 2.5 mA draw), a link can enter **low-power link states** between transfers, and the host can **remotely be woken** by a device. Linux integrates these into **runtime PM**: idle USB devices autosuspend, and the suspend propagates up through hubs to the host controller, which can then power down too.
+
+## Power states
+
+| Level | USB 2.0 | USB 3.x | Exit latency |
+|---|---|---|---|
+| Active | L0 | U0 | — |
+| Link idle between packets | L1 (LPM, "sleep") | U1, U2 | µs (U1) to ms (U2) |
+| Suspended | L2 (suspend) | U3 | ms (resume signaling ~20 ms) |
+| Disconnected/off | L3 | — | Re-enumeration |
+
+**Remote wakeup**: a suspended device (configuration attribute bit 5 + host enabled it via `SET_FEATURE(DEVICE_REMOTE_WAKEUP)`) can signal resume — e.g. a keyboard key wakes the PC, a network adapter receives a wake packet.
+
+## Runtime PM hierarchy in Linux
+
+```mermaid
+flowchart BT
+  I1["Interface 1-1:1.0<br/>(driver: usb_autopm_get/put)"] --> D1["Device 1-1<br/>autosuspend after delay"]
+  I2["Interface 1-1:1.1"] --> D1
+  D1 --> HUBI["Hub interface 1-0:1.0"]
+  D2["Device 1-2 (suspended)"] --> HUBI
+  HUBI --> RH["Root hub usb1"]
+  RH --> HCD["xHCI controller<br/>(platform/PCI runtime PM,<br/>can power off when all ports idle)"]
+```
+
+A device can suspend only when **all its interfaces are idle** (usage counts zero), and a hub only when all its children are suspended. This is the general runtime PM model from [Runtime PM](/docs/linux-device-driver/runtime-pm) applied to the USB tree.
+
+## Controlling autosuspend
+
+```bash
+D=/sys/bus/usb/devices/1-1
+cat $D/power/control              # 'on' = never autosuspend, 'auto' = allowed
+cat $D/power/autosuspend_delay_ms # default 2000 (usbcore.autosuspend=2 seconds)
+cat $D/power/runtime_status       # active / suspended
+cat $D/power/wakeup               # enabled/disabled remote wakeup
+cat $D/power/level 2>/dev/null    # legacy
+cat $D/power/usb2_hardware_lpm $D/power/usb3_hardware_lpm_u1 2>/dev/null
+echo auto > $D/power/control      # enable autosuspend for this device
+
+# Global default delay (seconds) at boot: usbcore.autosuspend=5 ; -1 disables
+```
+
+udev rules or tools (TLP, powertop) set `power/control=auto` for known-good devices. Many devices are left at `on` by default because buggy firmware may not resume correctly.
+
+## Driver support
+
+```c title="Interface driver with autosuspend"
+static struct usb_driver demo_driver = {
+	.name = "demo",
+	.probe = demo_probe,
+	.disconnect = demo_disconnect,
+	.suspend = demo_suspend,          /* stop URBs, save state */
+	.resume = demo_resume,            /* restart URBs */
+	.reset_resume = demo_reset_resume,/* device was reset during resume: reinit */
+	.supports_autosuspend = 1,
+	.id_table = demo_ids,
+};
+
+static int demo_suspend(struct usb_interface *intf, pm_message_t message)
+{
+	struct demo *d = usb_get_intfdata(intf);
+
+	/* PMSG_IS_AUTO(message): runtime autosuspend; may refuse with -EBUSY if busy */
+	if (PMSG_IS_AUTO(message) && demo_is_busy(d))
+		return -EBUSY;
+	usb_kill_anchored_urbs(&d->submitted);
+	return 0;
+}
+
+static int demo_resume(struct usb_interface *intf)
+{
+	struct demo *d = usb_get_intfdata(intf);
+
+	return demo_start_rx(d);          /* resubmit interrupt/bulk IN URBs */
+}
+
+/* I/O paths */
+ret = usb_autopm_get_interface(intf);   /* resume (sleeps) and hold */
+/* ... transfer ... */
+usb_autopm_put_interface(intf);         /* allow autosuspend after delay */
+/* from atomic context: usb_autopm_get_interface_async / _put_interface_async */
+/* mark activity: usb_mark_last_busy(udev) */
+```
+
+Network drivers (usbnet) and HID use these to autosuspend when the interface is down or idle and enable remote wakeup so incoming data resumes the device.
+
+## Host controller and system sleep
+
+- When all root-hub ports are suspended, the HCD can enter runtime suspend; platform glue may gate clocks and power off the PHY.
+- During **system suspend**, USB devices are suspended in child-to-parent order; devices with `power/wakeup` enabled keep remote wakeup armed, and the controller's wake interrupt must be enabled for wake-from-USB.
+- On resume, devices that lost power (or are flagged `reset_resume`) are reset and re-initialized; a USB storage device losing power across suspend may be re-enumerated as a new disk.
+
+## Gadget side
+
+- Bus suspend from the host calls the function's `suspend()`; functions stop TX. With `bmAttributes` remote-wakeup and host permission, the gadget can call `usb_gadget_wakeup()` (and for SuperSpeed, function remote wakeup — `usb_func_wakeup()`, improved in 6.x kernels).
+- The UDC (e.g. DWC3) can enter low power while the host suspends the link; the board itself may continue running.
+- VBUS presence tells the device whether a host is attached; Type-C/PD determines charging current — see [Type-C](/docs/usb-development/type-c).
+
+## Debugging
+
+```bash
+grep -r . /sys/bus/usb/devices/*/power/runtime_status 2>/dev/null | head
+echo 'module usbcore +p' > /sys/kernel/debug/dynamic_debug/control
+dmesg | grep -iE 'suspend|resume|reset-resume|wakeup'
+cat /sys/kernel/debug/wakeup_sources | grep -i usb
+powertop --auto-tune     # on PCs; review what it changes
+```
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Device stops working after a few seconds idle | Firmware does not resume properly | `power/control=on` or quirk `USB_QUIRK_RESET_RESUME` / no autosuspend |
+| System wakes immediately from suspend | Device with remote wakeup generating events | Disable `power/wakeup` for that device |
+| `usb 1-1: reset high-speed USB device` after resume | Device lost state (reset_resume) | Expected for some devices; driver must handle `reset_resume` |
+| Disconnect/reconnect storms with LPM | Device advertises LPM but does not support it well | Quirk `k` (no LPM) |

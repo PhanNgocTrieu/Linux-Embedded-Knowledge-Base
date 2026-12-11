@@ -1,0 +1,215 @@
+---
+title: Network Device Driver
+description: Writing network drivers — struct net_device and net_device_ops, sk_buff management, transmit path and queue flow control, NAPI receive, link state, ethtool and statistics, with how USB network drivers fit in.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Allocate and register a net_device and implement open/stop/start_xmit.
+  - Manage sk_buffs on transmit and receive.
+  - Use NAPI for efficient receive and netif queue control for transmit.
+  - Report link state and statistics; debug with ip, ethtool and tcpdump.
+related:
+  - linux-fundamentals/networking
+  - linux-kernel/softirq
+  - linux-system-programming/socket-programming
+  - usb-development/usb-ncm
+  - usb-development/usb-ecm
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 17 "Network Drivers"
+  - Sreekrishnan Venkateswaran, Essential Linux Device Drivers — Ch. 15 "Network Interface Cards"
+  - Linux kernel documentation, "NAPI" — https://docs.kernel.org/networking/napi.html
+  - Linux kernel documentation, "Network Devices, the Kernel, and You!" — https://docs.kernel.org/networking/netdevices.html
+  - drivers/net/usb/usbnet.c and drivers/net/veth.c in the kernel source tree
+---
+
+## Overview
+
+A network driver connects hardware that sends and receives packets to the kernel network stack. It does not appear in `/dev`; instead it registers a **`struct net_device`**, which becomes an interface like `eth0` or `usb0`. The stack calls the driver to transmit; the driver hands received packets to the stack.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph Stack["Network stack"]
+    QD["qdisc / TX queue"]
+    RX["netif_receive_skb / napi_gro_receive<br/>→ IP → TCP/UDP → sockets"]
+  end
+  subgraph Driver["Driver"]
+    OPS["net_device_ops<br/>ndo_open, ndo_stop, ndo_start_xmit,<br/>ndo_get_stats64, ndo_set_rx_mode"]
+    TXR["TX ring + completion"]
+    NAPI["NAPI poll()"]
+    IRQ["IRQ handler"]
+  end
+  HW["MAC hardware / USB endpoint"]
+  QD -->|"ndo_start_xmit(skb)"| OPS --> TXR --> HW
+  HW -->|"TX done IRQ"| IRQ
+  HW -->|"RX IRQ"| IRQ --> NAPI
+  NAPI -->|"skb"| RX
+  IRQ -->|"netif_wake_queue()"| QD
+```
+
+## Key structures
+
+| Structure | Role |
+|---|---|
+| `struct net_device` | Interface: name, MTU, MAC address, flags, queues, stats, `netdev_ops`, `ethtool_ops` |
+| `struct sk_buff` | A packet: data pointers (`head`, `data`, `tail`, `end`), length, protocol, device |
+| `struct napi_struct` | Polling context for receive |
+| `struct net_device_ops` | Driver callbacks |
+
+### sk_buff layout
+
+```mermaid
+flowchart LR
+  H["head"] --> HR["headroom<br/>(space to push headers)"]
+  HR --> D["data → packet bytes (len)"]
+  D --> TR["tailroom"]
+  TR --> E["end → skb_shared_info<br/>(frags, gso)"]
+```
+
+`skb_push()` prepends headers into headroom, `skb_put()` appends data at the tail, `skb_pull()` strips headers, `skb_reserve()` reserves headroom on allocation.
+
+## Implementation: skeleton of a network driver
+
+```c title="demo_net.c (essentials)"
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/etherdevice.h>
+#include <linux/module.h>
+#include <linux/netdevice.h>
+
+struct demo_priv {
+	struct net_device *ndev;
+	struct napi_struct napi;
+	/* rings, registers, lock... */
+};
+
+static int demo_open(struct net_device *ndev)
+{
+	struct demo_priv *p = netdev_priv(ndev);
+
+	/* power up PHY/MAC, fill RX ring, request IRQ */
+	napi_enable(&p->napi);
+	netif_carrier_on(ndev);            /* real HW: from PHY link-change callback */
+	netif_start_queue(ndev);
+	return 0;
+}
+
+static int demo_stop(struct net_device *ndev)
+{
+	struct demo_priv *p = netdev_priv(ndev);
+
+	netif_stop_queue(ndev);
+	napi_disable(&p->napi);
+	netif_carrier_off(ndev);
+	/* stop DMA, free rings */
+	return 0;
+}
+
+static netdev_tx_t demo_start_xmit(struct sk_buff *skb, struct net_device *ndev)
+{
+	/* Real HW: map skb for DMA, write TX descriptor, ring doorbell.
+	 * If the ring becomes full: netif_stop_queue(ndev) and wake it from TX-complete IRQ. */
+	ndev->stats.tx_packets++;
+	ndev->stats.tx_bytes += skb->len;
+	dev_kfree_skb_any(skb);            /* free after HW is done (here: immediately) */
+	return NETDEV_TX_OK;
+}
+
+static int demo_poll(struct napi_struct *napi, int budget)
+{
+	struct demo_priv *p = container_of(napi, struct demo_priv, napi);
+	int done = 0;
+
+	while (done < budget /* && rx descriptor ready */) {
+		struct sk_buff *skb = napi_alloc_skb(napi, 1514);
+		if (!skb)
+			break;
+		/* copy or attach received frame, then: */
+		skb->protocol = eth_type_trans(skb, p->ndev);
+		napi_gro_receive(napi, skb);
+		done++;
+		break;                         /* demo: no real hardware */
+	}
+	if (done < budget)
+		napi_complete_done(napi, done);   /* re-enable RX IRQ here */
+	return done;
+}
+
+static const struct net_device_ops demo_netdev_ops = {
+	.ndo_open            = demo_open,
+	.ndo_stop            = demo_stop,
+	.ndo_start_xmit      = demo_start_xmit,
+	.ndo_set_mac_address = eth_mac_addr,
+	.ndo_validate_addr   = eth_validate_addr,
+};
+
+static struct net_device *demo_ndev;
+
+static int __init demo_net_init(void)
+{
+	struct demo_priv *p;
+	int ret;
+
+	demo_ndev = alloc_etherdev(sizeof(struct demo_priv));   /* ether_setup defaults */
+	if (!demo_ndev)
+		return -ENOMEM;
+	p = netdev_priv(demo_ndev);
+	p->ndev = demo_ndev;
+	demo_ndev->netdev_ops = &demo_netdev_ops;
+	eth_hw_addr_random(demo_ndev);                          /* locally administered MAC */
+	netif_napi_add(demo_ndev, &p->napi, demo_poll);         /* 6.1+: no weight argument */
+
+	ret = register_netdev(demo_ndev);                       /* interface 'eth%d' appears */
+	if (ret) {
+		free_netdev(demo_ndev);
+		return ret;
+	}
+	return 0;
+}
+
+static void __exit demo_net_exit(void)
+{
+	unregister_netdev(demo_ndev);
+	free_netdev(demo_ndev);
+}
+
+module_init(demo_net_init);
+module_exit(demo_net_exit);
+MODULE_LICENSE("GPL");
+```
+
+### Execution sequence
+1. **Registration**: `alloc_etherdev()` allocates the `net_device` plus private area; `register_netdev()` makes the interface visible (`ip link`).
+2. **`ip link set eth0 up`** → `ndo_open()`: enable hardware, NAPI and the TX queue.
+3. **Transmit**: the stack calls `ndo_start_xmit()` with one skb. The driver queues it to hardware and returns `NETDEV_TX_OK`. If the ring is full, it stops the queue; the TX-complete interrupt frees skbs and wakes the queue.
+4. **Receive**: RX IRQ → disable RX IRQ → `napi_schedule()` → `poll()` in softirq pulls up to `budget` packets, sets `skb->protocol` and passes them up with `napi_gro_receive()`.
+
+## How USB network drivers fit
+
+USB network devices use the same `net_device` model:
+- **Host side** (`drivers/net/usb/`): the generic **usbnet** framework implements `ndo_start_xmit` with bulk-OUT URBs and receive with bulk-IN URBs; minidrivers like `cdc_ncm`, `cdc_ether`, `rndis_host` handle framing.
+- **Device side** (gadget): `u_ether.c` provides the `usb0` interface for the `f_ncm`, `f_ecm`, `f_rndis` functions.
+
+See [USB NCM](/docs/usb-development/usb-ncm) and [USB ECM](/docs/usb-development/usb-ecm).
+
+## Testing and debugging
+
+```bash
+ip -d link show eth0                      # flags, MTU, driver-specific details
+ethtool -i eth0                           # driver name/version/bus info
+ethtool -S eth0                           # driver statistics
+ip -s -s link show eth0                   # errors, drops
+tcpdump -i eth0 -n -e                     # frames with MAC headers
+ethtool -k eth0                           # offloads (checksum, TSO, GRO)
+cat /proc/net/softnet_stat                # per-CPU RX backlog drops (column 2)
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `NETDEV WATCHDOG: eth0: transmit queue 0 timed out` | Queue stopped and never woken (TX completion lost) |
+| Interface up but no traffic | Carrier off — PHY link not reported (`netif_carrier_on`) |
+| Kernel warns about `skb` freed in IRQ | Use `dev_kfree_skb_any()`/`dev_consume_skb_irq()` in atomic context |
+| RX drops at high load | NAPI budget, ring too small, or CPU saturated in softirq |

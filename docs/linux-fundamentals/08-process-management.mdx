@@ -1,0 +1,152 @@
+---
+title: Process Management
+description: What a process is, its life cycle and states, the process tree, priorities and scheduling classes, and how to inspect and control processes from the command line.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Define a process and list the resources the kernel tracks for it.
+  - Explain process states (R, S, D, T, Z) and transitions between them.
+  - Understand the parent/child tree, orphans, zombies and PID 1's role.
+  - Inspect, prioritize and terminate processes; read /proc/PID.
+related:
+  - linux-fundamentals/thread-management
+  - linux-system-programming/process-creation
+  - linux-system-programming/fork-and-exec
+  - linux-system-programming/signals
+  - linux-kernel/process-scheduler
+references:
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 8 "A Closer Look at Processes and Resource Utilization"
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 6 "Processes", Ch. 26 "Monitoring Child Processes"
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 3 "Process Management"
+  - proc(5) manual page — https://man7.org/linux/man-pages/man5/proc.5.html
+---
+
+## Overview
+
+A **process** is a program in execution: code plus the state needed to run it. Linux runs hundreds of processes at once by giving each its own virtual address space and time-slicing the CPUs between them. In the kernel, every process (and every thread) is described by a `struct task_struct` (`include/linux/sched.h`).
+
+## Definition
+
+> A process is an instance of a program with its own virtual address space, a set of open files, credentials, signal handlers, and one or more threads of execution, identified by a PID.
+
+What the kernel tracks per process:
+
+| Resource | Where to see it |
+|---|---|
+| PID, parent PID, process group, session | `ps -o pid,ppid,pgid,sid` |
+| Virtual memory map | `/proc/PID/maps`, `/proc/PID/smaps` |
+| Open files | `/proc/PID/fd/`, `lsof -p PID` |
+| Credentials (UID, GID, capabilities) | `/proc/PID/status` |
+| Scheduling policy and priority | `chrt -p PID`, `/proc/PID/sched` |
+| Signal masks and handlers | `/proc/PID/status` (SigBlk, SigCgt) |
+| Resource limits | `/proc/PID/limits`, `prlimit` |
+| Control group, namespaces | `/proc/PID/cgroup`, `/proc/PID/ns/` |
+
+## Why is it needed?
+
+Processes provide **isolation** (one crash does not corrupt others), **accounting** (CPU and memory per program), and **concurrency** (the CPU is shared fairly or by priority). On embedded systems they also give a unit for supervision: systemd can restart a crashed process and limit its memory.
+
+## Process life cycle and states
+
+```mermaid
+stateDiagram-v2
+  [*] --> Runnable: fork()/clone()
+  Runnable --> Running: scheduler picks task
+  Running --> Runnable: preempted / time slice over
+  Running --> Sleeping_S: wait for event (interruptible)
+  Running --> Sleeping_D: wait for I/O (uninterruptible)
+  Sleeping_S --> Runnable: event or signal
+  Sleeping_D --> Runnable: I/O completes
+  Running --> Stopped: SIGSTOP / SIGTSTP / ptrace
+  Stopped --> Runnable: SIGCONT
+  Running --> Zombie: exit()
+  Zombie --> [*]: parent calls wait()
+```
+
+| `ps` code | State | Meaning |
+|---|---|---|
+| `R` | Running / runnable | On a CPU or in the run queue |
+| `S` | Interruptible sleep | Waiting for an event; signals wake it |
+| `D` | Uninterruptible sleep | Waiting for I/O; ignores signals (cannot be killed until I/O returns) |
+| `T` / `t` | Stopped / traced | Job control or debugger |
+| `Z` | Zombie | Exited; entry kept until the parent reads the exit status |
+| `I` | Idle kernel thread | Kernel threads waiting for work |
+
+Many processes stuck in `D` state usually point to a storage, NFS or driver problem (a driver waiting forever on hardware).
+
+## The process tree
+
+```mermaid
+flowchart TB
+  K["Kernel"] --> P1["PID 1: systemd"]
+  K --> P2["PID 2: kthreadd"]
+  P2 --> KW["kworker/*, ksoftirqd/*,<br/>irq/* threads"]
+  P1 --> J["systemd-journald"]
+  P1 --> U["systemd-udevd"]
+  P1 --> D["dbus-daemon"]
+  P1 --> S["sshd"] --> SH["sshd: user session"] --> B["bash"] --> A["./myapp"]
+  P1 --> APP["usb-manager.service"]
+```
+
+- Every process except PID 1 and PID 2 has a parent.
+- When a parent dies first, its children are **re-parented** to PID 1 (or to the nearest "subreaper", which systemd sets for itself and its user managers).
+- A **zombie** exists because the parent has not called `wait()`; it holds only a PID and exit status. Many zombies indicate a bug in the parent.
+
+## Scheduling: priorities and policies
+
+| Policy | Type | Priority range | Use case |
+|---|---|---|---|
+| `SCHED_OTHER` (`SCHED_NORMAL`) | Fair (EEVDF since 6.6, CFS before) | nice −20 … +19 | Normal applications |
+| `SCHED_BATCH` | Fair, less wakeup preemption | nice | Background CPU-bound jobs |
+| `SCHED_IDLE` | Lowest | — | Run only when idle |
+| `SCHED_FIFO` | Real-time | 1 … 99 | Audio, control loops |
+| `SCHED_RR` | Real-time, round-robin | 1 … 99 | RT with time slicing |
+| `SCHED_DEADLINE` | Earliest-deadline-first | runtime/deadline/period | Periodic RT tasks with guarantees |
+
+A runnable `SCHED_FIFO` task always runs before any `SCHED_OTHER` task. A buggy RT task in an infinite loop can starve the system; the kernel's RT throttling (`/proc/sys/kernel/sched_rt_runtime_us`, 950 ms per 1 s by default) keeps a safety margin. Details: [Process Scheduler](/docs/linux-kernel/process-scheduler).
+
+## Linux commands
+
+```bash
+ps -eo pid,ppid,stat,ni,pri,cls,rtprio,comm --sort=-pcpu | head
+pstree -p                       # process tree with PIDs
+top -H -p $(pgrep myapp)        # per-thread CPU of one process
+cat /proc/$(pgrep -o myapp)/status | grep -E 'State|VmRSS|Threads|Cpus_allowed_list'
+nice -n 10 ./build.sh           # start with lower priority
+renice -n -5 -p 1234            # change priority (negative needs root)
+chrt -f -p 80 1234              # make PID 1234 SCHED_FIFO priority 80
+taskset -cp 2,3 1234            # pin to CPUs 2 and 3
+kill -TERM 1234; kill -KILL 1234
+```
+
+## Practical example: create and observe a zombie
+
+```c title="zombie.c"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+int main(void)
+{
+	pid_t pid = fork();
+	if (pid == 0) {
+		printf("child %d exiting\n", getpid());
+		exit(0);             /* child becomes a zombie... */
+	}
+	printf("parent %d sleeping, check: ps -o pid,stat,comm -p %d\n", getpid(), pid);
+	sleep(30);               /* ...because the parent does not call wait() */
+	return 0;                /* when the parent exits, init reaps the zombie */
+}
+```
+
+Run it and in another terminal `ps -o pid,stat,comm -p <child>` shows `Z`. Fix: call `waitpid()` or handle `SIGCHLD`. See [Process Creation](/docs/linux-system-programming/process-creation).
+
+## Common problems
+
+| Symptom | Cause | Action |
+|---|---|---|
+| Process cannot be killed with `kill -9` | Stuck in `D` state inside a driver | Check `cat /proc/PID/stack` (root) and `dmesg`; fix the driver |
+| Load average high but CPU idle | Many tasks in `D` state (I/O) | `ps -eo stat,comm \| grep ^D`, check storage |
+| System unresponsive | RT task spinning | Check `chrt -p`, RT throttling, use `top` with priority column |
+| Zombies accumulate | Parent does not reap children | Fix `SIGCHLD` handling in parent |

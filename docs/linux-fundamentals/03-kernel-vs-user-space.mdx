@@ -1,0 +1,194 @@
+---
+title: Linux Kernel vs User Space
+description: The privilege boundary between user space and kernel space — CPU modes, address-space split, the ways to cross the boundary, and how data is copied safely.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain how the CPU enforces the user/kernel boundary (privilege levels, MMU).
+  - List every legitimate way user space communicates with the kernel.
+  - Understand why the kernel must use copy_to_user()/copy_from_user() instead of dereferencing user pointers.
+  - Decide whether a feature belongs in a kernel driver or in a user-space program.
+related:
+  - linux-fundamentals/linux-architecture
+  - linux-system-programming/system-calls
+  - linux-kernel/virtual-memory
+  - linux-device-driver/ioctl
+  - linux-device-driver/sysfs
+references:
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 1.3 "Kernel and user space"
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 2.1, Ch. 3 "System Programming Concepts"
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 5 "System Calls"
+  - Linux kernel documentation, "Memory layout on AArch64 Linux" — https://docs.kernel.org/arch/arm64/memory.html
+  - include/linux/uaccess.h in the kernel source tree
+---
+
+## Overview
+
+Every instruction executed on a Linux machine runs either in **user mode** or in **kernel mode**. Your application, the shell and systemd run in user mode; the scheduler, filesystems and drivers run in kernel mode. The two worlds are separated by hardware: the CPU refuses privileged instructions in user mode and the MMU refuses access to kernel memory from user mode.
+
+## Definition
+
+- **User space** — the set of processes running in unprivileged CPU mode, each with its own virtual address space.
+- **Kernel space** — the kernel's code and data, mapped in a privileged region of every address space, executing in privileged CPU mode.
+
+| CPU | User mode | Kernel mode |
+|---|---|---|
+| Arm64 (AArch64) | EL0 | EL1 (EL2 for hypervisor, EL3 for secure monitor) |
+| x86-64 | Ring 3 | Ring 0 |
+| RISC-V | U-mode | S-mode (M-mode for firmware) |
+
+## Why is it needed?
+
+Without the separation, one buggy pointer in any program could overwrite the page tables or a driver's DMA buffer and take down the entire system — unacceptable for a car, a router or a medical device. The boundary also enables **security**: the kernel checks permissions on every request, so a process running as an ordinary user cannot read another user's files or reprogram the USB controller.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph VA["Virtual address space of one process (Arm64, 48-bit VA)"]
+    direction TB
+    K["0xFFFF_0000_0000_0000 ...<br/>Kernel space<br/>(same for all processes,<br/>accessible only at EL1)"]
+    G["(non-canonical hole)"]
+    U["0x0000_0000_0000_0000 ... 0x0000_FFFF_FFFF_FFFF<br/>User space<br/>text · data · heap · mmap · stack<br/>(private to this process)"]
+    K --- G --- U
+  end
+```
+
+On 64-bit systems the virtual address range is split into a **lower half** (user) and an **upper half** (kernel). Each process has its own page tables for the lower half; the upper half maps the same kernel for everyone. Page-table entries carry a "user accessible" bit; when user code touches a kernel address, the MMU raises a fault and the kernel sends `SIGSEGV`.
+
+<Callout type="note">
+On 32-bit Arm and x86 the classic split is 3 GB user / 1 GB kernel (`CONFIG_VMSPLIT_3G`). That small kernel window is why 32-bit kernels need "highmem" to use more than ~896 MB of RAM — something you still meet on older embedded SoCs.
+</Callout>
+
+## Ways to cross the boundary
+
+```mermaid
+flowchart TB
+  subgraph User["User space"]
+    P["Process"]
+  end
+  subgraph Kernel["Kernel space"]
+    SYS["System call handlers"]
+    VFS["VFS → driver file_operations"]
+    PS["procfs / sysfs / debugfs handlers"]
+    NL["Netlink sockets<br/>(uevents, routing, nl80211)"]
+    EXC["Exception handlers<br/>(page fault, illegal instr.)"]
+    IRQ["Interrupt handlers"]
+  end
+  P -- "syscall (read, write, ioctl, mmap...)" --> SYS
+  SYS --> VFS
+  SYS --> PS
+  P -- "socket(AF_NETLINK)" --> NL
+  P -. "faults (implicit)" .-> EXC
+  NL -. "events to user space" .-> P
+  IRQ -. "wakes sleeping process" .-> P
+```
+
+| Mechanism | Direction | Typical use |
+|---|---|---|
+| System calls | User → kernel (synchronous) | Everything: files, processes, memory, sockets |
+| Device nodes (`/dev/*`) + `read/write/ioctl/mmap` | Both | Talking to a specific driver |
+| sysfs (`/sys`) | Both, one value per file | Device attributes, configuration knobs (e.g. `/sys/class/usb_role/*/role`) |
+| procfs (`/proc`) | Mostly kernel → user | Process info, legacy kernel statistics |
+| Netlink sockets | Both, asynchronous | Network configuration, kernel uevents to udev |
+| Signals | Kernel → user | Notify a process of events (`SIGSEGV`, `SIGCHLD`, `SIGIO`) |
+| Shared memory (`mmap` of a driver buffer) | Both | Zero-copy data paths (video, DMA buffers) |
+| Exceptions | Implicit | Page faults trigger demand paging, copy-on-write |
+
+## Working principles
+
+### Mode switch on a system call
+1. The C library places arguments in registers and executes `svc` (Arm64) or `syscall` (x86-64).
+2. The CPU atomically raises the privilege level, saves the return address, and jumps to a fixed kernel entry vector.
+3. The kernel saves user registers on the task's **kernel stack** (every thread has one, typically 16 KB), validates the syscall number and calls the handler.
+4. On return, registers are restored and `eret` / `sysret` drops back to user mode.
+
+No context switch to another process is required — the kernel runs *in the context of the calling process*. That is why kernel code in a syscall can access `current` (the calling task) and may sleep.
+
+### Copying data safely
+A user pointer passed to the kernel cannot be trusted: it may be `NULL`, point into kernel memory, or point to a page that is not yet mapped. Kernel code must therefore use the accessor functions in `include/linux/uaccess.h`:
+
+```c title="Safe user-memory access in a driver"
+#include <linux/uaccess.h>
+
+static ssize_t demo_write(struct file *file, const char __user *ubuf,
+                          size_t len, loff_t *ppos)
+{
+	char kbuf[64];
+
+	if (len >= sizeof(kbuf))
+		return -EINVAL;
+	/* Returns the number of bytes NOT copied: 0 means success. */
+	if (copy_from_user(kbuf, ubuf, len))
+		return -EFAULT;
+	kbuf[len] = '\0';
+	pr_info("demo: user wrote '%s'\n", kbuf);
+	return len;
+}
+```
+
+- The `__user` annotation marks pointers into user space; the static checker `sparse` (`make C=1`) warns if such a pointer is dereferenced directly.
+- `copy_from_user()` / `copy_to_user()` check that the range is a user address (`access_ok()`), temporarily allow user access (on CPUs with PAN/SMAP protection), and handle page faults gracefully, returning the number of bytes that could not be copied.
+- For single values use `get_user(x, ptr)` and `put_user(x, ptr)`.
+
+## Kernel or user space? A decision guide
+
+| Put it in the **kernel** when… | Put it in **user space** when… |
+|---|---|
+| It must handle interrupts or DMA with tight latency | It is policy: when, which, how often |
+| Many processes must share the device safely | Only one application uses the device |
+| It plugs into an existing kernel framework (net, input, USB gadget, IIO) | A generic interface already exists (`/dev/i2c-*`, `/dev/spidev*`, libgpiod, libusb, UIO, VFIO) |
+| Performance requires zero-copy in-kernel paths | It needs floating point, large libraries, or frequent updates |
+
+In automotive projects, a common split is: kernel drivers for USB controllers and PHYs, and a **user-space USB manager** that decides roles, power and policy — see [USB Manager Architecture](/docs/usb-development/usb-manager-architecture).
+
+## Linux commands
+
+```bash
+# Who is in kernel mode right now? Kernel threads appear in [brackets]
+ps -eo pid,comm,cls | head
+ps -ef | grep '\[' | head            # kworker, ksoftirqd, irq/...
+
+# How much time does a program spend in user vs kernel mode?
+time dd if=/dev/zero of=/dev/null bs=1M count=2000   # 'user' vs 'sys'
+
+# The boundary seen from strace: every line is a user→kernel transition
+strace -tt -e trace=openat,read cat /etc/hostname
+
+# Kernel virtual memory layout (root; addresses hidden unless kptr_restrict=0)
+sudo cat /proc/iomem | head
+```
+
+## Testing
+
+Write a small program that writes to a kernel address and observe the result:
+
+```c title="segv.c"
+#include <stdio.h>
+int main(void)
+{
+	volatile unsigned long *p = (unsigned long *)0xffff000000000000UL;
+	printf("about to touch kernel space...\n");
+	*p = 42;            /* MMU fault: user mode cannot access kernel mappings */
+	return 0;
+}
+```
+
+```console
+$ gcc segv.c -o segv && ./segv
+about to touch kernel space...
+Segmentation fault (core dumped)
+$ dmesg | tail -1
+segv[1234]: unhandled level 0 translation fault (11) at 0xffff000000000000 ...
+```
+
+(The exact `dmesg` text depends on the architecture and `show_unhandled_signals`.)
+
+## Common problems
+
+| Symptom | Explanation |
+|---|---|
+| Driver crashes when user passes a bad pointer | Driver dereferenced a `__user` pointer directly instead of using `copy_from_user()`. |
+| `sparse` warning "dereference of noderef expression" | Same problem caught at build time; build with `make C=1`. |
+| High `sys` time in `time` output | Program makes too many small system calls — batch I/O or use `mmap`. |

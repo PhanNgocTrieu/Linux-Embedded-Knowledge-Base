@@ -1,0 +1,100 @@
+---
+title: udevadm
+description: Debugging device handling with udevadm — monitor events, query device properties and parent attributes, test rule processing, trigger and settle, control the udev daemon's log level, and use the hwdb.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Watch kernel and udev events in real time.
+  - Query properties and attributes needed for rules.
+  - Dry-run rule processing and re-trigger events.
+  - Increase udevd logging to debug rule problems.
+related:
+  - linux-system-services/udev-rules
+  - linux-system-services/device-management
+  - linux-fundamentals/udev
+  - linux-debugging/usb-debugging
+references:
+  - udevadm(8) manual page — https://www.freedesktop.org/software/systemd/man/latest/udevadm.html
+  - hwdb(7) manual page — https://www.freedesktop.org/software/systemd/man/latest/hwdb.html
+---
+
+## Overview
+
+`udevadm` is the control and debugging tool for systemd-udevd. When a device "is not detected", "gets the wrong permissions" or "does not start the service", udevadm tells you whether the kernel emitted an event, what udev did with it, and which rules applied.
+
+## Subcommands
+
+```mermaid
+flowchart LR
+  M["monitor<br/>(see events live)"] --> I["info<br/>(properties, attributes)"]
+  I --> T["test<br/>(dry-run rules)"]
+  T --> TR["trigger<br/>(replay events)"]
+  TR --> S["settle<br/>(wait for queue)"]
+  C["control<br/>(log level, reload)"] --> T
+```
+
+## monitor
+
+```bash
+udevadm monitor                         # KERNEL (raw) and UDEV (processed) events
+udevadm monitor --udev --property --subsystem-match=usb
+udevadm monitor --kernel --subsystem-match=typec --subsystem-match=usb_role
+```
+
+If you see `KERNEL` events but no matching `UDEV` event, udevd is stuck or slow (workers busy, long `RUN` programs).
+
+## info
+
+```bash
+udevadm info /dev/ttyACM0                       # properties (E:), symlinks (S:), tags
+udevadm info -a /sys/bus/usb/devices/1-1        # attribute walk up parents (for rules)
+udevadm info -q path -n /dev/sda                # sysfs path for a node
+udevadm info --export-db | less                 # entire database
+udevadm info -t                                  # device tree view (systemd 248+)
+```
+
+## test
+
+```bash
+sudo udevadm test /sys/class/net/usb0 2>&1 | less
+sudo udevadm test --action=add /sys/bus/usb/devices/1-1
+```
+
+Shows each rule file read, which rules matched, and the resulting properties, symlinks and `RUN` commands (not executed).
+
+## trigger and settle
+
+```bash
+sudo udevadm control --reload                   # after editing rules
+sudo udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=1d6b
+sudo udevadm trigger --verbose --dry-run --subsystem-match=tty
+sudo udevadm settle --timeout=10
+```
+
+## Daemon logging
+
+```bash
+sudo udevadm control --log-level=debug
+journalctl -f -u systemd-udevd
+sudo udevadm control --log-level=info
+# persistent: udev.log_level=debug on the kernel command line or in /etc/udev/udev.conf
+```
+
+## hwdb
+
+The hardware database maps modaliases to properties (names, keyboard keymaps, sensor matrices):
+
+```bash
+systemd-hwdb query 'usb:v0BDAp8153'
+sudo systemd-hwdb update                         # after adding /etc/udev/hwdb.d/*.hwdb
+```
+
+## Common problems
+
+| Symptom | Diagnosis |
+|---|---|
+| No event at all on plug | Kernel did not see the device — check dmesg (hardware/driver level) |
+| Rule works in `test` but not live | Rule file not reloaded, or a later rule overrides; check ordering |
+| Events delayed by seconds | `RUN+=` program slow — move to a systemd service |
+| `udevadm settle` times out at boot | A worker hangs; look for `timeout` messages in the udevd journal |

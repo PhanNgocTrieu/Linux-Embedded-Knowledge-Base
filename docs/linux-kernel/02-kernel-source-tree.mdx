@@ -1,0 +1,125 @@
+---
+title: Kernel Source Tree
+description: A guided tour of the Linux kernel source tree — what lives in each top-level directory, where to find subsystems such as USB and device tree bindings, and how to navigate and search the code efficiently.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Know the purpose of every top-level directory in the kernel tree.
+  - Locate the code for a subsystem, driver, header or device tree binding.
+  - Use git, grep, cscope/ctags and Elixir to navigate the source.
+  - Find the maintainers and documentation for any file.
+related:
+  - linux-kernel/kernel-architecture
+  - linux-kernel/kernel-configuration
+  - linux-kernel/kernel-makefile
+  - linux-kernel/kernel-compilation
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 2 "The Kernel Source Tree"
+  - Linux kernel documentation, "HOWTO do Linux kernel development" — https://docs.kernel.org/process/howto.html
+  - Bootlin Elixir cross-referencer — https://elixir.bootlin.com/linux/v6.12/source
+  - MAINTAINERS file and scripts/get_maintainer.pl in the kernel source tree
+---
+
+## Overview
+
+The kernel source is a single git repository. Getting comfortable with its layout is the first practical skill of a kernel or driver developer: most questions ("what does this function do?", "which driver handles this chip?", "how does the USB core call my driver?") are answered by reading code.
+
+## Getting the source
+
+```bash
+# Mainline (Linus' tree)
+git clone https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+# Stable/LTS branches
+git clone https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+cd linux && git checkout v6.12.6     # or: git checkout linux-6.12.y
+# Vendor BSP trees (NXP, TI, Renesas...) are separate repositories based on an LTS
+```
+
+## Top-level layout
+
+```mermaid
+flowchart LR
+  ROOT["linux/"] --> ARCH["arch/<br/>CPU-specific code,<br/>DTS files (arm64/boot/dts)"]
+  ROOT --> KERNEL["kernel/<br/>scheduler, fork, signals,<br/>irq, time, locking, rcu"]
+  ROOT --> MM["mm/<br/>memory management"]
+  ROOT --> FS["fs/<br/>VFS + filesystems"]
+  ROOT --> NET["net/<br/>network stack"]
+  ROOT --> DRIVERS["drivers/<br/>~60% of the code"]
+  ROOT --> INCLUDE["include/<br/>linux/, uapi/, dt-bindings/"]
+  ROOT --> DOC["Documentation/<br/>incl. devicetree/bindings"]
+  ROOT --> OTHERS["block/ crypto/ ipc/ security/<br/>sound/ virt/ lib/ init/"]
+  ROOT --> TOOLS["scripts/ tools/ samples/"]
+```
+
+| Directory | Contents |
+|---|---|
+| `arch/` | Per-architecture code: boot, entry, MMU, `arch/arm64/boot/dts/<vendor>/` device trees, `arch/arm64/configs/defconfig` |
+| `init/` | `main.c` with `start_kernel()`, initramfs handling |
+| `kernel/` | Core: `sched/`, `fork.c`, `exit.c`, `signal.c`, `irq/`, `time/`, `locking/`, `rcu/`, `workqueue.c`, `module/` |
+| `mm/` | Page allocator, slab, vmalloc, page cache, mmap, reclaim, swap |
+| `fs/` | VFS core, `ext4/`, `fat/`, `proc/`, `sysfs/`, `debugfs/`, `configfs/` |
+| `block/` | Block layer, I/O schedulers |
+| `net/` | Sockets, `ipv4/`, `ipv6/`, `core/`, `can/`, `wireless/` |
+| `drivers/` | All drivers, grouped by subsystem (see below) |
+| `include/linux/` | Kernel-internal headers |
+| `include/uapi/` | User-space API headers (exported to `/usr/include/linux`) |
+| `include/dt-bindings/` | Constants shared between DTS and drivers (GPIO flags, clock IDs) |
+| `Documentation/` | reST docs rendered at docs.kernel.org; `devicetree/bindings/` YAML schemas |
+| `scripts/` | Build helpers, `checkpatch.pl`, `get_maintainer.pl`, `Kconfig` tools |
+| `tools/` | User-space tools: `perf`, `bpf`, selftests (`tools/testing/selftests`) |
+| `samples/` | Small example modules (kobject, kfifo, trace events, configfs) |
+| `lib/` | Generic helpers: lists, rbtrees, `kfifo`, string functions, CRC |
+| `security/` | LSMs: SELinux, AppArmor, Smack |
+| `sound/` | ALSA and ASoC audio |
+| `virt/`, `crypto/`, `ipc/`, `certs/`, `rust/` | KVM, crypto API, SysV IPC, signing keys, Rust support |
+
+## Where things are: USB and embedded examples
+
+| You look for… | Path |
+|---|---|
+| USB core (enumeration, hubs, URBs, usbfs) | `drivers/usb/core/` |
+| Host controller drivers | `drivers/usb/host/` (`xhci*.c`, `ehci-hcd.c`, `ohci-hcd.c`) |
+| Dual-role controller IP | `drivers/usb/dwc3/`, `drivers/usb/dwc2/`, `drivers/usb/chipidea/`, `drivers/usb/cdns3/`, `drivers/usb/musb/` |
+| Gadget framework and functions | `drivers/usb/gadget/` (`composite.c`, `configfs.c`, `function/f_ncm.c`, `udc/`) |
+| USB role switch class | `drivers/usb/roles/class.c`, `include/linux/usb/role.h` |
+| Type-C and PD | `drivers/usb/typec/` (`tcpm/`, `ucsi/`) |
+| USB PHYs | `drivers/usb/phy/` (legacy USB PHY API), `drivers/phy/` (generic PHY framework) |
+| USB network class drivers (host side) | `drivers/net/usb/` (`cdc_ncm.c`, `cdc_ether.c`, `rndis_host.c`, `usbnet.c`) |
+| USB storage / HID / serial / ACM | `drivers/usb/storage/`, `drivers/hid/usbhid/`, `drivers/usb/serial/`, `drivers/usb/class/cdc-acm.c` |
+| Platform bus and driver core | `drivers/base/` |
+| GPIO, I2C, SPI, pinctrl, clocks, regulators | `drivers/gpio/`, `drivers/i2c/`, `drivers/spi/`, `drivers/pinctrl/`, `drivers/clk/`, `drivers/regulator/` |
+| DT binding documentation | `Documentation/devicetree/bindings/usb/` etc. |
+
+## Navigating the code
+
+```bash
+git grep -n "usb_role_switch_register" -- drivers/ include/   # fast, respects git
+git log --oneline -- drivers/usb/roles/class.c | head          # history of a file
+git log -S "remove_new" --oneline -- include/linux/platform_device.h  # when did an API change?
+git blame -L 100,140 drivers/usb/dwc3/drd.c                    # who changed these lines and why
+make tags cscope                                               # index for vim/emacs
+./scripts/get_maintainer.pl -f drivers/usb/gadget/function/f_ncm.c
+make htmldocs                                                  # build Documentation/ locally
+```
+
+**Elixir** (elixir.bootlin.com) cross-references every identifier across versions: click a function to see its definition and all callers — invaluable for checking whether an API exists in *your* kernel version.
+
+## Version-awareness
+
+Internal APIs change between releases. When reading tutorials or vendor code, always check:
+
+```bash
+git tag --contains <commit>          # first release containing a change
+make kernelversion                   # version of the tree you are in
+```
+
+Examples of recent changes covered in this knowledge base: `class_create()` lost its `owner` argument in 6.4; platform driver `.remove` returns `void` since 6.11; I2C `.probe` takes one argument since 6.3.
+
+## Common problems
+
+| Problem | Hint |
+|---|---|
+| Function used in a tutorial does not exist | Check Elixir for your version; it may have been renamed or removed |
+| Cannot find which driver supports a chip | `git grep` its compatible string or USB/PCI ID |
+| Do not know who to ask | `get_maintainer.pl` lists maintainers and mailing lists |

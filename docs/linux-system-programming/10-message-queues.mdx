@@ -1,0 +1,137 @@
+---
+title: Message Queues
+description: POSIX and System V message queues — message boundaries and priorities, limits, blocking and timeouts, asynchronous notification, and using queues with epoll in embedded daemons.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Create, send to and receive from POSIX message queues.
+  - Use priorities, timeouts and non-blocking mode.
+  - Integrate a message queue into an epoll event loop.
+  - Understand limits and how to inspect queues.
+related:
+  - linux-system-programming/ipc
+  - linux-system-programming/poll-select-epoll
+  - linux-system-programming/socket-programming
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 46 "System V Message Queues", Ch. 52 "POSIX Message Queues"
+  - mq_overview(7) — https://man7.org/linux/man-pages/man7/mq_overview.7.html
+  - ipc/mqueue.c in the kernel source tree
+---
+
+## Overview
+
+A **message queue** carries discrete messages, preserving boundaries: one `mq_send()` of 32 bytes is received as exactly one 32-byte message. POSIX queues add **priorities**: higher-priority messages are delivered first. They are a good fit for command/event channels between unrelated processes when you do not need the features (and footprint) of D-Bus.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  P1["Producer A<br/>mq_send(prio=0)"] --> Q
+  P2["Producer B (alarm)<br/>mq_send(prio=10)"] --> Q
+  subgraph K["Kernel (ipc/mqueue.c) — mqueue fs"]
+    Q["/usb-events<br/>sorted by priority, FIFO within priority<br/>mq_maxmsg × mq_msgsize"]
+  end
+  Q --> C["Consumer<br/>mq_receive() or epoll on mqd"]
+```
+
+On Linux a POSIX message queue descriptor (`mqd_t`) is a **real file descriptor**, so it can be used with `poll`/`epoll`. Queues live in a virtual filesystem that can be mounted at `/dev/mqueue` for inspection.
+
+## Implementation
+
+```c title="mq_server.c"
+#include <fcntl.h>
+#include <mqueue.h>
+#include <stdio.h>
+#include <string.h>
+
+#define QNAME "/usb-events"
+struct event { int type; int port; char info[56]; };   /* 64 bytes */
+
+int main(void)
+{
+	struct mq_attr attr = { .mq_maxmsg = 10, .mq_msgsize = sizeof(struct event) };
+	mqd_t q = mq_open(QNAME, O_CREAT | O_RDONLY | O_CLOEXEC, 0660, &attr);
+	if (q == (mqd_t)-1) { perror("mq_open"); return 1; }
+
+	for (;;) {
+		struct event ev;
+		unsigned prio;
+		/* buffer must be >= mq_msgsize, otherwise EMSGSIZE */
+		ssize_t n = mq_receive(q, (char *)&ev, sizeof(ev), &prio);
+		if (n < 0) { perror("mq_receive"); break; }
+		printf("prio=%u type=%d port=%d info=%s\n", prio, ev.type, ev.port, ev.info);
+	}
+	mq_close(q);
+	mq_unlink(QNAME);
+	return 0;
+}
+```
+
+```c title="mq_client.c"
+#include <fcntl.h>
+#include <mqueue.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+struct event { int type; int port; char info[56]; };
+
+int main(void)
+{
+	mqd_t q = mq_open("/usb-events", O_WRONLY | O_CLOEXEC);
+	if (q == (mqd_t)-1) { perror("mq_open"); return 1; }
+
+	struct event ev = { .type = 1, .port = 0 };
+	strncpy(ev.info, "overcurrent", sizeof(ev.info) - 1);
+
+	struct timespec ts;                          /* give up after 1 s if queue is full */
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += 1;
+	if (mq_timedsend(q, (const char *)&ev, sizeof(ev), 10 /* high prio */, &ts) < 0)
+		perror("mq_timedsend");
+	mq_close(q);
+	return 0;
+}
+```
+
+Build: `gcc -Wall mq_server.c -o mq_server -lrt` (the `-lrt` is harmless on modern glibc, required on older ones and on some C libraries).
+
+## Asynchronous notification
+
+| Method | How |
+|---|---|
+| `epoll`/`poll` on the `mqd_t` | Linux-specific, cleanest in an event loop (`EPOLLIN` when a message is available) |
+| `mq_notify()` with `SIGEV_SIGNAL` | Send a signal when a message arrives on an empty queue (one-shot, must re-register) |
+| `mq_notify()` with `SIGEV_THREAD` | Run a function in a new thread (one-shot) |
+
+## Limits
+
+| File | Default | Meaning |
+|---|---|---|
+| `/proc/sys/fs/mqueue/msg_max` | 10 | Max `mq_maxmsg` for unprivileged users |
+| `/proc/sys/fs/mqueue/msgsize_max` | 8192 | Max `mq_msgsize` |
+| `/proc/sys/fs/mqueue/queues_max` | 256 | Max queues system-wide |
+| `RLIMIT_MSGQUEUE` | 819200 bytes | Per-user memory for queues |
+
+## System V message queues (legacy)
+
+`msgget()`/`msgsnd()`/`msgrcv()` use integer keys and a `long mtype` field, which lets a receiver select messages by type. They are not file descriptors (no `epoll`). Prefer POSIX queues in new code; inspect SysV queues with `ipcs -q`.
+
+## Linux commands
+
+```bash
+sudo mkdir -p /dev/mqueue && sudo mount -t mqueue none /dev/mqueue
+cat /dev/mqueue/usb-events     # QSIZE, NOTIFY, SIGNO, NOTIFY_PID
+ls -l /dev/mqueue
+strace -e trace=mq_open,mq_timedsend,mq_timedreceive ./mq_client
+```
+
+## Common problems
+
+| Error | Cause |
+|---|---|
+| `EINVAL` on `mq_open` with attributes | `mq_maxmsg`/`mq_msgsize` above the `/proc` limits |
+| `EMSGSIZE` on receive | Receive buffer smaller than the queue's `mq_msgsize` |
+| `EAGAIN` | Queue full/empty with `O_NONBLOCK` |
+| Queue keeps old messages after restart | Queues persist until `mq_unlink()` or reboot — drain or recreate at startup |

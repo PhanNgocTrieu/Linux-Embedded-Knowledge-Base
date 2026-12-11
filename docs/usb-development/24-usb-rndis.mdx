@@ -1,0 +1,94 @@
+---
+title: USB RNDIS
+description: Microsoft's Remote NDIS over USB — encapsulated control messages, data packet format, why it was widely used for Windows compatibility, the rndis_host and f_rndis drivers, its security problems and deprecation, and migration to NCM.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe the RNDIS control and data message structure.
+  - Understand why RNDIS gadgets were used and why they are being phased out.
+  - Configure an RNDIS gadget for legacy hosts if required.
+  - Plan migration from RNDIS to NCM.
+related:
+  - usb-development/usb-ncm
+  - usb-development/usb-ecm
+  - usb-development/usb-cdc
+  - usb-development/usb-gadget
+references:
+  - Microsoft, "Remote NDIS (RNDIS)" documentation — https://learn.microsoft.com/windows-hardware/drivers/network/remote-ndis--rndis-2
+  - drivers/net/usb/rndis_host.c and drivers/usb/gadget/function/f_rndis.c in the kernel source tree
+  - Linux kernel documentation, "Linux USB gadget testing — RNDIS function" — https://docs.kernel.org/usb/gadget-testing.html
+---
+
+## Overview
+
+**RNDIS** (Remote Network Driver Interface Specification) is a Microsoft protocol that carries NDIS (Windows network driver) messages over USB. Because Windows shipped an in-box RNDIS driver long before it supported NCM, RNDIS became the default way for phones (USB tethering on Android) and embedded gadgets to provide networking to Windows PCs.
+
+## Protocol structure
+
+```mermaid
+flowchart TB
+  subgraph Control["Control channel (EP0 + interrupt IN)"]
+    SEND["SEND_ENCAPSULATED_COMMAND<br/>(INITIALIZE, QUERY, SET, RESET, KEEPALIVE)"]
+    NOTIFY["Interrupt IN: RESPONSE_AVAILABLE"]
+    GET["GET_ENCAPSULATED_RESPONSE<br/>(INITIALIZE_CMPLT, QUERY_CMPLT ...)"]
+    SEND --> NOTIFY --> GET
+  end
+  subgraph Data["Data channel (bulk IN/OUT)"]
+    PKT["RNDIS_PACKET_MSG header (44 bytes)<br/>+ Ethernet frame"]
+  end
+```
+
+- **Control**: the host sends messages such as `REMOTE_NDIS_INITIALIZE_MSG` and `REMOTE_NDIS_QUERY_MSG` with NDIS **OIDs** (e.g. `OID_802_3_PERMANENT_ADDRESS`, `OID_GEN_MAXIMUM_FRAME_SIZE`); the device answers via encapsulated responses.
+- **Data**: each Ethernet frame is wrapped in a `REMOTE_NDIS_PACKET_MSG` header; multiple packets per transfer are possible if negotiated.
+- Interface class: Communication class with vendor protocol `0xFF` (or Wireless Controller class `0xE0/0x01/0x03`).
+
+## Linux drivers
+
+| Side | Driver | Kconfig |
+|---|---|---|
+| Host | `rndis_host` (usbnet minidriver, reuses `cdc_ether` bind) | `CONFIG_USB_NET_RNDIS_HOST` |
+| Gadget | `usb_f_rndis` (`f_rndis.c`, `rndis.c`) | `CONFIG_USB_CONFIGFS_RNDIS` / `CONFIG_USB_F_RNDIS` |
+
+## Security concerns and deprecation
+
+RNDIS has a large, complex control message parser originally designed for trusted Windows drivers. Malformed messages from a malicious device or host have repeatedly caused memory-safety bugs in RNDIS implementations (in both host and gadget code paths across operating systems). Several Linux distributions disabled `rndis_host` by default, and kernel developers have proposed removing RNDIS support entirely.
+
+<Callout type="warning">
+Do not enable RNDIS in new products. Windows 10 (2004+) and 11 support NCM natively; Linux and macOS support NCM and ECM. Use [NCM](/docs/usb-development/usb-ncm) and only keep RNDIS where legacy Windows hosts are a hard requirement — and then preferably in a separate USB configuration.
+</Callout>
+
+## Legacy configuration example
+
+```bash
+G=/sys/kernel/config/usb_gadget/g1
+mkdir -p $G/functions/rndis.usb0
+# Windows matches RNDIS via OS descriptors with compatible ID "RNDIS" / sub "5162001"
+echo 1 > $G/os_desc/use; echo 0xcd > $G/os_desc/b_vendor_code; echo MSFT100 > $G/os_desc/qw_sign
+echo RNDIS   > $G/functions/rndis.usb0/os_desc/interface.rndis/compatible_id
+echo 5162001 > $G/functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id
+mkdir -p $G/configs/c.1 && ln -s $G/functions/rndis.usb0 $G/configs/c.1/
+ln -s $G/configs/c.1 $G/os_desc/
+```
+
+When RNDIS and another network function must coexist, put RNDIS in **configuration 1** (Windows picks the first) and ECM/NCM in configuration 2.
+
+## Migration to NCM
+
+```mermaid
+flowchart LR
+  OLD["Gadget: RNDIS (c.1) + ECM (c.2)"] --> NEW["Gadget: NCM (c.1) with WINNCM OS descriptor"]
+  NEW --> W["Windows 10 2004+/11: UsbNcm"]
+  NEW --> M["macOS: built-in NCM"]
+  NEW --> L["Linux: cdc_ncm"]
+```
+
+Test matrix after migration: all supported host OS versions, IP assignment (DHCP server on the gadget or static/IPv6 link-local), reconnect after host suspend, and throughput.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Windows uses wrong driver / "Code 10" | Missing or wrong OS descriptors |
+| Linux host has no `rndis_host` | Disabled by distribution kernel config — intentional |
+| Android tethering not detected on Linux | Needs `rndis_host` or the phone's NCM tethering option (newer Android versions) |

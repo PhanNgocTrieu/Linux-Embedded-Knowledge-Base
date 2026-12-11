@@ -1,0 +1,126 @@
+---
+title: Thread Management
+description: Threads as tasks that share an address space — how Linux implements them with clone(), the NPTL threading library, TIDs, scheduling and inspection of threads, and kernel threads.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain what threads share and what is private to each thread.
+  - Understand that Linux schedules threads (tasks), not processes.
+  - Inspect threads with ps, top and /proc/PID/task.
+  - Distinguish user threads from kernel threads.
+related:
+  - linux-fundamentals/process-management
+  - linux-system-programming/threads
+  - linux-system-programming/mutex-and-semaphore
+  - linux-kernel/process-scheduler
+references:
+  - 'Michael Kerrisk, The Linux Programming Interface — Ch. 29 "Threads: Introduction", Ch. 28.2 "The clone() System Call"'
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 3 "The Linux Implementation of Threads"
+  - clone(2) manual page — https://man7.org/linux/man-pages/man2/clone.2.html
+  - pthreads(7) manual page — https://man7.org/linux/man-pages/man7/pthreads.7.html
+---
+
+## Overview
+
+A **thread** is an independent flow of execution inside a process. All threads of a process share the same memory, open files and signal handlers, but each has its own stack, registers and scheduling state. Threads let one program use several CPU cores, or keep a responsive UI while waiting on I/O.
+
+## Definition: the Linux view
+
+Linux has no separate "thread" object. The kernel only knows **tasks** (`struct task_struct`). A thread is simply a task created with `clone()` flags that make it share resources with its creator:
+
+```c
+/* Simplified: what glibc's pthread_create() asks the kernel for */
+clone(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+      CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
+      CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID, ...);
+```
+
+| Flag | Shared resource |
+|---|---|
+| `CLONE_VM` | Address space (memory) |
+| `CLONE_FILES` | File descriptor table |
+| `CLONE_FS` | Current directory, root, umask |
+| `CLONE_SIGHAND` | Signal handlers |
+| `CLONE_THREAD` | Same thread group (same PID as seen by user space) |
+
+A `fork()` is a `clone()` with **none** of these sharing flags — the child gets copies (copy-on-write) instead.
+
+## Why is it needed?
+
+- **Parallelism** on multi-core SoCs (image processing on 4 Cortex-A cores).
+- **Responsiveness**: a dedicated thread blocks on `read()` from a USB device while another updates the UI.
+- **Cheaper than processes**: no page table copy, faster context switch between threads of one process (same address space, no TLB flush needed).
+
+The price: shared memory means **data races**; synchronization is required — see [Mutex and Semaphore](/docs/linux-system-programming/mutex-and-semaphore).
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph P["Process (thread group) — PID/TGID 1200"]
+    direction TB
+    SH["Shared: code · heap · globals · mmap regions<br/>fd table · cwd · signal handlers · credentials"]
+    subgraph T1["Thread 1200 (main)"]
+      S1["stack · registers · TLS<br/>signal mask · errno"]
+    end
+    subgraph T2["Thread 1201"]
+      S2["stack · registers · TLS<br/>signal mask · errno"]
+    end
+    subgraph T3["Thread 1202"]
+      S3["stack · registers · TLS<br/>signal mask · errno"]
+    end
+  end
+  SCHED["Kernel scheduler<br/>(schedules each task independently)"]
+  T1 & T2 & T3 --> SCHED
+```
+
+- **TGID** (thread group ID) = the PID that user space sees from `getpid()`.
+- **TID** = the per-thread ID returned by `gettid()`; for the main thread TID == PID.
+- Each thread is scheduled independently and can run on a different CPU simultaneously, with its own priority and CPU affinity.
+
+## Working principles
+
+1. `pthread_create()` (glibc NPTL) allocates a stack (default 8 MB virtual, from `ulimit -s`) with a guard page, sets up thread-local storage (TLS), and calls `clone()`.
+2. The new task starts in a small glibc trampoline that calls your start function.
+3. When the function returns or calls `pthread_exit()`, the task exits. Because of `CLONE_CHILD_CLEARTID`, the kernel clears a TID word and wakes a futex; `pthread_join()` waits on that futex.
+4. Synchronization primitives (`pthread_mutex_t`, condition variables) use **futexes**: uncontended operations stay in user space with atomic instructions; only contention calls into the kernel.
+
+## Kernel threads
+
+Kernel threads are tasks that run only in kernel space, with no user address space (`mm == NULL`). They are created with `kthread_create()`/`kthread_run()` and appear in `ps` in brackets:
+
+| Thread | Role |
+|---|---|
+| `kthreadd` (PID 2) | Parent of all kernel threads |
+| `ksoftirqd/N` | Runs softirqs under load on CPU N — see [Softirq](/docs/linux-kernel/softirq) |
+| `kworker/N:M` | Workqueue workers — see [Workqueue](/docs/linux-kernel/workqueue) |
+| `irq/NN-name` | Threaded interrupt handlers |
+| `migration/N`, `rcu_*` | Scheduler and RCU housekeeping |
+
+## Linux commands
+
+```bash
+ps -eLf | head                      # LWP column = TID, NLWP = thread count
+ps -T -p $(pgrep -o myapp)          # threads of one process
+top -H -p $(pgrep -o myapp)         # per-thread CPU usage
+ls /proc/$(pgrep -o myapp)/task/    # one directory per thread
+cat /proc/PID/task/TID/comm         # thread name (set with pthread_setname_np)
+chrt -p TID; taskset -p TID         # per-thread policy and affinity
+gdb -p PID  -> (gdb) info threads; thread apply all bt
+```
+
+Naming threads makes debugging much easier:
+
+```c
+pthread_setname_np(pthread_self(), "usb-reader");   /* max 15 chars + NUL */
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Random corruption, crashes only under load | Data race — run with `-fsanitize=thread` (TSan) or Helgrind |
+| Program hangs, threads all in `futex_wait` | Deadlock — `gdb` → `thread apply all bt` |
+| High memory "VIRT" with many threads | Each thread reserves a stack (8 MB virtual by default); set a smaller stack with `pthread_attr_setstacksize()` |
+| Signal goes to the "wrong" thread | Process-directed signals go to any thread that does not block them; block signals in workers and use a dedicated thread with `sigwait()` |

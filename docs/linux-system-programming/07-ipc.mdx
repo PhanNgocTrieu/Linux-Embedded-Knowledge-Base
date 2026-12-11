@@ -1,0 +1,123 @@
+---
+title: IPC
+description: An overview and decision guide for Linux inter-process communication — pipes, FIFOs, Unix sockets, shared memory, message queues, semaphores, signals, eventfd and D-Bus — with performance and design trade-offs.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Classify IPC mechanisms by data model, scope and synchronization.
+  - Choose the right IPC for a given embedded use case.
+  - Understand System V vs POSIX IPC namespaces and lifetimes.
+  - Inspect IPC objects on a running system.
+related:
+  - linux-system-programming/pipes
+  - linux-system-programming/shared-memory
+  - linux-system-programming/message-queues
+  - linux-system-programming/socket-programming
+  - linux-fundamentals/d-bus
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 43 "Interprocess Communication Overview"
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 15 "Interprocess Communication", Ch. 17 "Advanced IPC"
+  - sysvipc(7) — https://man7.org/linux/man-pages/man7/sysvipc.7.html
+  - unix(7) — https://man7.org/linux/man-pages/man7/unix.7.html
+---
+
+## Overview
+
+Processes are isolated by design: separate address spaces, separate descriptor tables. **Inter-process communication (IPC)** mechanisms are the controlled holes in that isolation. Linux offers many, grouped into three families: **communication** (moving data), **synchronization** (coordinating), and **signals** (notification).
+
+## Taxonomy
+
+```mermaid
+flowchart TB
+  IPC["Linux IPC"]
+  IPC --> COM["Communication"]
+  IPC --> SYN["Synchronization"]
+  IPC --> SIG["Signals"]
+  COM --> DT["Data transfer<br/>(kernel copies data)"]
+  COM --> SM["Shared memory<br/>(no copy)"]
+  DT --> BS["Byte stream:<br/>pipe, FIFO, stream socket"]
+  DT --> MSG["Messages:<br/>POSIX/SysV MQ, datagram socket,<br/>SOCK_SEQPACKET, D-Bus"]
+  DT --> PS["Pseudo-terminal"]
+  SM --> SM1["POSIX shm_open + mmap"]
+  SM --> SM2["System V shmget"]
+  SM --> SM3["mmap of file / memfd"]
+  SYN --> S1["Semaphores (POSIX, SysV)"]
+  SYN --> S2["Futex / pthread mutex in shm"]
+  SYN --> S3["File locks (fcntl, flock)"]
+  SYN --> S4["eventfd"]
+  SIG --> SG1["Standard and real-time signals"]
+```
+
+## Comparison
+
+| Mechanism | Data model | Related processes only? | Direction | Kernel copies? | Notes |
+|---|---|---|---|---|---|
+| Pipe | Byte stream | Yes (inherited fd) | One-way | Yes (2 copies) | Simplest; shell pipelines |
+| FIFO (named pipe) | Byte stream | No (path in FS) | One-way | Yes | Good for simple scripts |
+| Unix domain socket | Stream / datagram / seqpacket | No | Two-way | Yes | Can pass **fds** and **credentials**; basis of D-Bus, Wayland, systemd |
+| TCP/UDP socket | Stream / datagram | No, cross-machine | Two-way | Yes | Network transparent |
+| POSIX message queue | Messages with priority | No | Any | Yes | `mq_notify` for async; fixed max msg size |
+| POSIX shared memory | Raw memory | No | Any | **No** | Fastest; needs separate synchronization |
+| D-Bus | Typed method calls/signals | No | Any | Yes (via broker: 2+ hops) | Discovery, policy, introspection; not for bulk data |
+| eventfd | 64-bit counter | Inherited or passed fd | Notify | — | Lightweight wakeups, works with epoll |
+| Signals | Number (+ int for RT) | No | Notify | — | Not for data |
+
+## Choosing IPC in embedded systems
+
+| Use case | Recommended |
+|---|---|
+| Control API between services (set USB role, query status) | **D-Bus** (discoverable, access-controlled) or Unix socket with your own protocol |
+| Streaming sensor/camera data at high rate | **Shared memory** ring buffer + eventfd/futex notification, or DMA-BUF fds passed over Unix socket |
+| Log/command channel between a parent and its child | Pipe |
+| Request/response between unrelated processes, simple | Unix domain socket (`SOCK_SEQPACKET` keeps message boundaries) |
+| Prioritized small commands | POSIX message queue |
+| Wake an event loop from another thread | eventfd |
+
+## System V vs POSIX IPC
+
+| Aspect | System V (`shmget`, `msgget`, `semget`) | POSIX (`shm_open`, `mq_open`, `sem_open`) |
+|---|---|---|
+| Naming | Integer keys from `ftok()` | Names like `/myqueue` |
+| Handles | IDs, not fds | File descriptors (MQ, shm) → work with `poll`/`epoll` (MQ) and `fstat` |
+| Lifetime | Until explicitly removed or reboot | Until unlinked and last close |
+| Tools | `ipcs`, `ipcrm` | `ls /dev/shm`, `/dev/mqueue` (mount mqueue fs) |
+| Recommendation | Legacy code | Prefer for new code |
+
+## Working principle: data copies
+
+```mermaid
+flowchart LR
+  subgraph Copy["Pipe / socket / MQ"]
+    A1["Writer buffer"] -->|"copy 1: write()"| KB["Kernel buffer"] -->|"copy 2: read()"| B1["Reader buffer"]
+  end
+  subgraph Zero["Shared memory"]
+    A2["Writer"] -->|"store"| SHM["Shared pages<br/>(mapped in both)"]
+    SHM -->|"load"| B2["Reader"]
+  end
+```
+
+Message-passing IPC costs two copies plus system calls but gives you synchronization for free. Shared memory has no copies but you must synchronize yourself (mutex in shared memory, semaphores, or lock-free ring buffers with memory barriers).
+
+## Linux commands
+
+```bash
+ipcs -a                          # System V shm, queues, semaphores
+ls -l /dev/shm                   # POSIX shm and named semaphores
+mount -t mqueue none /dev/mqueue && ls -l /dev/mqueue   # POSIX message queues
+ss -xp                           # Unix domain sockets with owning processes
+lsof -U                          # same via lsof
+cat /proc/sys/fs/mqueue/msg_max  # POSIX MQ limits
+busctl list                      # D-Bus peers
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Stale IPC objects after crash | SysV objects and named POSIX objects persist; clean up at startup (`shm_unlink`, `ipcrm`) |
+| `EMSGSIZE` / `EINVAL` on MQ | Message larger than `mq_msgsize`, or `mq_maxmsg` above system limit |
+| D-Bus slow for streaming data | D-Bus is for control; pass an fd (`h` type) to shared memory or a pipe instead |
+| Corrupted shared data | Missing synchronization or memory barriers between processes |
+
+Deep dives: [Pipes](/docs/linux-system-programming/pipes) · [Shared Memory](/docs/linux-system-programming/shared-memory) · [Message Queues](/docs/linux-system-programming/message-queues) · [Socket Programming](/docs/linux-system-programming/socket-programming).

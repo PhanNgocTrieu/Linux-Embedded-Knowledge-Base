@@ -1,0 +1,149 @@
+---
+title: DMA in Drivers
+description: Using DMA from drivers — bus-master devices with the DMA mapping API versus slave peripherals with the dmaengine framework, scatter-gather lists, cyclic transfers, completion callbacks and DT dma channels.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Distinguish bus-mastering devices from peripherals that use a system DMA controller.
+  - Request a dmaengine channel from the device tree and submit slave transfers.
+  - Build scatter-gather mappings and handle completion callbacks.
+  - Debug DMA transfers that stall or corrupt data.
+related:
+  - linux-kernel/dma
+  - linux-kernel/memory-management
+  - linux-device-driver/spi-driver
+  - usb-development/usb-host-controller
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 15 "Direct Memory Access"
+  - Linux kernel documentation, "DMA Engine API Guide" — https://docs.kernel.org/driver-api/dmaengine/client.html
+  - Linux kernel documentation, "Dynamic DMA mapping using the generic device" — https://docs.kernel.org/core-api/dma-api.html
+  - include/linux/dmaengine.h in the kernel source tree
+---
+
+## Overview
+
+There are two kinds of DMA in drivers:
+
+1. **Bus-master DMA** — the device itself has a DMA engine (USB host controllers, Ethernet MACs, PCIe devices, SD/eMMC controllers). The driver only needs the **DMA mapping API** to obtain addresses and manage caches — see [DMA (kernel)](/docs/linux-kernel/dma).
+2. **Slave DMA** — a simple peripheral (UART, SPI, I2S audio, ADC) has only FIFOs; a **separate system DMA controller** (i.MX SDMA, PL330, EDMA) moves data between memory and the peripheral FIFO. The driver uses the **dmaengine** framework.
+
+## Architecture: dmaengine
+
+```mermaid
+flowchart LR
+  CL["Client driver<br/>(SPI, UART, audio)"] -->|"dma_request_chan(dev, 'rx')"| DE["dmaengine core"]
+  DE --> PROV["DMA controller driver<br/>(sdma, pl330, edma)"]
+  CL -->|"dmaengine_slave_config:<br/>FIFO address, width, burst"| PROV
+  CL -->|"dmaengine_prep_slave_sg / _cyclic"| DESC["descriptor"]
+  DESC -->|"dmaengine_submit + dma_async_issue_pending"| PROV
+  PROV -->|"moves data RAM ↔ peripheral FIFO"| HW["Peripheral"]
+  PROV -->|"IRQ → callback(param)"| CL
+```
+
+### Device tree
+```dts
+&uart3 {
+	dmas = <&sdma1 28 4 0>, <&sdma1 29 4 0>;   /* provider-specific cells */
+	dma-names = "rx", "tx";
+	status = "okay";
+};
+```
+
+## Implementation: slave scatter-gather transfer
+
+```c title="Slave DMA RX into memory"
+#include <linux/dmaengine.h>
+#include <linux/dma-mapping.h>
+#include <linux/scatterlist.h>
+#include <linux/completion.h>
+
+struct demo {
+	struct device *dev;
+	struct dma_chan *rx_chan;
+	phys_addr_t fifo_phys;          /* physical address of the RX FIFO register */
+	struct completion done;
+};
+
+static void demo_rx_done(void *param)        /* called in tasklet/softirq context by most providers */
+{
+	complete(&((struct demo *)param)->done);
+}
+
+static int demo_dma_rx(struct demo *d, void *buf, size_t len)
+{
+	struct dma_slave_config cfg = {
+		.direction = DMA_DEV_TO_MEM,
+		.src_addr = d->fifo_phys,
+		.src_addr_width = DMA_SLAVE_BUSWIDTH_1_BYTE,
+		.src_maxburst = 8,
+	};
+	struct dma_async_tx_descriptor *desc;
+	struct scatterlist sg;
+	dma_cookie_t cookie;
+	int ret;
+
+	ret = dmaengine_slave_config(d->rx_chan, &cfg);
+	if (ret)
+		return ret;
+
+	sg_init_one(&sg, buf, len);                 /* buf must be kmalloc'ed (DMA-able) */
+	if (!dma_map_sg(d->rx_chan->device->dev, &sg, 1, DMA_FROM_DEVICE))
+		return -ENOMEM;
+
+	desc = dmaengine_prep_slave_sg(d->rx_chan, &sg, 1, DMA_DEV_TO_MEM,
+				       DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
+	if (!desc) {
+		ret = -EIO;
+		goto unmap;
+	}
+	desc->callback = demo_rx_done;
+	desc->callback_param = d;
+	reinit_completion(&d->done);
+
+	cookie = dmaengine_submit(desc);
+	ret = dma_submit_error(cookie);
+	if (ret)
+		goto unmap;
+	dma_async_issue_pending(d->rx_chan);        /* nothing starts until this call */
+
+	if (!wait_for_completion_timeout(&d->done, msecs_to_jiffies(1000))) {
+		dmaengine_terminate_sync(d->rx_chan);
+		ret = -ETIMEDOUT;
+	}
+unmap:
+	/* map/unmap with the DMA controller's device, which performs the transfer */
+	dma_unmap_sg(d->rx_chan->device->dev, &sg, 1, DMA_FROM_DEVICE);
+	return ret;
+}
+
+/* probe: d->rx_chan = dma_request_chan(dev, "rx");
+ *        if (IS_ERR(d->rx_chan)) → fall back to PIO or return dev_err_probe(...)
+ * remove: dmaengine_terminate_sync(); dma_release_channel(d->rx_chan); */
+```
+
+### Execution sequence
+1. Configure the channel with the peripheral's FIFO address and access width.
+2. Map the memory buffer with the **DMA controller's** `struct device` (it is the bus master, not the peripheral).
+3. Prepare a descriptor, attach a callback, submit it, and **issue pending** to start.
+4. The DMA controller's interrupt calls the callback; the driver completes and unmaps (which invalidates caches so the CPU sees the new data).
+
+## Cyclic DMA
+
+Audio and continuous ADC sampling use `dmaengine_prep_dma_cyclic()`: the controller loops over a ring buffer split into periods and calls the callback after each period — the basis of ALSA's `snd_dmaengine_pcm`.
+
+## Debugging
+
+```bash
+ls /sys/class/dma/                         # dma0chan0 ... channels
+cat /sys/class/dma/dma0chan3/in_use
+cat /sys/kernel/debug/dmaengine/summary    # channel owners (CONFIG_DMA_ENGINE debug)
+dmesg | grep -iE 'sdma|dma'
+```
+
+| Symptom | Cause |
+|---|---|
+| `dma_request_chan` returns `-EPROBE_DEFER` | DMA controller driver/firmware not loaded yet (SDMA needs firmware) |
+| Transfer never completes | Missing `dma_async_issue_pending()`, peripheral DMA request not enabled in its registers, wrong request line in DT |
+| Data corrupted / stale | Mapped with wrong device or direction, CPU accessed buffer before unmap |
+| Works with small buffers only | Burst/width mismatch with FIFO watermark settings |

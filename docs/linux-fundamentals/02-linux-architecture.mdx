@@ -1,0 +1,182 @@
+---
+title: Linux Architecture
+description: The layered structure of a Linux system — hardware, kernel subsystems, system call interface, C library, services and applications — and how a request travels through them.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Draw the layers of a Linux system and name the responsibility of each kernel subsystem.
+  - Follow a single read() call from an application down to a device driver and back.
+  - Explain the difference between a monolithic kernel with modules and a microkernel.
+  - Locate each subsystem in the kernel source tree.
+related:
+  - linux-fundamentals/introduction-to-linux
+  - linux-fundamentals/kernel-vs-user-space
+  - linux-kernel/kernel-architecture
+  - linux-system-programming/system-calls
+references:
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 1 "The Big Picture", Ch. 3 "Devices"
+  - Wolfgang Mauerer, Professional Linux Kernel Architecture — Ch. 1 "Introduction and Overview"
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 1–2
+  - Linux kernel documentation, "The Linux kernel user's and administrator's guide" — https://docs.kernel.org/admin-guide/index.html
+---
+
+## Overview
+
+A Linux system is best understood as a stack of layers, each one offering services to the layer above and using the services of the layer below. The most important boundary in the stack is between **user space** (where your programs run) and **kernel space** (where the kernel runs with full hardware privileges). Everything else — libraries, daemons, drivers — is organized around that boundary.
+
+## Why is it needed?
+
+Layering gives three properties every product needs:
+
+- **Isolation** — a crashing application cannot corrupt the kernel or another application.
+- **Portability** — the same application binary runs on any board with the same CPU architecture and ABI, because hardware details are hidden behind drivers and system calls.
+- **Replaceability** — you can swap the C library (glibc → musl), the init system (systemd → BusyBox init) or a driver without rewriting applications.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph L5["Layer 5 — Applications"]
+    A1["HMI / GUI apps"]:::u
+    A2["CLI tools<br/>(ls, ip, lsusb)"]:::u
+    A3["Daemons<br/>(your services)"]:::u
+  end
+  subgraph L4["Layer 4 — System services & libraries"]
+    S1["systemd / init"]:::u
+    S2["udevd, dbus-daemon,<br/>NetworkManager"]:::u
+    S3["Libraries: libudev, libusb,<br/>libdbus, OpenSSL"]:::u
+    S4["C library: glibc / musl"]:::u
+  end
+  subgraph L3["Layer 3 — System call interface"]
+    SCI["~450 system calls<br/>(arch-specific tables)"]:::k
+  end
+  subgraph L2["Layer 2 — Kernel subsystems"]
+    K1["Process management<br/>kernel/"]:::k
+    K2["Memory management<br/>mm/"]:::k
+    K3["VFS + filesystems<br/>fs/"]:::k
+    K4["Networking<br/>net/"]:::k
+    K5["IPC & security<br/>ipc/ security/"]:::k
+    K6["Device model & drivers<br/>drivers/"]:::k
+    K7["Arch code<br/>arch/arm64, arch/x86"]:::k
+  end
+  subgraph L1["Layer 1 — Hardware"]
+    H["CPU · MMU · RAM · interrupt controller · storage · USB · Ethernet · I2C/SPI peripherals"]:::h
+  end
+  L5 --> L4 --> L3 --> L2 --> L1
+  classDef u fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+  classDef k fill:#ede9fe,stroke:#7c3aed,color:#3b0764
+  classDef h fill:#f1f5f9,stroke:#475569,color:#0f172a
+```
+
+**Explanation of the layers**
+
+| Layer | Runs in | Responsibility |
+|---|---|---|
+| Applications | User space | Business logic. Never accesses hardware directly. |
+| Services & libraries | User space | Policy: which programs start, which device gets which name, how networks are configured. The C library turns function calls into system calls. |
+| System call interface | Boundary | The stable ABI between user space and kernel. Linux promises never to break it ("we don't break user space"). |
+| Kernel subsystems | Kernel space | Mechanism: scheduling, memory, files, networking, device access. |
+| Arch code | Kernel space | CPU-specific parts: boot entry, context switch, exception vectors, MMU page tables. |
+| Hardware | — | Executes instructions, raises interrupts. |
+
+A useful rule of thumb from kernel development: **the kernel provides mechanism, user space provides policy.** The kernel knows *how* to switch a USB port to device mode; a user-space service decides *when*.
+
+## Components
+
+### Process management (`kernel/`)
+Creates and destroys tasks (`fork`, `exec`, `exit`), schedules them on CPUs (CFS/EEVDF scheduler, real-time classes), delivers signals. See [Process Scheduler](/docs/linux-kernel/process-scheduler).
+
+### Memory management (`mm/`)
+Gives each process a private virtual address space, manages physical pages, page cache, swap, and kernel allocators (`kmalloc`, `vmalloc`, slab). See [Memory Management](/docs/linux-kernel/memory-management).
+
+### Virtual File System (`fs/`)
+A common interface (`struct file_operations`, `struct inode`) on top of concrete filesystems (ext4, FAT, squashfs) and pseudo-filesystems (`proc`, `sysfs`, `debugfs`, `devtmpfs`). Device nodes in `/dev` are also reached through the VFS.
+
+### Networking (`net/`)
+Sockets, TCP/IP, routing, netfilter, and the `net_device` abstraction used by Ethernet, Wi-Fi, CAN and USB network drivers.
+
+### Device model and drivers (`drivers/`)
+The **bus–device–driver** model: buses (platform, PCI, USB, I2C, SPI) match devices to drivers and call `probe()`. More than half of the kernel source is drivers. See [Introduction to Device Drivers](/docs/linux-device-driver/introduction-to-device-drivers).
+
+### Architecture-specific code (`arch/`)
+Everything that depends on the CPU: early boot, interrupt entry, system call entry, atomic operations, memory barriers, page table formats.
+
+## Working principles: following one `read()`
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as Application
+  participant libc as glibc
+  participant SC as syscall entry<br/>(arch/arm64/kernel/entry.S)
+  participant VFS as VFS<br/>(fs/read_write.c)
+  participant FS as ext4 / page cache
+  participant BLK as Block layer
+  participant DRV as MMC driver
+  participant HW as eMMC
+  App->>libc: read(fd, buf, 4096)
+  libc->>SC: svc 0 (x8 = __NR_read)
+  SC->>VFS: ksys_read() → vfs_read()
+  VFS->>FS: file->f_op->read_iter()
+  alt data in page cache
+    FS-->>VFS: copy from cached page
+  else cache miss
+    FS->>BLK: submit_bio()
+    BLK->>DRV: request queued
+    DRV->>HW: program DMA + command
+    HW-->>DRV: interrupt: transfer complete
+    DRV-->>FS: bio completed, page up to date
+  end
+  VFS-->>SC: copy_to_user(buf), return bytes
+  SC-->>libc: return to EL0
+  libc-->>App: n bytes read
+```
+
+1. The application calls `read()` in glibc.
+2. glibc places the system call number in a register (`x8` on Arm64, `rax` on x86-64) and executes the trap instruction (`svc #0` / `syscall`).
+3. The CPU switches to kernel mode and jumps to the syscall entry code, which looks up the handler in the system call table.
+4. The VFS finds the `struct file` for the descriptor and calls the filesystem's `read_iter` method.
+5. If the data is already in the **page cache**, it is copied immediately. Otherwise the filesystem asks the **block layer** to read sectors, the storage driver programs the hardware, and the process sleeps until an **interrupt** signals completion.
+6. Data is copied into the user buffer with `copy_to_user()` and the CPU returns to user mode.
+
+The same pattern — trap, dispatch through a table of function pointers, driver, interrupt, return — applies to almost every kernel service.
+
+## Monolithic vs microkernel
+
+| Aspect | Linux (monolithic + modules) | Microkernel (QNX, seL4) |
+|---|---|---|
+| Where drivers run | Kernel space | User-space servers |
+| Cost of a driver call | Function call | IPC message |
+| Fault isolation | A driver bug can panic the kernel | A driver crash can be restarted |
+| Hardware support | Very broad | Limited, vendor-driven |
+
+Linux compensates for the lack of driver isolation with code review, extensive testing infrastructure (KernelCI, syzkaller) and by keeping as much policy as possible in user space.
+
+## Interaction with other components
+
+- User space reaches the kernel only via **system calls**, **pseudo-filesystems** (`/proc`, `/sys`) and **device nodes** (`/dev`). See [Kernel vs User Space](/docs/linux-fundamentals/kernel-vs-user-space).
+- The kernel notifies user space about hardware changes through **uevents** over netlink, consumed by `udevd` → see [udev](/docs/linux-fundamentals/udev).
+- Services publish APIs to applications over **D-Bus** → see [D-Bus](/docs/linux-fundamentals/d-bus).
+
+## Linux commands
+
+```bash
+# Kernel and architecture
+uname -srm
+# Which subsystems are present? Look at the pseudo-filesystems
+ls /sys/bus            # buses known to the device model (platform, usb, i2c, spi...)
+ls /sys/class          # device classes (net, tty, input, usb_role...)
+cat /proc/filesystems  # filesystems the running kernel supports
+# The system call boundary in action
+strace -c ls > /dev/null   # count system calls made by 'ls'
+```
+
+## Practical examples
+
+**Exercise — Map a command to layers.** Run `strace -f -e trace=openat,read,ioctl lsusb 2>&1 | head -40`. For each system call, decide which kernel subsystem handles it (VFS? sysfs? USB core via `/dev/bus/usb`?). You will see `lsusb` reading descriptors from sysfs and usbfs — the application never talks to the USB controller itself.
+
+## Common problems
+
+- **"Permission denied" when accessing a device node** — the kernel enforces permissions at the VFS layer; fix the udev rule or group membership, not the application.
+- **Behaviour differs between boards with the same distribution** — the difference is usually in the kernel layer (configuration, driver version, device tree), not in user space.

@@ -1,0 +1,190 @@
+---
+title: Shell Scripting
+description: Writing robust POSIX/bash scripts for build automation, board bring-up and system integration — variables, quoting, control flow, functions, error handling and portability to BusyBox ash.
+difficulty: Beginner
+kernelVersion: "Any"
+lastUpdated: 2026-12-11
+objectives:
+  - Write scripts that fail safely and are easy to debug.
+  - Master quoting, parameter expansion and exit codes.
+  - Write portable scripts that also run on BusyBox ash.
+  - Build practical embedded utilities (USB gadget setup, log collection).
+related:
+  - linux-fundamentals/command-line
+  - linux-fundamentals/system-services
+  - embedded-linux/busybox
+  - usb-development/usb-gadget
+references:
+  - William Shotts, The Linux Command Line — Part 4 "Writing Shell Scripts"
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 11 "Introduction to Shell Scripts"
+  - POSIX Shell Command Language — https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html
+  - ShellCheck — https://www.shellcheck.net/
+---
+
+## Overview
+
+A shell script is a text file of shell commands executed by an interpreter named in the first line (the *shebang*). In embedded work, scripts glue things together: preparing SD cards, configuring USB gadgets through configfs, collecting logs, running factory tests. Because scripts often run unattended (from systemd or udev), robustness matters more than cleverness.
+
+## Script anatomy
+
+```bash title="collect-logs.sh"
+#!/bin/sh
+# Collect diagnostic information into a tarball.
+set -eu                         # exit on error, error on unset variables
+
+OUT_DIR=${1:-/tmp}              # first argument, default /tmp
+STAMP=$(date +%Y%m%d-%H%M%S)
+WORK="$OUT_DIR/diag-$STAMP"
+
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT               # always runs, even on error
+
+mkdir -p "$WORK"
+dmesg                > "$WORK/dmesg.txt"
+cat /proc/cmdline    > "$WORK/cmdline.txt"
+lsmod                > "$WORK/lsmod.txt" 2>/dev/null || true
+if command -v journalctl >/dev/null 2>&1; then
+    journalctl -b --no-pager > "$WORK/journal.txt"
+fi
+
+tar czf "$WORK.tar.gz" -C "$OUT_DIR" "diag-$STAMP"
+echo "Created $WORK.tar.gz"
+```
+
+```mermaid
+flowchart TB
+  K["Kernel execve(): reads the shebang line"] --> I["Start interpreter<br/>/bin/sh collect-logs.sh /data"]
+  I --> S["set -eu, define trap"]
+  S --> C{"next command<br/>exit status"}
+  C -- "0 (success)" --> N["continue"] --> C
+  C -- "non-zero, not in if/&&/||" --> E["set -e: shell exits<br/>with that status"]
+  C -- "end of script" --> Z["exit 0"]
+  E --> T["EXIT trap runs cleanup()"]
+  Z --> T
+  T --> P["Parent (systemd, udev, user)<br/>receives exit status"]
+```
+
+The kernel itself handles the shebang: `execve()` sees `#!`, and runs the named interpreter with the script path as argument. The exit status that reaches the parent is what systemd uses to decide whether a `Type=oneshot` service failed.
+
+Key points:
+- `#!/bin/sh` targets POSIX sh (works with dash, BusyBox ash, bash). Use `#!/bin/bash` only if you need bash features and bash exists on the target.
+- `set -e` aborts on the first failing command; `set -u` catches typos in variable names. In bash add `set -o pipefail` so a failure inside a pipeline is not hidden.
+- `trap ... EXIT` guarantees cleanup.
+- `|| true` marks failures you consciously accept.
+
+## Core concepts
+
+### Variables and quoting
+```bash
+name="usb0"
+echo "$name"          # always quote expansions: protects spaces and globs
+echo '$name'          # literal $name
+echo "${name}_cfg"    # braces delimit the name
+files="a b"; ls $files     # word splitting → two args (rarely what you want)
+```
+
+### Parameter expansion
+| Syntax | Result |
+|---|---|
+| `${var:-def}` | `def` if var unset or empty |
+| `${var:=def}` | same, and assign |
+| `${var:?msg}` | exit with `msg` if unset |
+| `${#var}` | length |
+| `${path##*/}` | basename (`/a/b/c.ko` → `c.ko`) |
+| `${path%/*}` | dirname (`/a/b/c.ko` → `/a/b`) |
+| `${file%.ko}` | strip suffix |
+
+### Exit status and tests
+```bash
+if grep -q 'g_ether' /proc/modules; then echo loaded; fi
+[ -e /dev/ttyACM0 ] && echo "serial gadget present"
+[ "$a" = "$b" ]      # string compare (POSIX)
+[ "$n" -gt 3 ]       # integer compare
+[[ $s == usb* ]]     # bash pattern match
+```
+Test operators: `-e` exists, `-f` regular file, `-d` directory, `-c` char device, `-r/-w/-x` permissions, `-z` empty string, `-n` non-empty.
+
+### Loops, case, functions
+```bash
+for dev in /sys/bus/usb/devices/*; do
+    [ -f "$dev/idVendor" ] || continue
+    printf '%s %s:%s\n' "${dev##*/}" "$(cat "$dev/idVendor")" "$(cat "$dev/idProduct")"
+done
+
+wait_for() {            # wait_for <path> <timeout-seconds>
+    i=0
+    while [ ! -e "$1" ]; do
+        i=$((i + 1)); [ "$i" -gt "$2" ] && return 1
+        sleep 1
+    done
+}
+
+case "$1" in
+    start) do_start ;;
+    stop)  do_stop ;;
+    *)     echo "usage: $0 {start|stop}" >&2; exit 2 ;;
+esac
+```
+
+## Practical example: configure a USB NCM gadget via configfs
+
+This script creates a network gadget using the configfs interface of the USB gadget framework (requires `CONFIG_USB_CONFIGFS_NCM`). The details are explained in [USB Gadget](/docs/usb-development/usb-gadget) and [USB NCM](/docs/usb-development/usb-ncm).
+
+```bash title="ncm-gadget.sh"
+#!/bin/sh
+set -eu
+G=/sys/kernel/config/usb_gadget/g1
+
+modprobe libcomposite
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+
+mkdir -p "$G"
+echo 0x1d6b > "$G/idVendor"        # Linux Foundation (use your own VID in products)
+echo 0x0104 > "$G/idProduct"       # Multifunction Composite Gadget
+mkdir -p "$G/strings/0x409"
+echo "0123456789"   > "$G/strings/0x409/serialnumber"
+echo "Example Corp" > "$G/strings/0x409/manufacturer"
+echo "NCM Gadget"   > "$G/strings/0x409/product"
+
+mkdir -p "$G/configs/c.1/strings/0x409"
+echo "NCM" > "$G/configs/c.1/strings/0x409/configuration"
+echo 250   > "$G/configs/c.1/MaxPower"
+
+mkdir -p "$G/functions/ncm.usb0"
+ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/"
+
+UDC=$(ls /sys/class/udc | head -n1)  # first USB device controller
+echo "$UDC" > "$G/UDC"               # bind → host sees the device
+echo "Gadget bound to $UDC, interface: $(cat "$G/functions/ncm.usb0/ifname")"
+```
+
+## Debugging scripts
+
+```bash
+sh -n script.sh           # syntax check only
+sh -x script.sh           # trace every command after expansion
+set -x ... set +x         # trace a region
+shellcheck script.sh      # static analysis: catches quoting bugs and bashisms
+PS4='+ ${LINENO}: '       # bash: show line numbers in -x traces
+```
+
+## Portability: bash vs POSIX sh
+
+| Feature | bash | POSIX / BusyBox ash |
+|---|---|---|
+| `[[ ... ]]` | yes | partly in ash; avoid |
+| Arrays `arr=(a b)` | yes | no |
+| `function f {}` | yes | use `f() {}` |
+| `$(( ))` arithmetic | yes | yes |
+| `local` | yes | yes in ash/dash (not strictly POSIX) |
+| `source file` | yes | use `. file` |
+| `echo -e` | yes | use `printf` |
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `/bin/sh^M: bad interpreter` | Windows line endings — `dos2unix script.sh` |
+| `[: too many arguments` | Unquoted variable with spaces inside `[ ]` |
+| Script works in bash, fails on target | Bashisms under `#!/bin/sh`; run `shellcheck -s sh` |
+| `set -e` did not stop on error | Failure was in a pipeline, an `if` condition, or `&&` chain |

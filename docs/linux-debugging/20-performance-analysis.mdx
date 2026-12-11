@@ -1,0 +1,127 @@
+---
+title: Performance Analysis
+description: A methodology for analyzing performance on Linux and embedded systems — USE and workload characterization, CPU, memory, I/O and network tools, scheduling and latency analysis, boot time, throughput of USB links, and turning measurements into fixes.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Apply a structured method (USE, workload characterization) instead of guessing.
+  - Pick tools for CPU, memory, storage, network and latency problems.
+  - Analyze boot time and real-time latency on embedded systems.
+  - Measure and improve USB link throughput.
+related:
+  - linux-debugging/perf
+  - linux-debugging/ftrace
+  - linux-debugging/trace-cmd
+  - linux-kernel/process-scheduler
+  - usb-development/usb-ncm
+references:
+  - Brendan Gregg, Systems Performance, 2nd ed. (Addison-Wesley) — methodologies and tools
+  - Brendan Gregg, "The USE Method" — https://www.brendangregg.com/usemethod.html
+  - Linux kernel documentation, "PSI - Pressure Stall Information" — https://docs.kernel.org/accounting/psi.html
+  - systemd-analyze(1) manual page — https://www.freedesktop.org/software/systemd/man/latest/systemd-analyze.html
+---
+
+## Overview
+
+Performance problems are usually reported as symptoms — "the HMI stutters", "copying from USB is slow", "boot takes 9 s". Effective analysis starts from a **method** that narrows the search, then uses the right **tool** to measure, and ends with a **verified** fix. Guessing and random tuning waste time.
+
+## Methodology
+
+```mermaid
+flowchart TB
+  P["Define the problem<br/>(metric, target, conditions)"] --> W["Workload characterization<br/>who/what/how much"]
+  W --> U["USE method per resource<br/>Utilization · Saturation · Errors"]
+  U --> D["Drill down with profiling/tracing<br/>(perf, ftrace, bpf)"]
+  D --> H["Hypothesis → change one thing"]
+  H --> M["Measure again (same conditions)"]
+  M -- "not met" --> D
+  M -- "met" --> R["Document, add regression test"]
+```
+
+**USE method**: for each resource (CPU, memory, storage, network, USB bus, GPU), check **U**tilization (busy time), **S**aturation (queued work), **E**rrors.
+
+## Resource checklist
+
+| Resource | Utilization | Saturation | Errors |
+|---|---|---|---|
+| CPU | `mpstat -P ALL 1`, `top` | Run queue (`vmstat` r), PSI `/proc/pressure/cpu` | — |
+| Memory | `free -m`, `/proc/meminfo` | Swapping/reclaim (`vmstat` si/so, PSI memory) | OOM kills in dmesg |
+| Storage | `iostat -x 1` (%util) | `aqu-sz`, `await` | I/O errors in dmesg |
+| Network | `sar -n DEV 1`, `ip -s link` | Socket queues (`ss -tm`), drops | `ethtool -S` errors |
+| USB link | Throughput vs expected for speed | URB queue depth (usbmon gaps) | `-71`/resets in dmesg |
+
+```bash
+cat /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io   # PSI: % of time tasks stalled
+vmstat 1
+pidstat -u -r -d 1 -p "$(pidof hmi)"
+```
+
+## CPU
+
+- Who uses CPU: `top`/`htop`, `pidstat`, then `perf top` / `perf record -g` for functions — see [perf](/docs/linux-debugging/perf).
+- Frequency scaling: `cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq`; thermal throttling: `/sys/class/thermal/thermal_zone*/temp`.
+- Interrupt and softirq load: `/proc/interrupts`, `/proc/softirqs`, `mpstat` `%irq %soft`.
+
+## Latency and scheduling
+
+```bash
+cyclictest -m -S -p 90 -i 1000 -D 60       # worst-case wakeup latency (rt-tests)
+perf sched record -- sleep 10 && perf sched latency --sort max
+trace-cmd record -e sched_switch -e sched_wakeup -P "$(pidof audio-daemon)" sleep 10
+```
+
+Typical fixes: RT priority and CPU affinity for critical threads (`chrt`, `taskset`, systemd `CPUSchedulingPolicy=`/`CPUAffinity=`), threaded IRQ priorities, `PREEMPT_RT` kernel (mainline since 6.12 for arm64/x86), avoiding long interrupts-off sections (see `irqsoff` tracer in [ftrace](/docs/linux-debugging/ftrace)).
+
+## Boot time
+
+```bash
+systemd-analyze
+systemd-analyze blame | head -20
+systemd-analyze critical-chain hmi.service
+dmesg | grep -E 'initcall .* after' | sort -t' ' -k8 -n | tail      # with initcall_debug
+```
+
+```mermaid
+gantt
+  title Example boot budget (target under 3 s to HMI)
+  dateFormat X
+  axisFormat %s
+  section Firmware
+  SPL + TF-A + U-Boot     :0, 700
+  section Kernel
+  Decompress + init      :700, 1500
+  section User space
+  systemd to HMI         :1500, 2800
+```
+
+Reduce in order of size: bootloader delays and probing, kernel drivers built-in vs deferred, initramfs size, serial console output, user-space dependencies (`After=network-online.target` is a frequent culprit), and application start-up.
+
+## Storage and USB throughput
+
+```bash
+fio --name=seqread --filename=/dev/sda --rw=read --bs=1M --size=1G --direct=1 --runtime=30
+iperf3 -c 192.168.7.2 -t 30 -P 4          # USB network link (NCM/ECM)
+cat /sys/bus/usb/devices/2-1/speed         # verify negotiated speed first
+```
+
+| Observation | Likely limit |
+|---|---|
+| Throughput ~35–40 MB/s on "USB 3" storage | Device negotiated High Speed (480M) — cable/port/lane problem |
+| USB 3 storage ~150–250 MB/s only | BOT instead of UAS, small I/O sizes |
+| NCM gadget saturates one CPU core | Per-packet processing — larger NTBs, RPS, CPU affinity of the UDC IRQ |
+| ECM much slower than NCM | Expected — per-frame overhead |
+
+## Memory
+
+- Leaks: RSS growth over time (`pidstat -r`, `/proc/PID/status` VmRSS), `valgrind`/ASan in development, `kmemleak` for the kernel.
+- Fragmentation and reclaim: `/proc/buddyinfo`, `/proc/vmstat` (compact_*, pgscan), PSI memory.
+
+## Common pitfalls
+
+| Pitfall | Consequence |
+|---|---|
+| Measuring with debug options on (KASAN, lockdep, tracing) | Misleading results |
+| Changing several knobs at once | Cannot attribute improvement |
+| Ignoring thermal throttling on embedded boards | Results vary run to run |
+| Averages only | Hide tail latency — look at percentiles/max |

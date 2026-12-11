@@ -1,0 +1,174 @@
+---
+title: DMA
+description: Direct Memory Access from the kernel's point of view — bus addresses vs physical addresses, IOMMUs, cache coherency, the DMA mapping API (coherent and streaming), DMA masks, SWIOTLB, CMA and DMA-BUF.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain why devices cannot simply use physical or virtual addresses.
+  - Use coherent and streaming DMA mappings correctly, including ownership rules.
+  - Handle cache coherency on non-coherent Arm SoCs.
+  - Configure DMA masks and understand IOMMU, SWIOTLB and CMA.
+related:
+  - linux-kernel/memory-management
+  - linux-kernel/virtual-memory
+  - linux-device-driver/dma
+  - linux-kernel/atomic-operations
+  - usb-development/usb-host-controller
+references:
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 15 "Memory Mapping and DMA"
+  - Linux kernel documentation, "Dynamic DMA mapping using the generic device" — https://docs.kernel.org/core-api/dma-api.html
+  - Linux kernel documentation, "Dynamic DMA mapping Guide" — https://docs.kernel.org/core-api/dma-api-howto.html
+  - Linux kernel documentation, "Buffer Sharing and Synchronization (dma-buf)" — https://docs.kernel.org/driver-api/dma-buf.html
+  - kernel/dma/ in the kernel source tree
+---
+
+## Overview
+
+**DMA** lets a device read or write system memory without the CPU copying every byte. USB host controllers fetch transfer descriptors and data via DMA, Ethernet MACs write received frames directly into RAM, camera interfaces stream frames. The kernel's job is to give the device **addresses it can use** and to keep **caches** consistent between CPU and device.
+
+This page covers the kernel infrastructure; the driver-level walkthrough (including the DMA engine API for slave DMA controllers) is in [DMA for drivers](/docs/linux-device-driver/dma).
+
+## Why addresses are complicated
+
+```mermaid
+flowchart LR
+  CPU["CPU<br/>uses virtual addresses<br/>(kmalloc buffer at 0xffff0000_1234_5000)"] -->|"MMU"| RAM["Physical RAM<br/>0x8_1234_5000"]
+  DEV["Device<br/>uses bus (IOVA) addresses"] -->|"IOMMU / SMMU<br/>(optional)"| RAM
+  DEV -.->|"no IOMMU: bus addr may still<br/>differ (offset, 32-bit limit)"| RAM
+```
+
+- The CPU's view is virtual; the device never sees CPU page tables.
+- A device's address may differ from the physical address: interconnect offsets (`dma-ranges` in DT), or an **IOMMU** (Arm SMMU) translating I/O virtual addresses.
+- A device may only reach part of memory (e.g. 32-bit address bus).
+
+The DMA API hides all of this: it returns a **`dma_addr_t`** that you program into the device.
+
+## Cache coherency
+
+On many Arm SoCs, peripherals are **not cache-coherent**: the device reads RAM directly while the newest data may still sit in the CPU's cache, or the CPU may read stale cached data after the device wrote RAM.
+
+| Direction | Problem | What the DMA API does |
+|---|---|---|
+| CPU → device (`DMA_TO_DEVICE`) | Dirty data in cache not yet in RAM | **Clean** (write back) cache lines before device reads |
+| Device → CPU (`DMA_FROM_DEVICE`) | Stale lines in cache | **Invalidate** cache lines so CPU re-reads RAM |
+| Both (`DMA_BIDIRECTIONAL`) | Both | Clean + invalidate |
+
+Coherent interconnects (`dma-coherent` property in DT) make these operations no-ops; the same driver code works on both.
+
+## The two kinds of mappings
+
+```mermaid
+flowchart TB
+  subgraph Coherent["Coherent (consistent) DMA"]
+    C1["dma_alloc_coherent(dev, size, &dma_handle, GFP_KERNEL)"]
+    C2["CPU and device may access at any time<br/>(uncached or coherent memory)"]
+    C3["Use: descriptor rings, mailboxes,<br/>long-lived control structures"]
+    C1 --> C2 --> C3
+  end
+  subgraph Streaming["Streaming DMA"]
+    S1["Buffer from kmalloc / page / skb / sg list"]
+    S2["dma_map_single() / dma_map_sg()<br/>→ ownership to device (cache maintenance)"]
+    S3["Device performs DMA"]
+    S4["dma_unmap_*() or dma_sync_*_for_cpu()<br/>→ ownership back to CPU"]
+    S1 --> S2 --> S3 --> S4
+  end
+```
+
+### Ownership rule of streaming DMA
+Between `dma_map_*()` and `dma_unmap_*()` (or `dma_sync_*_for_cpu()`), the buffer **belongs to the device**. The CPU must not touch it. Violating this causes rare, data-dependent corruption that is very hard to debug.
+
+## Implementation
+
+```c title="DMA usage in a driver (simplified)"
+#include <linux/dma-mapping.h>
+
+struct desc {                       /* hardware descriptor format (device-defined) */
+	__le64 addr;
+	__le32 len;
+	__le32 flags;
+};
+
+struct demo_dma {
+	struct device *dev;
+	struct desc *ring;              /* CPU address of coherent ring */
+	dma_addr_t ring_dma;            /* device address of ring */
+	void __iomem *regs;
+};
+
+static int demo_dma_init(struct demo_dma *d)
+{
+	int ret;
+
+	/* 1. Tell the core what the device can address (here: 32 bits) */
+	ret = dma_set_mask_and_coherent(d->dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+
+	/* 2. Coherent memory for the descriptor ring (freed automatically with devm) */
+	d->ring = dmam_alloc_coherent(d->dev, 64 * sizeof(struct desc), &d->ring_dma, GFP_KERNEL);
+	if (!d->ring)
+		return -ENOMEM;
+	writel(lower_32_bits(d->ring_dma), d->regs + 0x10);   /* program ring base */
+	return 0;
+}
+
+static int demo_dma_send(struct demo_dma *d, void *buf, size_t len, int idx)
+{
+	/* 3. Streaming mapping of a data buffer (kmalloc memory, NOT stack/vmalloc) */
+	dma_addr_t a = dma_map_single(d->dev, buf, len, DMA_TO_DEVICE);
+
+	if (dma_mapping_error(d->dev, a))
+		return -ENOMEM;
+
+	d->ring[idx].addr = cpu_to_le64(a);
+	d->ring[idx].len = cpu_to_le32(len);
+	dma_wmb();                                  /* descriptor fields before OWN flag */
+	d->ring[idx].flags = cpu_to_le32(BIT(31));  /* OWN: hand to device */
+	writel(idx, d->regs + 0x20);                /* doorbell (writel includes a barrier) */
+	return 0;
+	/* on completion IRQ: dma_unmap_single(d->dev, a, len, DMA_TO_DEVICE); */
+}
+```
+
+### Explanation
+1. **DMA mask** — `dma_set_mask_and_coherent()` declares the device's addressing capability; the core will bounce or remap buffers above that limit.
+2. **Coherent ring** — allocated once; CPU writes descriptors, device reads them, no explicit cache maintenance (but **barriers** are still needed for ordering: `dma_wmb()`).
+3. **Streaming data buffer** — mapped per transfer; `dma_map_single()` performs cache cleaning on non-coherent systems and returns the device address.
+4. **Endianness** — descriptor fields are `__le32/__le64`, converted with `cpu_to_le*()`.
+5. **Never** DMA from stack buffers or `vmalloc` memory with `dma_map_single()` (`CONFIG_VMAP_STACK` puts stacks in vmalloc space).
+
+## IOMMU, SWIOTLB and CMA
+
+| Mechanism | Role |
+|---|---|
+| **IOMMU / SMMU** | Translates device addresses; gives each device an isolated address space; makes scattered pages appear contiguous to the device |
+| **SWIOTLB** | Software bounce buffers: if a device cannot reach a buffer (DMA mask), data is copied through a low-memory pool. Costs CPU time; watch for `swiotlb buffer is full` |
+| **CMA** | Large physically contiguous allocations for devices without IOMMU (cameras, displays) — see [Memory Management](/docs/linux-kernel/memory-management) |
+| **restricted-dma-pool** | DT-reserved region to which a device's DMA is confined (security) |
+
+## DMA-BUF: sharing buffers between devices
+
+DMA-BUF exports a buffer as a **file descriptor** so that another driver (or user space) can import it without copying — e.g. camera (V4L2) → GPU → display (DRM/KMS), or a USB UVC gadget streaming frames from a camera. Fences (`dma_fence`) synchronize producers and consumers.
+
+## Linux commands
+
+```bash
+dmesg | grep -iE 'dma|iommu|smmu|swiotlb|cma'
+cat /sys/kernel/debug/dma-api/errors        # CONFIG_DMA_API_DEBUG: mapping errors
+cat /sys/kernel/debug/swiotlb/io_tlb_used   # bounce buffer usage
+ls /sys/kernel/iommu_groups/                # devices behind an IOMMU
+grep -i cma /proc/meminfo
+```
+
+Enable `CONFIG_DMA_API_DEBUG` during development: it reports unmapped buffers, double unmaps, wrong directions and CPU access during device ownership.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Data corruption only on Arm board, fine on x86 | Missing cache maintenance (no mapping/sync), or CPU touched buffer during device ownership |
+| `DMA-API: device driver tries to free DMA memory it has not allocated` | Unmap with wrong address/size/direction |
+| IOMMU fault / `arm-smmu ... Unhandled context fault` | Device used an address that was not mapped (or already unmapped) |
+| `swiotlb buffer is full` | DMA mask too small or very large transfers; set correct mask, use IOMMU |
+| Corruption when buffer is a member of a struct | Buffer shares cache lines with other fields — allocate separately and cache-line aligned |

@@ -1,0 +1,139 @@
+---
+title: systemd
+description: An introduction to systemd as PID 1 — units, dependencies, targets, the journal and the everyday systemctl workflow — as a foundation for the in-depth System Services module.
+difficulty: Beginner
+kernelVersion: "systemd 255+ (concepts stable since 230)"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain what systemd manages and why it uses declarative units.
+  - Distinguish ordering dependencies (After=) from requirement dependencies (Wants=/Requires=).
+  - Use systemctl and journalctl for daily work.
+  - Know where unit files live and how to override them safely.
+related:
+  - linux-fundamentals/system-services
+  - linux-system-services/systemd-architecture
+  - linux-system-services/systemd-units
+  - linux-system-services/service-management
+  - linux-system-services/journalctl
+references:
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 6.3 "systemd"
+  - systemd.unit(5) — https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html
+  - systemd.service(5) — https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html
+  - systemd.special(7) — https://www.freedesktop.org/software/systemd/man/latest/systemd.special.html
+---
+
+## Overview
+
+**systemd** is the init system and service manager used by most Linux distributions and by most automotive and industrial Yocto images. Running as PID 1, it brings the system up to a **target** (a named state such as `multi-user.target`), supervises services, and tears everything down at shutdown. The systemd project also includes journald (logging), udevd (devices), networkd, resolved, logind and more.
+
+## Definition
+
+> systemd manages **units**: named objects described by declarative configuration files. A unit's type is given by its suffix: `.service`, `.socket`, `.target`, `.device`, `.mount`, `.timer`, `.path`, `.slice`, `.scope`, `.swap`, `.automount`.
+
+## Why is it needed?
+
+- **Parallel, dependency-driven startup** — faster boot than numbered init scripts.
+- **Supervision** — restart on failure, hardware watchdog integration (`RuntimeWatchdogSec=`), service watchdog (`WatchdogSec=` + `sd_notify`).
+- **Process tracking via cgroups** — every process forked by a service is tracked and can be killed reliably.
+- **Activation** — start services on demand when a socket is connected, a device appears or a path changes.
+- **Uniform logging** — everything written to stdout/stderr lands in the journal with metadata.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  PID1["systemd (PID 1)<br/>job engine · dependency graph · cgroup manager"]
+  subgraph Units
+    T["default.target → multi-user.target"]
+    S1["sshd.service"]
+    S2["usb-manager.service"]
+    SO["app.socket"]
+    DV["dev-ttyACM0.device"]
+    TM["logrotate.timer"]
+  end
+  PID1 --> Units
+  PID1 <-->|"private bus / D-Bus API"| CTL["systemctl"]
+  J["systemd-journald"] -.->|"stdout/stderr of services"| PID1
+  UD["systemd-udevd"] -->|"device units"| DV
+  CG["/sys/fs/cgroup/system.slice/..."]
+  PID1 --> CG
+```
+
+systemd reads all unit files, builds a dependency graph, and for each requested state change creates a **transaction** of **jobs** (start/stop/restart). Jobs without dependencies between them run in parallel.
+
+## Core concepts: dependencies
+
+Two orthogonal kinds — a frequent source of confusion:
+
+| Directive | Meaning |
+|---|---|
+| `Wants=B` | Starting A also starts B; A survives if B fails |
+| `Requires=B` | Starting A also starts B; if B fails to start or is stopped, A is stopped |
+| `BindsTo=B` | Like `Requires=`, plus A stops if B disappears (e.g. a device is unplugged) |
+| `After=B` / `Before=B` | **Ordering only**: if both start, A starts after B is up |
+| `Conflicts=B` | Starting A stops B |
+
+`Wants=` without `After=` starts both **in parallel**. You almost always want both.
+
+## Unit file locations (highest priority first)
+
+| Path | Owner |
+|---|---|
+| `/etc/systemd/system/` | Administrator / product overrides |
+| `/run/systemd/system/` | Runtime-generated units |
+| `/usr/lib/systemd/system/` (or `/lib/systemd/system/`) | Packages / image build |
+
+Override a shipped unit without copying it — a **drop-in**:
+
+```bash
+sudo systemctl edit usb-manager.service
+```
+```ini title="/etc/systemd/system/usb-manager.service.d/override.conf"
+[Service]
+Environment=USBMGR_DEBUG=1
+Restart=always
+```
+
+## Linux commands
+
+```bash
+systemctl                          # all active units
+systemctl status usb-manager       # one unit: state, cgroup, recent logs
+systemctl start|stop|restart|reload usb-manager
+systemctl enable|disable usb-manager   # create/remove [Install] symlinks
+systemctl cat usb-manager          # effective unit file + drop-ins
+systemctl show -p Restart,MainPID usb-manager
+systemctl list-dependencies multi-user.target
+systemctl get-default; systemctl isolate rescue.target
+systemd-analyze blame; systemd-analyze verify my.service
+journalctl -u usb-manager -b       # logs of this unit since boot
+```
+
+## Practical example: start a service when a USB device appears
+
+```text title="/etc/udev/rules.d/90-modem.rules"
+ACTION=="add", SUBSYSTEM=="tty", ATTRS{idVendor}=="2c7c", TAG+="systemd", ENV{SYSTEMD_WANTS}+="modem-manager@%k.service"
+```
+
+```ini title="/etc/systemd/system/modem-manager@.service"
+[Unit]
+Description=Modem handler for %I
+BindsTo=dev-%i.device
+After=dev-%i.device
+
+[Service]
+ExecStart=/usr/bin/modem-handler /dev/%I
+```
+
+When the tty appears, udev tags it for systemd; systemd creates `dev-ttyUSB2.device` and starts the instance `modem-manager@ttyUSB2.service`. When the modem is unplugged, `BindsTo=` stops the service automatically.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Edits have no effect | Forgot `systemctl daemon-reload` |
+| Service starts too early | `Wants=` without `After=` |
+| `enable` prints nothing and service does not start at boot | Missing `[Install]` section / `WantedBy=` |
+| Service killed at stop after 90 s | Does not handle `SIGTERM`; fix the program or adjust `TimeoutStopSec=` |
+
+Go deeper in [systemd Architecture](/docs/linux-system-services/systemd-architecture) and [systemd Units](/docs/linux-system-services/systemd-units).

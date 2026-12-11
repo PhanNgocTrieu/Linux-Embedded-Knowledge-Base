@@ -1,0 +1,84 @@
+---
+title: insmod
+description: Loading a module file directly with insmod — what it does and does not do compared to modprobe, the finit_module system call, vermagic and signature checks, parameters, and when insmod is the right tool during driver development.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Load a module from a .ko file with parameters.
+  - Understand which checks the kernel performs on load.
+  - Use insmod in a driver development loop.
+related:
+  - linux-debugging/modprobe
+  - linux-debugging/rmmod
+  - linux-debugging/lsmod
+  - linux-kernel/kernel-module
+references:
+  - insmod(8) manual page (kmod) — https://man7.org/linux/man-pages/man8/insmod.8.html
+  - init_module(2) / finit_module(2) manual page — https://man7.org/linux/man-pages/man2/init_module.2.html
+  - Linux kernel documentation, "Kernel module signing facility" — https://docs.kernel.org/admin-guide/module-signing.html
+---
+
+## Overview
+
+`insmod` inserts **one module file** into the running kernel. It does **not** resolve dependencies, read `modprobe.d` configuration or look up aliases. That makes it predictable for development (you load exactly the `.ko` you just built) but unsuitable for normal system use.
+
+## What happens on insmod
+
+```mermaid
+sequenceDiagram
+  participant U as insmod
+  participant K as Kernel (module loader)
+  participant M as Module
+  U->>K: finit_module(fd, "param=value", flags)
+  K->>K: check signature (if enforced), vermagic, ELF sections
+  K->>K: resolve symbols against kernel + loaded modules
+  K->>K: apply relocations, set up sysfs /sys/module/NAME
+  K->>M: call module_init()
+  M-->>K: 0 (stays loaded) or -errno (load fails, memory freed)
+  K-->>U: result
+```
+
+## Usage
+
+```bash
+sudo insmod ./demo_usb.ko
+sudo insmod ./demo_usb.ko debug=1 buf_size=4096      # module parameters
+dmesg | tail                                         # init messages
+lsmod | grep demo_usb
+cat /sys/module/demo_usb/parameters/debug
+```
+
+## Development loop
+
+```bash
+make -C /lib/modules/$(uname -r)/build M=$PWD modules
+sudo rmmod demo_usb 2>/dev/null; sudo insmod ./demo_usb.ko && dmesg | tail -20
+# For cross builds: scp demo_usb.ko root@target:/tmp && ssh root@target 'rmmod demo_usb; insmod /tmp/demo_usb.ko'
+```
+
+If the module depends on others (e.g. `usbnet`, `libcomposite`), load those first with `modprobe`, or install your module into `/lib/modules/.../extra/`, run `depmod -a` and use `modprobe` instead.
+
+## Checks that can fail
+
+| Error | Meaning |
+|---|---|
+| `Unknown symbol in module` | Dependency not loaded or symbol not exported (`EXPORT_SYMBOL_GPL` vs non-GPL license) |
+| `Invalid module format` | vermagic mismatch — built for a different kernel/config |
+| `Required key not available` / `Key was rejected by service` | Signature enforcement |
+| `File exists` | Module with that name already loaded |
+| `Invalid parameters` | Unknown parameter name or bad value |
+| Other `-errno` | Returned by your `module_init()` — see dmesg |
+
+```bash
+modinfo ./demo_usb.ko                    # vermagic, depends, parameters, license
+modinfo -F vermagic ./demo_usb.ko; uname -r
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Loads, but driver never probes | `id_table`/`of_match_table` mismatch or device already bound to another driver |
+| Taint message `loading out-of-tree module taints kernel` | Normal for out-of-tree modules (taint flag O) |
+| Kernel oops in `module_init` | Bug in init — debug with dmesg trace and `addr2line` |

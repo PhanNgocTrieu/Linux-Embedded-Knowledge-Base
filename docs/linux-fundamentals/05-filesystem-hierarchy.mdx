@@ -1,0 +1,136 @@
+---
+title: Linux Filesystem Hierarchy
+description: The standard directory layout (FHS), the Virtual File System that unifies disks and pseudo-filesystems, inodes and links, mounts, and what an embedded root filesystem really needs.
+difficulty: Beginner
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Know the purpose of every top-level directory and which ones are virtual.
+  - Understand inodes, dentries, hard links and symbolic links.
+  - Explain how the VFS lets ext4, FAT, procfs and sysfs coexist in one tree.
+  - Inspect and change mounts, and choose filesystems for embedded storage.
+related:
+  - linux-fundamentals/file-descriptors
+  - linux-fundamentals/permissions
+  - embedded-linux/root-filesystem
+  - linux-device-driver/sysfs
+  - linux-device-driver/procfs
+references:
+  - Brian Ward, How Linux Works, 3rd ed. — Ch. 2.19 "Linux Directory Hierarchy Essentials", Ch. 4 "Disks and Filesystems"
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 14 "File Systems", Ch. 18 "Directories and Links"
+  - Filesystem Hierarchy Standard 3.0 — https://refspecs.linuxfoundation.org/FHS_3.0/fhs/index.html
+  - Linux kernel documentation, "Overview of the Linux Virtual File System" — https://docs.kernel.org/filesystems/vfs.html
+---
+
+## Overview
+
+Linux presents **one tree** rooted at `/`. Disks, partitions, network shares, RAM-based filesystems and kernel-generated views (`/proc`, `/sys`) are all *mounted* somewhere in that tree. Programs use the same calls — `open`, `read`, `stat` — regardless of what is underneath. This uniformity is provided by the kernel's **Virtual File System (VFS)**.
+
+## Why is it needed?
+
+- A common layout lets tools, packages and administrators find things (`/etc` for configuration, `/var/log` for logs) on any distribution.
+- The VFS lets new storage technologies (UBIFS, F2FS, EROFS) be added without changing applications.
+- Exposing kernel state as files makes it scriptable: `cat /sys/class/net/eth0/operstate` needs no special tool.
+
+## The directory layout
+
+| Directory | Contents | Notes for embedded systems |
+|---|---|---|
+| `/bin`, `/sbin` | Essential commands | Often symlinks to `/usr/bin` (merged-/usr). With BusyBox, mostly symlinks to `/bin/busybox` |
+| `/usr` | Programs, libraries, data shipped by the OS | Can be read-only |
+| `/lib`, `/lib64` | Shared libraries, the dynamic loader, `/lib/modules/$(uname -r)`, `/lib/firmware` | Kernel modules and firmware blobs live here |
+| `/etc` | Host-specific configuration | Overlay or bind-mount if rootfs is read-only |
+| `/var` | Variable data: logs, spool, caches, `/var/lib` state | Usually on a writable partition |
+| `/home`, `/root` | User home directories | Rarely used on products |
+| `/tmp` | Temporary files | Usually `tmpfs` (RAM) |
+| `/run` | Runtime state since boot (PID files, sockets) | Always `tmpfs` |
+| `/dev` | Device nodes | `devtmpfs`, populated by the kernel and udev |
+| `/proc` | Process and legacy kernel information | `procfs`, virtual |
+| `/sys` | Device model, drivers, kernel objects | `sysfs`, virtual |
+| `/boot` | Kernel, DTBs, bootloader configuration | May be a separate FAT partition read by the bootloader |
+| `/mnt`, `/media` | Mount points for temporary/removable media | USB sticks are mounted under `/media` or `/run/media` |
+| `/opt`, `/srv` | Add-on packages, served data | Product applications often go in `/opt/<vendor>` |
+
+## Architecture: the VFS
+
+```mermaid
+flowchart TB
+  APP["open() / read() / stat() / mount()"] --> VFS
+  subgraph VFS["Virtual File System (fs/)"]
+    D["dentry cache<br/>(path → inode)"]
+    I["inode cache"]
+    F["struct file<br/>(open file: position, flags, f_op)"]
+    PC["page cache"]
+  end
+  VFS --> EXT4["ext4 (block)"]
+  VFS --> FAT["vfat (block)"]
+  VFS --> SQ["squashfs / EROFS<br/>(read-only, compressed)"]
+  VFS --> UBI["UBIFS (raw NAND via UBI)"]
+  VFS --> TMP["tmpfs (RAM)"]
+  VFS --> PROC["procfs"]
+  VFS --> SYSFS["sysfs"]
+  VFS --> DEV["devtmpfs → char/block drivers"]
+  EXT4 & FAT & SQ --> BLK["Block layer → MMC / NVMe / USB storage drivers"]
+  UBI --> MTD["MTD layer → NAND controller driver"]
+```
+
+The VFS defines four core objects:
+
+- **superblock** — one mounted filesystem instance.
+- **inode** — one file's metadata (type, owner, mode, size, timestamps, block map). Identified by an inode number unique within its filesystem.
+- **dentry** — a name in a directory pointing to an inode. Cached in the dcache for fast path lookup.
+- **file** — an *open* file: current offset, open flags, and a pointer to the `file_operations` table that implements read/write/ioctl.
+
+Each concrete filesystem fills in operations tables (`super_operations`, `inode_operations`, `file_operations`). A character driver does the same: its `file_operations` are called when someone opens its node in `/dev`. See [File Operations](/docs/linux-device-driver/file-operations).
+
+## Core concepts
+
+### File types
+`ls -l` shows the type in the first character: `-` regular, `d` directory, `l` symlink, `c` character device, `b` block device, `p` FIFO (named pipe), `s` socket.
+
+### Hard links vs symbolic links
+- A **hard link** is another dentry pointing to the same inode. The data is freed when the link count reaches zero *and* no process holds it open. Hard links cannot cross filesystems or point to directories.
+- A **symbolic link** is a small file containing a path. It can cross filesystems and dangle if the target is removed.
+
+```bash
+echo data > a
+ln a b          # hard link: same inode
+ln -s a c       # symlink: new inode, content "a"
+ls -li a b c    # compare inode numbers and link counts
+```
+
+### Mounting
+`mount` attaches a filesystem's root to a directory (the mount point). Mount namespaces let containers see different trees. Bind mounts (`mount --bind`) make a subtree visible elsewhere — useful for making `/etc` writable on a read-only root.
+
+## Linux commands
+
+```bash
+findmnt                         # tree of all mounts with source and options
+df -hT                          # usage per mounted filesystem with its type
+lsblk -f                        # block devices, partitions, filesystems, UUIDs
+stat /etc/hostname              # inode number, links, permissions, times
+cat /proc/filesystems           # filesystem types supported by this kernel
+sudo mount -o remount,ro /      # make root read-only
+sudo mount -t tmpfs -o size=16M tmpfs /mnt/ram
+```
+
+## Choosing filesystems for embedded storage
+
+| Storage | Recommended | Why |
+|---|---|---|
+| eMMC / SD (managed flash) | ext4 (rw data), squashfs or EROFS (ro rootfs) | Flash controller handles wear leveling; ext4 journaling handles power loss |
+| Raw NAND | UBIFS on UBI | Needs software wear-leveling and bad-block handling |
+| SPI-NOR (small) | squashfs, JFFS2 (legacy) | Small, read-mostly |
+| RAM | tmpfs | `/tmp`, `/run`, volatile logs |
+| Removable USB stick | vfat / exFAT | Compatibility with PCs |
+
+A common robust layout is a **read-only root** (squashfs) + a **writable data partition** (ext4) + **tmpfs** for `/tmp` and `/run`, combined with A/B partitions for updates — see [Firmware Update](/docs/embedded-linux/firmware-update).
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `No space left on device` but `df` shows free space | Out of inodes: check `df -i` |
+| Disk space not freed after deleting a log | A process still has it open; find it with `lsof +L1` |
+| `Read-only file system` | Root mounted `ro`, or ext4 remounted read-only after an I/O error — check `dmesg` |
+| USB stick not visible | Driver missing (`usb-storage`, `vfat`, `nls_*` codepages) — see [USB Mass Storage](/docs/usb-development/usb-mass-storage) |

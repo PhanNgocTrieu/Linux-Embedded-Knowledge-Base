@@ -1,0 +1,147 @@
+---
+title: USB Transfer Types
+description: The four USB transfer types — control, bulk, interrupt and isochronous — their guarantees, bandwidth and latency characteristics, which device classes use which, and how each is submitted from Linux host drivers and gadget functions.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Compare control, bulk, interrupt and isochronous transfers by delivery guarantee, latency and bandwidth.
+  - Pick the right transfer type for a device function.
+  - Submit each transfer type with URBs in a host driver.
+  - Understand periodic bandwidth scheduling and its limits.
+related:
+  - usb-development/usb-endpoint
+  - usb-development/usb-protocol
+  - usb-development/usb-core
+  - usb-development/usb-host-controller
+references:
+  - Universal Serial Bus Specification Revision 2.0 — Ch. 5.4–5.7 (transfer types)
+  - Jan Axelson, USB Complete, 5th ed. — Ch. 3 "A Transfer Type for Every Purpose"
+  - Linux kernel documentation, "USB Request Block (URB)" — https://docs.kernel.org/driver-api/usb/URB.html
+---
+
+## Overview
+
+USB defines four **transfer types**, each a different trade-off between **guaranteed delivery**, **guaranteed timing**, and **bandwidth**. An endpoint's type is fixed in its descriptor; drivers must use the matching submission API.
+
+## Comparison
+
+| Property | Control | Bulk | Interrupt | Isochronous |
+|---|---|---|---|---|
+| Purpose | Configuration, commands, status | Large data, not time-critical | Small, latency-bounded data | Streaming with fixed rate |
+| Error handling | Retries (guaranteed delivery) | Retries | Retries | **No retries** — late data is useless |
+| Bandwidth | Reserved ~10% (FS) / 20% (HS) | Whatever is left (can be all) | Reserved per (micro)frame | Reserved per (micro)frame |
+| Latency | Best effort | None guaranteed | Max interval guaranteed (`bInterval`) | Fixed per interval |
+| Direction | Bidirectional (EP0) | One per endpoint | One per endpoint | One per endpoint |
+| Examples | Enumeration, class requests | Mass storage, NCM/ECM network, printers | HID keyboard/mouse, CDC notifications, hub status | Audio (UAC), video (UVC iso mode) |
+
+Periodic transfers (interrupt + isochronous) together may use at most **90% of a Full-Speed frame** or **80% of a High-Speed microframe**; the host refuses to activate an altsetting that does not fit.
+
+```mermaid
+gantt
+  title One High-Speed microframe (125 µs) — illustrative scheduling
+  dateFormat X
+  axisFormat %L
+  section Periodic (≤ 80%)
+  Isochronous audio OUT     :0, 15
+  Isochronous video IN      :15, 70
+  Interrupt HID IN          :70, 72
+  section Remaining
+  Control                   :72, 80
+  Bulk (fills rest)         :80, 125
+```
+
+## Control transfers in Linux
+
+```c title="Synchronous helper (process context only)"
+u8 *buf = kmalloc(2, GFP_KERNEL);   /* DMA-safe buffer, never on the stack */
+int ret;
+
+ret = usb_control_msg(udev, usb_rcvctrlpipe(udev, 0),
+		      0x01,                                   /* bRequest (vendor) */
+		      USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
+		      0, 0, buf, 2, USB_CTRL_GET_TIMEOUT);    /* wValue, wIndex, data, len, ms */
+/* newer helpers that also check the length: usb_control_msg_recv()/usb_control_msg_send() */
+kfree(buf);
+```
+
+## Bulk transfers
+
+```c title="Asynchronous bulk IN with a URB"
+static void demo_bulk_complete(struct urb *urb)
+{
+	struct demo *d = urb->context;
+
+	switch (urb->status) {
+	case 0:
+		demo_consume(d, urb->transfer_buffer, urb->actual_length);
+		break;
+	case -ECONNRESET: case -ENOENT: case -ESHUTDOWN:
+		return;                         /* unlinked or device gone: stop */
+	default:
+		dev_dbg(&d->intf->dev, "bulk in status %d\n", urb->status);
+	}
+	usb_submit_urb(urb, GFP_ATOMIC);    /* resubmit (completion runs in atomic context) */
+}
+
+usb_fill_bulk_urb(d->urb, d->udev, usb_rcvbulkpipe(d->udev, d->ep_in),
+		  d->buf, d->buf_len, demo_bulk_complete, d);
+ret = usb_submit_urb(d->urb, GFP_KERNEL);
+```
+
+For throughput, keep **several URBs queued** so the controller never idles between completions (network drivers queue tens of RX URBs). Synchronous `usb_bulk_msg()` exists for simple cases.
+
+## Interrupt transfers
+
+```c
+usb_fill_int_urb(d->irq_urb, udev, usb_rcvintpipe(udev, ep->bEndpointAddress),
+		 d->irq_buf, usb_endpoint_maxp(ep), demo_irq_complete, d, ep->bInterval);
+usb_submit_urb(d->irq_urb, GFP_KERNEL);   /* the HC polls the endpoint every interval */
+```
+
+"Interrupt" is a misnomer: the host **polls** the endpoint at the requested interval; the device answers NAK when it has nothing to report.
+
+## Isochronous transfers
+
+Isochronous URBs carry an array of packet descriptors, one per (micro)frame:
+
+```c
+urb = usb_alloc_urb(NUM_PACKETS, GFP_KERNEL);
+urb->dev = udev;
+urb->pipe = usb_rcvisocpipe(udev, ep_num);
+urb->transfer_flags = URB_ISO_ASAP;
+urb->interval = 1 << (ep->bInterval - 1);     /* HS: bInterval is exponent */
+urb->number_of_packets = NUM_PACKETS;
+urb->transfer_buffer = buf;
+urb->transfer_buffer_length = NUM_PACKETS * pkt_size;
+urb->complete = demo_iso_complete;
+for (i = 0; i < NUM_PACKETS; i++) {
+	urb->iso_frame_desc[i].offset = i * pkt_size;
+	urb->iso_frame_desc[i].length = pkt_size;
+}
+usb_submit_urb(urb, GFP_KERNEL);
+/* completion: check iso_frame_desc[i].status and .actual_length per packet */
+```
+
+Real class drivers (`snd-usb-audio`, `uvcvideo`) keep multiple iso URBs in flight and handle clock synchronization (async/adaptive/feedback endpoints).
+
+## Choosing a transfer type for a new function
+
+```mermaid
+flowchart TB
+  Q1{"Is the data a stream where late<br/>data is useless (audio/video)?"} -- yes --> ISO["Isochronous"]
+  Q1 -- no --> Q2{"Small, sporadic, needs<br/>bounded latency (events)?"}
+  Q2 -- yes --> INT["Interrupt"]
+  Q2 -- no --> Q3{"Commands/config on the<br/>default pipe?"}
+  Q3 -- yes --> CTRL["Control (class/vendor request)"]
+  Q3 -- no --> BULK["Bulk"]
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `usb_submit_urb` returns `-ENOSPC` | Not enough periodic bandwidth |
+| Audio crackles | Too few iso URBs queued, scheduling latency, clock drift |
+| Bulk throughput far below expectation | Single URB in flight, small buffers, device NAKing |
+| `-EXDEV` in iso completions | Packets not transferred in time (partial completion) |

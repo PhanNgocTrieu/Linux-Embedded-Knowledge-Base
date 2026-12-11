@@ -1,0 +1,186 @@
+---
+title: systemd Units
+description: Writing systemd unit files — unit types, the [Unit]/[Service]/[Install] sections, dependency and ordering directives, service types and readiness notification, restart policies, drop-ins and overrides, templates and instances, and sandboxing options.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Write correct service, socket, timer and path units.
+  - Choose the right service Type and implement readiness notification.
+  - Override vendor units with drop-ins and use template units.
+  - Apply sandboxing directives to harden services.
+related:
+  - linux-system-services/systemd-architecture
+  - linux-system-services/service-management
+  - linux-fundamentals/systemd
+  - linux-system-services/d-bus-service
+references:
+  - systemd.unit(5), systemd.service(5), systemd.exec(5), systemd.socket(5), systemd.timer(5) manual pages — https://www.freedesktop.org/software/systemd/man/latest/
+  - sd_notify(3) manual page — https://www.freedesktop.org/software/systemd/man/latest/sd_notify.html
+---
+
+## Overview
+
+A **unit file** is an INI-style description of a unit. Files are searched in (highest priority first) `/etc/systemd/system/` (admin), `/run/systemd/system/` (runtime), `/usr/lib/systemd/system/` (packages/vendor). Embedded images usually install units under `/usr/lib/systemd/system/` and enable them at build time.
+
+## Anatomy of a service unit
+
+```ini title="/usr/lib/systemd/system/usb-manager.service"
+[Unit]
+Description=USB policy and role manager
+Documentation=man:usb-manager(8)
+Requires=dbus.socket
+After=dbus.socket systemd-udevd.service
+ConditionPathExists=/sys/kernel/config
+
+[Service]
+Type=notify                     # daemon calls sd_notify("READY=1")
+ExecStart=/usr/bin/usb-manager --config /etc/usb-manager/policy.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+WatchdogSec=10s                 # daemon must send WATCHDOG=1 at least every 10 s
+User=usbmgr
+AmbientCapabilities=CAP_SYS_ADMIN
+Environment=LOG_LEVEL=info
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## Dependency and ordering directives
+
+| Directive | Meaning |
+|---|---|
+| `Wants=` | Start these too; failure does not affect us |
+| `Requires=` | Start these too; if they fail to start or are stopped, we are stopped |
+| `BindsTo=` | Like Requires, plus stop when they stop unexpectedly (e.g. device units) |
+| `PartOf=` | Stop/restart with the listed unit (one direction) |
+| `Conflicts=` | Cannot run together |
+| `After=` / `Before=` | Ordering only |
+| `Condition*=` / `Assert*=` | Skip (condition) or fail (assert) if not met |
+
+## Service types
+
+| Type | systemd considers the service started when... | Use for |
+|---|---|---|
+| `simple` | `fork()` of the main process succeeded | Legacy default; no readiness information |
+| `exec` | `execve()` succeeded | Better default for simple daemons |
+| `forking` | The parent exits (classic daemonizing; use `PIDFile=`) | Legacy daemons |
+| `oneshot` | The process exits (with `RemainAfterExit=yes` stays "active") | Setup scripts (e.g. configure gadget) |
+| `notify` | The process sends `READY=1` via `sd_notify()` | Daemons that need init before clients use them |
+| `dbus` | The process acquires `BusName=` on the bus | D-Bus services |
+
+```c title="Readiness and watchdog notification"
+#include <systemd/sd-daemon.h>
+
+/* after initialization */
+sd_notify(0, "READY=1\nSTATUS=Waiting for USB events");
+/* in the main loop, at least every WatchdogSec/2 */
+sd_notify(0, "WATCHDOG=1");
+```
+
+## Restart policy
+
+`Restart=` (`no`, `on-failure`, `on-abnormal`, `on-abort`, `always`) with `RestartSec=`, and rate limiting through `StartLimitIntervalSec=` / `StartLimitBurst=` in `[Unit]`. When the limit is hit, the unit enters `failed` and is not restarted; `OnFailure=` can start a recovery unit.
+
+## Other unit types
+
+```ini title="usb-gadget.service (oneshot setup)"
+[Unit]
+Description=Configure USB gadget
+After=sys-kernel-config.mount
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/gadget-setup.sh
+ExecStop=/usr/libexec/gadget-teardown.sh
+[Install]
+WantedBy=usb-gadget.target
+```
+
+```ini title="log-upload.timer + log-upload.service"
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+```ini title="spool.path"
+[Path]
+PathExistsGlob=/var/spool/updates/*.raucb
+Unit=install-update.service
+```
+
+## Drop-ins and overrides
+
+Never edit vendor files; add drop-ins:
+
+```bash
+sudo systemctl edit usb-manager.service      # creates /etc/systemd/system/usb-manager.service.d/override.conf
+```
+```ini
+[Service]
+Environment=LOG_LEVEL=debug
+ExecStart=
+ExecStart=/usr/bin/usb-manager --verbose      # empty assignment resets list-type settings first
+```
+
+`systemctl cat usb-manager` shows the effective file plus drop-ins; `systemd-delta` lists all overridden units.
+
+## Templates and instances
+
+```ini title="serial-getty@.service (excerpt)"
+[Service]
+ExecStart=-/sbin/agetty -o '-p -- \\u' --keep-baud 115200,57600,38400,9600 %I $TERM
+```
+
+`systemctl start serial-getty@ttyGS0.service` instantiates with `%i`/`%I` = `ttyGS0`. Useful for per-port or per-interface services.
+
+## Sandboxing
+
+```ini
+[Service]
+ProtectSystem=strict           # / read-only except listed paths
+ReadWritePaths=/var/lib/usb-manager
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+SystemCallFilter=@system-service
+DeviceAllow=/dev/usb-ffs/vendor rw
+```
+
+```bash
+systemd-analyze security usb-manager.service   # exposure score and suggestions
+systemd-analyze verify /usr/lib/systemd/system/usb-manager.service
+```
+
+## Unit lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> inactive
+  inactive --> activating: start job
+  activating --> active: ready (per Type)
+  activating --> failed: exec error / timeout
+  active --> reloading: reload
+  reloading --> active
+  active --> deactivating: stop job / main process exit
+  deactivating --> inactive
+  active --> failed: crash (Restart= may restart)
+  failed --> activating: restart / reset-failed + start
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Changes not applied | Forgot `systemctl daemon-reload` |
+| Service "active" before it really is ready | `Type=simple` — use `notify`/`dbus` |
+| `start request repeated too quickly` | Start limit hit — fix crash, `systemctl reset-failed` |
+| `ExecStart` with shell syntax fails | No shell: use `/bin/sh -c '...'` or a script |

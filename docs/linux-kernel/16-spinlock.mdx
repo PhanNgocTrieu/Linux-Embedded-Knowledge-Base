@@ -1,0 +1,148 @@
+---
+title: Spinlock
+description: Spinlocks in the Linux kernel — how they work, the _irq/_irqsave/_bh variants and when each is required, rules for code holding a spinlock, raw spinlocks and PREEMPT_RT, and reader-writer variants.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain how a spinlock protects data on SMP and preemptible kernels.
+  - Pick the correct lock variant based on which contexts share the data.
+  - Respect the rules while holding a spinlock (no sleeping, short sections).
+  - Understand raw_spinlock_t and the PREEMPT_RT conversion.
+related:
+  - linux-kernel/kernel-synchronization
+  - linux-kernel/mutex
+  - linux-kernel/atomic-operations
+  - linux-kernel/interrupt-handling
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 10 "Kernel Synchronization Methods — Spin Locks"
+  - Jonathan Corbet et al., Linux Device Drivers, 3rd ed. — Ch. 5 "Spinlocks"
+  - Linux kernel documentation, "Lock types and their rules" — https://docs.kernel.org/locking/locktypes.html
+  - Linux kernel documentation, "Unreliable Guide To Locking" — https://docs.kernel.org/kernel-hacking/locking.html
+---
+
+## Overview
+
+A **spinlock** is a lock that a waiting CPU acquires by busy-looping ("spinning") until the holder releases it. It never sleeps, so it can be used where sleeping is forbidden — in interrupt handlers, softirqs and timers. Spinlocks protect short critical sections; while holding one, kernel preemption is disabled on the local CPU.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+  participant C0 as CPU 0 (process context)
+  participant L as spinlock (queued, qspinlock)
+  participant C1 as CPU 1 (IRQ handler)
+  C0->>L: spin_lock_irqsave(): disable local IRQs + preemption, acquire
+  C1->>L: spin_lock(): lock taken → spin (MCS queue)
+  C0->>C0: critical section (few µs)
+  C0->>L: spin_unlock_irqrestore()
+  L-->>C1: acquired
+  C1->>C1: critical section
+  C1->>L: spin_unlock()
+```
+
+Linux uses **queued spinlocks** (qspinlock) on Arm64/x86: waiters form a queue so the lock is fair and cache-line bouncing is limited.
+
+## Why the variants exist
+
+A spinlock alone protects against **other CPUs**. On the **same CPU**, an interrupt can arrive while the lock is held; if its handler tries to take the same lock, it spins forever — the holder cannot run until the handler finishes. **Deadlock.** The variants additionally disable local interrupts or softirqs:
+
+| Data is shared between… | Use in process context | Use in the other context |
+|---|---|---|
+| Process contexts only | `spin_lock()` — or better, a mutex | — |
+| Process context and **softirq/tasklet/timer** | `spin_lock_bh()` | `spin_lock()` |
+| Process context and **hard IRQ** | `spin_lock_irqsave()` (or `spin_lock_irq()` if IRQs are known to be enabled) | `spin_lock()` in the handler |
+| Softirq and hard IRQ | `spin_lock_irqsave()` in softirq | `spin_lock()` in the handler |
+| Two different hard IRQ handlers | `spin_lock_irqsave()` (handlers may run with other IRQs enabled) | same |
+
+`spin_lock_irqsave(&lock, flags)` saves the previous interrupt state, so it is always safe; `spin_lock_irq()` unconditionally re-enables interrupts on unlock and is wrong if they were already disabled.
+
+## Implementation
+
+```c title="Sharing a FIFO between an IRQ handler and read()"
+#include <linux/spinlock.h>
+#include <linux/kfifo.h>
+#include <linux/wait.h>
+
+struct uart_demo {
+	spinlock_t lock;
+	DECLARE_KFIFO(rx, u8, 256);
+	wait_queue_head_t rx_wait;
+	void __iomem *base;
+};
+
+static irqreturn_t uart_demo_irq(int irq, void *data)
+{
+	struct uart_demo *u = data;
+	u8 c = readb(u->base + 0x00);
+
+	spin_lock(&u->lock);                  /* IRQs already off for this handler */
+	kfifo_put(&u->rx, c);
+	spin_unlock(&u->lock);
+	wake_up_interruptible(&u->rx_wait);
+	return IRQ_HANDLED;
+}
+
+static ssize_t uart_demo_read(struct file *f, char __user *buf, size_t len, loff_t *off)
+{
+	struct uart_demo *u = f->private_data;
+	u8 tmp[64];
+	unsigned long flags;
+	unsigned int n;
+
+	if (wait_event_interruptible(u->rx_wait, !kfifo_is_empty(&u->rx)))
+		return -ERESTARTSYS;
+
+	spin_lock_irqsave(&u->lock, flags);   /* block the IRQ handler on this CPU */
+	n = kfifo_out(&u->rx, tmp, min(len, sizeof(tmp)));
+	spin_unlock_irqrestore(&u->lock, flags);
+
+	/* copy_to_user may sleep (page fault) → must be OUTSIDE the spinlock */
+	if (copy_to_user(buf, tmp, n))
+		return -EFAULT;
+	return n;
+}
+/* init: spin_lock_init(&u->lock); INIT_KFIFO(u->rx); init_waitqueue_head(&u->rx_wait); */
+```
+
+## Rules while holding a spinlock
+
+1. **Never sleep**: no `mutex_lock`, `kmalloc(GFP_KERNEL)`, `copy_to_user`, `msleep`, I2C/SPI transfers, `request_firmware`.
+2. Keep sections **short** (microseconds). Other CPUs are spinning.
+3. Do not take a spinlock recursively — Linux spinlocks are not recursive.
+4. Acquire multiple locks in a consistent **order** everywhere.
+5. Allocate with `GFP_ATOMIC` if you really must allocate inside.
+
+## Reader-writer spinlocks and seqlocks
+
+| Lock | Semantics | Note |
+|---|---|---|
+| `rwlock_t` (`read_lock`, `write_lock`) | Many readers or one writer | Writers can starve; usually RCU is better |
+| `seqlock_t` | Readers retry if a writer interfered | Great for small, frequently read data (e.g. timekeeping) |
+| RCU | Readers never block | See [Kernel Synchronization](/docs/linux-kernel/kernel-synchronization) |
+
+## PREEMPT_RT and raw_spinlock_t
+
+On `PREEMPT_RT` kernels, `spinlock_t` becomes a **sleeping lock** (an rt_mutex with priority inheritance), and most interrupt handlers run in threads. That is what makes RT latencies bounded. Code that truly must spin with interrupts disabled — interrupt controller drivers, scheduler internals, low-level clock code — uses `raw_spinlock_t` (`raw_spin_lock_irqsave()`), which always spins. Driver code should normally use `spinlock_t`.
+
+## Debugging
+
+| Option / tool | Detects |
+|---|---|
+| `CONFIG_DEBUG_SPINLOCK` | Uninitialized locks, unlocking unlocked locks, wrong owner |
+| `CONFIG_PROVE_LOCKING` (lockdep) | Lock order inversions, IRQ-safety violations (e.g. lock taken in IRQ and with IRQs enabled elsewhere) |
+| `CONFIG_DEBUG_ATOMIC_SLEEP` | Sleeping while holding a spinlock |
+| `CONFIG_SOFTLOCKUP_DETECTOR` / hard lockup detector | CPUs stuck spinning (`watchdog: BUG: soft lockup - CPU#2 stuck for 22s!`) |
+
+```bash
+cat /proc/lockdep_stats              # lockdep enabled kernels
+cat /proc/lock_stat | head           # CONFIG_LOCK_STAT: contention per lock class
+```
+
+## Common problems
+
+| Message | Cause |
+|---|---|
+| `BUG: spinlock lockup suspected` / soft lockup | Deadlock: IRQ handler and process context on same CPU, or lock never released on an error path |
+| `inconsistent {HARDIRQ-ON-W} -> {IN-HARDIRQ-W} usage` | Lock used in IRQ handler but taken elsewhere with IRQs enabled — use `_irqsave` |
+| `BUG: scheduling while atomic` | Sleeping function inside spinlock |

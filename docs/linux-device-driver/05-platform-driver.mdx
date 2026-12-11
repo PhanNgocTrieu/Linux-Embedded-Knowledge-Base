@@ -1,0 +1,316 @@
+---
+title: Platform Driver
+description: Platform devices and drivers for memory-mapped SoC peripherals — how DT nodes become platform devices, matching, probe/remove, getting MMIO, IRQs, clocks, resets and GPIOs, runtime PM hooks, sysfs attributes, and a complete tested example.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS (.remove returns void since 6.11)"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain how device tree nodes become platform devices and bind to drivers.
+  - Write a complete platform driver using managed (devm) APIs.
+  - Acquire MMIO, IRQ, clock, reset and GPIO resources and handle -EPROBE_DEFER.
+  - Expose sysfs attributes and test bind/unbind cycles.
+related:
+  - linux-device-driver/introduction-to-device-drivers
+  - linux-device-driver/device-tree
+  - linux-device-driver/interrupt-handling
+  - linux-device-driver/sysfs
+  - linux-device-driver/runtime-pm
+  - embedded-linux/device-tree-integration
+references:
+  - John Madieu, Linux Device Driver Development, 2nd ed. — Ch. 6 "Introduction to Devices, Drivers, and Platform Abstraction"
+  - Sreekrishnan Venkateswaran, Essential Linux Device Drivers — Ch. 6 "Serial Drivers" (platform bus usage)
+  - Linux kernel documentation, "Platform Devices and Drivers" — https://docs.kernel.org/driver-api/driver-model/platform.html
+  - Linux kernel documentation, "Devres - Managed Device Resource" — https://docs.kernel.org/driver-api/driver-model/devres.html
+  - include/linux/platform_device.h and drivers/base/platform.c in the kernel source tree
+---
+
+## Overview
+
+Most peripherals inside an SoC — UART, I2C/SPI controllers, USB controllers, timers, watchdogs, GPIO banks — sit on internal buses (AXI/AHB/APB) that **cannot be enumerated** by software. Linux models them as **platform devices** on the virtual **platform bus**. Their existence and resources (register addresses, interrupts, clocks) are described in the **device tree** (or ACPI on some systems), and **platform drivers** bind to them by `compatible` string.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  DTS["DTS node<br/>demo-led@30200000<br/>compatible = 'demo,blink-v1'<br/>reg, interrupts, clocks, gpios"] --> DTB["DTB in memory"]
+  DTB --> OF["of_platform_populate()<br/>(at boot, for simple-bus children)"]
+  OF --> PDEV["struct platform_device<br/>resources: MEM 0x30200000+0x1000, IRQ 77<br/>dev.of_node → DT node"]
+  DRVMOD["demo_blink.ko<br/>platform_driver + of_match_table"] --> PBUS
+  PDEV --> PBUS["platform_bus_type.match()<br/>(of_driver_match_device: compatible)"]
+  PBUS --> PROBE["demo_probe(pdev)"]
+  PROBE --> R1["devm_platform_ioremap_resource → MMIO"]
+  PROBE --> R2["platform_get_irq → IRQ"]
+  PROBE --> R3["devm_clk_get_enabled, devm_reset_control_get,<br/>devm_gpiod_get"]
+  PROBE --> R4["register framework / sysfs attrs"]
+```
+
+## Device tree node
+
+```dts title="Board DTS fragment"
+/ {
+	soc {
+		demo_blink: demo-blink@30200000 {
+			compatible = "demo,blink-v1";
+			reg = <0x30200000 0x1000>;
+			interrupts = <GIC_SPI 77 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk IMX8MP_CLK_DEMO>;        /* illustrative clock ID */
+			resets = <&src 3>;
+			led-gpios = <&gpio1 5 GPIO_ACTIVE_HIGH>;
+			blink-period-ms = <500>;
+			status = "okay";
+		};
+	};
+};
+```
+
+The `compatible` must be documented in a binding (`Documentation/devicetree/bindings/...yaml`) for upstream drivers. Details: [Device Tree](/docs/linux-device-driver/device-tree).
+
+## Implementation
+
+```c title="demo_blink.c"
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * demo_blink: platform driver for a fictional "blink" IP block.
+ * Demonstrates resources, IRQ, clock, reset, GPIO, delayed work and sysfs.
+ * Kernel: 6.12 (void .remove since 6.11; devm_clk_get_enabled since 6.3).
+ */
+#include <linux/clk.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/mod_devicetable.h>
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/property.h>
+#include <linux/reset.h>
+#include <linux/workqueue.h>
+
+#define REG_CTRL     0x00
+#define REG_STATUS   0x04
+#define REG_IRQ_ACK  0x08
+#define CTRL_ENABLE  BIT(0)
+
+struct demo_blink {
+	struct device *dev;
+	void __iomem *base;
+	struct gpio_desc *led;
+	struct delayed_work work;
+	u32 period_ms;
+	bool state;
+	atomic_t irq_count;
+};
+
+static void demo_blink_work(struct work_struct *w)
+{
+	struct demo_blink *db = container_of(to_delayed_work(w), struct demo_blink, work);
+
+	db->state = !db->state;
+	gpiod_set_value_cansleep(db->led, db->state);
+	schedule_delayed_work(&db->work, msecs_to_jiffies(READ_ONCE(db->period_ms)));
+}
+
+static irqreturn_t demo_blink_irq(int irq, void *data)
+{
+	struct demo_blink *db = data;
+	u32 status = readl(db->base + REG_STATUS);
+
+	if (!status)
+		return IRQ_NONE;
+	writel(status, db->base + REG_IRQ_ACK);
+	atomic_inc(&db->irq_count);
+	return IRQ_HANDLED;
+}
+
+/* ---- sysfs: /sys/devices/platform/soc/30200000.demo-blink/period_ms ---- */
+static ssize_t period_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct demo_blink *db = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(db->period_ms));
+}
+
+static ssize_t period_ms_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct demo_blink *db = dev_get_drvdata(dev);
+	u32 val;
+	int ret = kstrtou32(buf, 0, &val);
+
+	if (ret)
+		return ret;
+	if (val < 50 || val > 10000)
+		return -EINVAL;
+	WRITE_ONCE(db->period_ms, val);
+	return count;
+}
+static DEVICE_ATTR_RW(period_ms);
+
+static ssize_t irq_count_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct demo_blink *db = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", atomic_read(&db->irq_count));
+}
+static DEVICE_ATTR_RO(irq_count);
+
+static struct attribute *demo_blink_attrs[] = {
+	&dev_attr_period_ms.attr,
+	&dev_attr_irq_count.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(demo_blink);
+
+/* ---- probe / remove ---- */
+static int demo_blink_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct demo_blink *db;
+	struct reset_control *rst;
+	struct clk *clk;
+	int irq, ret;
+
+	db = devm_kzalloc(dev, sizeof(*db), GFP_KERNEL);
+	if (!db)
+		return -ENOMEM;
+	db->dev = dev;
+
+	db->base = devm_platform_ioremap_resource(pdev, 0);     /* 'reg' entry 0 */
+	if (IS_ERR(db->base))
+		return PTR_ERR(db->base);
+
+	clk = devm_clk_get_enabled(dev, NULL);                   /* prepare+enable, auto-disable */
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk), "failed to get clock\n");
+
+	rst = devm_reset_control_get_optional_exclusive(dev, NULL);
+	if (IS_ERR(rst))
+		return dev_err_probe(dev, PTR_ERR(rst), "failed to get reset\n");
+	reset_control_deassert(rst);                             /* NULL-safe for optional */
+
+	db->led = devm_gpiod_get(dev, "led", GPIOD_OUT_LOW);     /* DT: led-gpios */
+	if (IS_ERR(db->led))
+		return dev_err_probe(dev, PTR_ERR(db->led), "failed to get led gpio\n");
+
+	db->period_ms = 500;
+	device_property_read_u32(dev, "blink-period-ms", &db->period_ms);   /* optional */
+
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
+	ret = devm_request_irq(dev, irq, demo_blink_irq, 0, dev_name(dev), db);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to request irq\n");
+
+	platform_set_drvdata(pdev, db);
+	INIT_DELAYED_WORK(&db->work, demo_blink_work);
+	writel(CTRL_ENABLE, db->base + REG_CTRL);
+	schedule_delayed_work(&db->work, 0);
+
+	dev_info(dev, "probed, period %u ms, irq %d\n", db->period_ms, irq);
+	return 0;
+}
+
+static void demo_blink_remove(struct platform_device *pdev)
+{
+	struct demo_blink *db = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&db->work);      /* stop blinking before resources go away */
+	writel(0, db->base + REG_CTRL);
+	/* devm releases IRQ, GPIO, clock, mapping and memory after we return */
+}
+
+static const struct of_device_id demo_blink_of_match[] = {
+	{ .compatible = "demo,blink-v1" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, demo_blink_of_match);
+
+static struct platform_driver demo_blink_driver = {
+	.probe  = demo_blink_probe,
+	.remove = demo_blink_remove,
+	.driver = {
+		.name = "demo-blink",
+		.of_match_table = demo_blink_of_match,
+		.dev_groups = demo_blink_groups,      /* sysfs attributes created before uevent */
+	},
+};
+module_platform_driver(demo_blink_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Demo blink platform driver");
+```
+
+<Callout type="version">
+**`.remove` signature.** Since **Linux 6.11**, `struct platform_driver::remove` returns `void`. From 6.3 to 6.10 the void-returning callback was called `.remove_new` and `.remove` returned `int` (whose value was ignored). If you maintain a driver for older BSP kernels (5.10/5.15/6.1), use `int (*remove)(struct platform_device *)` and return 0.
+</Callout>
+
+## Explanation of important functions
+
+| Function | Purpose |
+|---|---|
+| `devm_platform_ioremap_resource(pdev, i)` | Get `reg` entry *i*, request the region, map as device memory; returns `ERR_PTR` on failure |
+| `platform_get_irq(pdev, i)` | Translate `interrupts` entry *i* to a Linux IRQ number (prints an error itself if missing) |
+| `devm_clk_get_enabled(dev, id)` | Get clock by name (`clock-names`) or the only clock (`NULL`), prepare and enable it, disable on unbind |
+| `devm_reset_control_get_optional_exclusive()` | Optional reset line; returns `NULL` if absent |
+| `devm_gpiod_get(dev, "led", flags)` | GPIO from `led-gpios` property with polarity handling |
+| `device_property_read_u32()` | Firmware-agnostic property read (works for DT and ACPI) |
+| `dev_err_probe(dev, err, ...)` | Logs the error (silently records the reason for `-EPROBE_DEFER`) and returns `err` |
+| `.dev_groups` | Creates sysfs attributes atomically with the device — no race with udev |
+| `module_platform_driver()` | Generates module init/exit that register/unregister the driver |
+
+## Execution sequence
+
+```mermaid
+sequenceDiagram
+  participant Boot as Boot / modprobe
+  participant Core as Driver core
+  participant P as demo_blink_probe
+  participant W as kworker
+  participant HW as Blink IP
+  Boot->>Core: of_platform_populate → platform_device "30200000.demo-blink"
+  Boot->>Core: module loaded → platform_driver_register
+  Core->>P: match "demo,blink-v1" → probe
+  P->>P: ioremap, clk enable, reset deassert, gpio, irq
+  alt clock provider not yet probed
+    P-->>Core: -EPROBE_DEFER (retried later)
+  end
+  P->>HW: writel(CTRL_ENABLE)
+  P->>W: schedule_delayed_work
+  loop every period_ms
+    W->>W: toggle LED GPIO
+  end
+  HW-->>P: IRQ → demo_blink_irq → ack, count++
+  Note over Core: unbind / rmmod
+  Core->>P: demo_blink_remove → cancel work, disable HW
+  Core->>Core: devm cleanup (irq, gpio, reset, clk, iounmap, kfree)
+```
+
+## Testing
+
+```bash
+sudo modprobe demo_blink                                   # or built in
+dmesg | grep demo-blink
+ls /sys/bus/platform/drivers/demo-blink/                   # bound devices appear as symlinks
+D=/sys/bus/platform/devices/30200000.demo-blink
+cat $D/period_ms; echo 200 | sudo tee $D/period_ms
+cat $D/irq_count
+grep demo-blink /proc/interrupts
+# Stress the remove path (catches lifetime bugs):
+for i in $(seq 50); do
+  echo 30200000.demo-blink | sudo tee /sys/bus/platform/drivers/demo-blink/unbind
+  echo 30200000.demo-blink | sudo tee /sys/bus/platform/drivers/demo-blink/bind
+done
+cat /sys/kernel/debug/devices_deferred                     # if probe was deferred
+```
+
+Testing without real hardware: build a QEMU `virt` machine DT overlay with the node, or test the probe paths with KUnit (`drivers/base/test/`) style tests.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Probe not called | `compatible` mismatch, node `status = "disabled"`, parent bus not `simple-bus`, or module not loaded |
+| `-EPROBE_DEFER` forever | Clock/reset/GPIO/regulator provider missing or disabled in DT/config |
+| `devm_ioremap_resource: ... can't request region` | Another driver already claimed that register range |
+| Data abort / SError on first `readl` | Clock or power domain not enabled; wrong `reg` address |
+| Oops after unbind | Work/timer still running — cancel synchronously in `remove` |

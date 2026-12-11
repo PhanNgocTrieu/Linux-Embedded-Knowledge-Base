@@ -1,0 +1,200 @@
+---
+title: Threads
+description: POSIX threads programming on Linux — creating, joining and detaching threads, thread attributes, thread-local storage, cancellation, real-time thread priorities and CPU affinity.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS / glibc 2.3x"
+lastUpdated: 2026-12-11
+objectives:
+  - Create, join and detach threads and pass data in and out safely.
+  - Configure stack size, scheduling policy and CPU affinity per thread.
+  - Use thread-local storage and understand thread-safety of library functions.
+  - Build a producer/consumer pipeline and debug it.
+related:
+  - linux-fundamentals/thread-management
+  - linux-system-programming/mutex-and-semaphore
+  - linux-system-programming/signals
+  - linux-kernel/process-scheduler
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 29–33 (Threads)
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 11 "Threads", Ch. 12 "Thread Control"
+  - pthreads(7) — https://man7.org/linux/man-pages/man7/pthreads.7.html
+  - sched(7) — https://man7.org/linux/man-pages/man7/sched.7.html
+---
+
+## Overview
+
+POSIX threads (**pthreads**) is the standard C API for multithreading. On Linux it is implemented by glibc's **NPTL** (Native POSIX Thread Library) on top of the `clone()` system call and **futexes**. Each pthread is a kernel task scheduled independently (1:1 model). Conceptual background: [Thread Management](/docs/linux-fundamentals/thread-management).
+
+## Core API
+
+| Function | Purpose |
+|---|---|
+| `pthread_create(&t, attr, fn, arg)` | Start a thread running `fn(arg)` |
+| `pthread_join(t, &ret)` | Wait for termination, collect return value |
+| `pthread_detach(t)` | Release resources automatically on exit (cannot be joined) |
+| `pthread_exit(ret)` | Terminate calling thread |
+| `pthread_self()` / `gettid()` | Thread handle / kernel TID |
+| `pthread_cancel(t)` | Request cancellation (acts at cancellation points) |
+| `pthread_attr_*` | Stack size, detach state, scheduling, affinity |
+| `pthread_setname_np` | Name shown in `top -H`, `/proc/PID/task/TID/comm`, gdb |
+
+## Architecture: a producer/consumer pipeline
+
+```mermaid
+flowchart LR
+  subgraph Process["usb-logger process"]
+    R["Reader thread<br/>(SCHED_FIFO 50, CPU 2)<br/>blocking read() on /dev/ttyACM0"] -->|"push"| Q["Bounded queue<br/>mutex + 2 condvars"]
+    Q -->|"pop"| W["Writer thread<br/>(SCHED_OTHER)<br/>parse + write to file"]
+    M["Main thread<br/>signals, supervision"]
+  end
+  DEV["/dev/ttyACM0"] --> R
+  W --> F["/data/log.bin"]
+```
+
+The reader must never block on slow storage; decoupling it from the writer with a queue keeps latency on the device side low.
+
+## Implementation
+
+```c title="pipeline_threads.c"
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define QSIZE 64
+struct queue {
+	int buf[QSIZE];
+	int head, tail, count, closed;
+	pthread_mutex_t lock;
+	pthread_cond_t not_empty, not_full;
+};
+
+static struct queue q = {
+	.lock = PTHREAD_MUTEX_INITIALIZER,
+	.not_empty = PTHREAD_COND_INITIALIZER,
+	.not_full = PTHREAD_COND_INITIALIZER,
+};
+
+static void q_push(int v)
+{
+	pthread_mutex_lock(&q.lock);
+	while (q.count == QSIZE)                 /* always loop: spurious wakeups */
+		pthread_cond_wait(&q.not_full, &q.lock);
+	q.buf[q.tail] = v;
+	q.tail = (q.tail + 1) % QSIZE;
+	q.count++;
+	pthread_cond_signal(&q.not_empty);
+	pthread_mutex_unlock(&q.lock);
+}
+
+static int q_pop(int *v)
+{
+	pthread_mutex_lock(&q.lock);
+	while (q.count == 0 && !q.closed)
+		pthread_cond_wait(&q.not_empty, &q.lock);
+	if (q.count == 0) {                      /* closed and drained */
+		pthread_mutex_unlock(&q.lock);
+		return 0;
+	}
+	*v = q.buf[q.head];
+	q.head = (q.head + 1) % QSIZE;
+	q.count--;
+	pthread_cond_signal(&q.not_full);
+	pthread_mutex_unlock(&q.lock);
+	return 1;
+}
+
+static void *producer(void *arg)
+{
+	(void)arg;
+	pthread_setname_np(pthread_self(), "producer");
+	for (int i = 0; i < 1000; i++)
+		q_push(i);
+	pthread_mutex_lock(&q.lock);
+	q.closed = 1;
+	pthread_cond_broadcast(&q.not_empty);
+	pthread_mutex_unlock(&q.lock);
+	return NULL;
+}
+
+static void *consumer(void *arg)
+{
+	long sum = 0;
+	int v;
+	pthread_setname_np(pthread_self(), "consumer");
+	while (q_pop(&v))
+		sum += v;
+	*(long *)arg = sum;
+	return arg;
+}
+
+int main(void)
+{
+	pthread_t p, c;
+	pthread_attr_t attr;
+	long result = 0;
+
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 256 * 1024);   /* smaller than the 8 MB default */
+
+	if (pthread_create(&p, &attr, producer, NULL) ||
+	    pthread_create(&c, &attr, consumer, &result)) {
+		fprintf(stderr, "pthread_create failed\n");
+		return 1;
+	}
+	pthread_attr_destroy(&attr);
+
+	pthread_join(p, NULL);
+	pthread_join(c, NULL);
+	printf("sum = %ld (expected %d)\n", result, 999 * 1000 / 2);
+	return 0;
+}
+```
+
+Build with `gcc -Wall -O2 -pthread pipeline_threads.c -o pt`.
+
+**Function relationships:** `main` creates both threads with a custom stack size. `producer` calls `q_push`, which waits on `not_full` while the queue is full; `consumer` calls `q_pop`, which waits on `not_empty`. Each successful push signals `not_empty`, each pop signals `not_full`. Closing the queue broadcasts so the consumer can exit after draining.
+
+## Real-time priority and affinity
+
+```c
+pthread_attr_t a;
+struct sched_param sp = { .sched_priority = 50 };
+cpu_set_t cpus;
+
+pthread_attr_init(&a);
+pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);   /* otherwise attr is ignored! */
+pthread_attr_setschedpolicy(&a, SCHED_FIFO);
+pthread_attr_setschedparam(&a, &sp);
+CPU_ZERO(&cpus);
+CPU_SET(2, &cpus);
+pthread_attr_setaffinity_np(&a, sizeof(cpus), &cpus);
+/* pthread_create(&t, &a, rt_reader, NULL) — needs CAP_SYS_NICE or RLIMIT_RTPRIO */
+```
+
+For deterministic latency also lock memory (`mlockall(MCL_CURRENT | MCL_FUTURE)`) and pre-fault stacks so that no page fault happens on the RT path.
+
+## Thread-local storage and thread safety
+
+- `__thread int counter;` (or C11 `_Thread_local`) gives each thread its own copy — `errno` is implemented this way.
+- Functions such as `strtok`, `localtime`, `rand` use static state; use the `_r` variants (`strtok_r`, `localtime_r`).
+
+## Testing and debugging
+
+```bash
+gcc -g -fsanitize=thread -pthread pipeline_threads.c -o pt_tsan && ./pt_tsan   # data races
+valgrind --tool=helgrind ./pt                                                 # lock-order problems
+top -H -p $(pgrep pt)          # per-thread CPU
+gdb ./pt -> run -> Ctrl-C -> info threads -> thread apply all bt
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| RT policy silently not applied | Missing `PTHREAD_EXPLICIT_SCHED` or missing privilege (`EPERM` returned — check it!) |
+| `pthread_create` returns `EAGAIN` | Thread/process limit or not enough memory for stacks |
+| Memory leak with short-lived threads | Threads neither joined nor detached keep their stack and descriptor |
+| Lost wakeups | Condition checked with `if` instead of `while`, or state changed without holding the mutex |

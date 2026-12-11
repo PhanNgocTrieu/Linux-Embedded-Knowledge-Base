@@ -1,0 +1,151 @@
+---
+title: Mutex and Semaphore
+description: User-space synchronization on Linux — race conditions, pthread mutexes and their types, condition variables, read-write locks, POSIX semaphores, the futex system call underneath, and priority inversion.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS / glibc 2.3x"
+lastUpdated: 2026-12-11
+objectives:
+  - Recognize race conditions and critical sections.
+  - Choose between mutex, rwlock, condition variable and semaphore.
+  - Explain how futexes make uncontended locking fast.
+  - Avoid deadlock and priority inversion (priority-inheritance mutexes).
+related:
+  - linux-system-programming/threads
+  - linux-system-programming/shared-memory
+  - linux-kernel/mutex
+  - linux-kernel/kernel-synchronization
+references:
+  - 'Michael Kerrisk, The Linux Programming Interface — Ch. 30 "Threads: Thread Synchronization", Ch. 53 "POSIX Semaphores"'
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 11.6 "Thread Synchronization"
+  - futex(2) — https://man7.org/linux/man-pages/man2/futex.2.html
+  - sem_overview(7) — https://man7.org/linux/man-pages/man7/sem_overview.7.html
+  - Linux kernel documentation, "PI-futex" — https://docs.kernel.org/locking/pi-futex.html
+---
+
+## Overview
+
+When several threads (or processes sharing memory) access the same data and at least one writes, the result depends on timing: a **race condition**. Synchronization primitives make sections of code **mutually exclusive** or let threads **wait for conditions**.
+
+```c
+/* Race: counter++ is read-modify-write, three instructions */
+static int counter;
+void *worker(void *a) { for (int i = 0; i < 1000000; i++) counter++; return a; }
+/* Two threads → final value usually < 2000000 */
+```
+
+## Primitives at a glance
+
+| Primitive | Semantics | Use for |
+|---|---|---|
+| Mutex | One owner at a time; only owner unlocks | Protecting shared data (critical sections) |
+| Condition variable | Wait until a predicate becomes true, with a mutex | Queues, state changes |
+| Read-write lock | Many readers **or** one writer | Read-mostly data (config tables) |
+| Spinlock (`pthread_spin_*`) | Busy-wait | Very short sections, RT threads pinned to cores |
+| Semaphore | Counter; `wait` decrements (blocks at 0), `post` increments; any thread may post | Counting resources, signalling between processes, posting from signal handlers |
+| Barrier | Wait until N threads arrive | Phased parallel computation |
+| Atomics (`stdatomic.h`) | Lock-free single-variable ops | Counters, flags |
+
+**Mutex vs semaphore:** a mutex has *ownership* (the locker must unlock) and is about exclusion; a semaphore is a *counter* with no owner and is about signalling/counting. A binary semaphore is not a good mutex substitute — it cannot support priority inheritance or error checking.
+
+## Architecture: futex — fast user-space mutex
+
+```mermaid
+sequenceDiagram
+  participant T1 as Thread 1
+  participant W as futex word (user memory)
+  participant K as Kernel futex hash table
+  participant T2 as Thread 2
+  T1->>W: atomic CAS 0→1 (lock, no syscall)
+  T2->>W: CAS fails (value 1)
+  T2->>W: set value 2 (contended)
+  T2->>K: futex(FUTEX_WAIT, addr, 2)
+  Note over T2: sleeps in kernel
+  T1->>W: atomic exchange → 0, old value was 2
+  T1->>K: futex(FUTEX_WAKE, addr, 1)
+  K-->>T2: wake up
+  T2->>W: CAS 0→2, acquired
+```
+
+The futex word lives in ordinary (possibly shared) memory. Uncontended lock/unlock is a single atomic instruction **with no system call**; the kernel is involved only when a thread must sleep or be woken. pthread mutexes, condition variables, semaphores and C++ `std::mutex` are all built on futexes.
+
+## Implementation
+
+### Mutex types and attributes
+```c
+pthread_mutexattr_t ma;
+pthread_mutex_t m;
+
+pthread_mutexattr_init(&ma);
+pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_ERRORCHECK);   /* detect relock / wrong-owner unlock */
+pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT);   /* priority inheritance (PI futex) */
+pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);  /* if placed in shared memory */
+pthread_mutexattr_setrobust(&ma, PTHREAD_MUTEX_ROBUST);     /* survive owner death (EOWNERDEAD) */
+pthread_mutex_init(&m, &ma);
+```
+
+| Type | Relock by owner | Notes |
+|---|---|---|
+| `NORMAL` / default | Deadlock (undefined) | Fastest |
+| `ERRORCHECK` | Returns `EDEADLK` | Good during development |
+| `RECURSIVE` | Allowed, counted | Often hides design issues |
+
+### POSIX semaphore between two processes
+```c title="named semaphore"
+#include <fcntl.h>
+#include <semaphore.h>
+
+sem_t *s = sem_open("/usb-ready", O_CREAT, 0660, 0);  /* initial value 0 */
+/* process A (USB manager), after initializing the port: */
+sem_post(s);
+/* process B (application), waiting up to 5 s: */
+struct timespec ts;
+clock_gettime(CLOCK_REALTIME, &ts);
+ts.tv_sec += 5;
+if (sem_timedwait(s, &ts) < 0) { /* ETIMEDOUT */ }
+/* cleanup when no longer needed: sem_unlink("/usb-ready"); */
+```
+Named semaphores live in `/dev/shm/sem.usb-ready`. Link with `-pthread`.
+
+## Priority inversion
+
+```mermaid
+gantt
+  title Priority inversion (without PI)
+  dateFormat X
+  axisFormat %s
+  section High (RT 80)
+  runs then blocks on mutex :a1, 0, 1
+  blocked waiting           :crit, a2, 1, 7
+  section Medium (RT 50)
+  preempts Low, runs long   :b1, 2, 6
+  section Low (RT 10)
+  holds mutex               :c1, 0, 2
+  finally unlocks           :c2, 6, 7
+```
+
+A low-priority thread holds a mutex needed by a high-priority thread; a medium-priority thread preempts the low one, so the high-priority thread waits for an unrelated task. With `PTHREAD_PRIO_INHERIT` the kernel temporarily boosts the lock holder to the waiter's priority (implemented via PI-futexes and the kernel's rt_mutex). Use PI mutexes for any lock shared by real-time threads.
+
+## Avoiding deadlock
+
+1. **Lock ordering** — always acquire multiple locks in a global order.
+2. Keep critical sections short; never call unknown callbacks or block on I/O while holding a lock.
+3. Use `pthread_mutex_trylock()`/`timedlock` for recovery paths.
+4. Detect with Helgrind or TSan (`-fsanitize=thread` reports lock-order inversions).
+
+## Testing
+
+```bash
+gcc -O2 -pthread race.c -o race && ./race           # observe the race
+gcc -g -fsanitize=thread -pthread race.c && ./a.out # TSan reports the data race
+strace -f -e trace=futex ./race 2>&1 | head         # contention appears as futex syscalls
+ls -l /dev/shm                                      # named semaphores and shm objects
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Deadlock, all threads in `futex_wait` | Lock-order inversion or missing unlock on an error path |
+| High CPU in `futex` syscalls | Heavy contention — split the lock or reduce critical section |
+| RT thread misses deadlines occasionally | Priority inversion — use PI mutexes |
+| Process crashed while holding shared mutex; others hang | Use robust mutexes and handle `EOWNERDEAD` with `pthread_mutex_consistent()` |

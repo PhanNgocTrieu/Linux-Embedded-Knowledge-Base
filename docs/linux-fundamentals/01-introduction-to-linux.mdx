@@ -1,0 +1,188 @@
+---
+title: Introduction to Linux
+description: What Linux actually is, how a "Linux system" is assembled from a kernel plus user space, and why it dominates embedded and automotive products.
+difficulty: Beginner
+kernelVersion: "6.12 LTS (concepts apply to all 6.x)"
+lastUpdated: 2026-12-11
+objectives:
+  - Distinguish the Linux kernel from a Linux distribution and from an embedded Linux image.
+  - Name the main building blocks of any Linux system and what each one is responsible for.
+  - Understand the kernel release model (mainline, stable, LTS) and why products pin an LTS kernel.
+  - Explain why Linux is the default OS for embedded, automotive and networking products.
+related:
+  - linux-fundamentals/linux-architecture
+  - linux-fundamentals/kernel-vs-user-space
+  - linux-fundamentals/linux-boot-process
+  - embedded-linux/embedded-linux-architecture
+references:
+  - Brian Ward, How Linux Works, 3rd ed., No Starch Press — Ch. 1 "The Big Picture"
+  - Christopher Negus, Linux Bible — Part I "Getting Started"
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 1 "Introduction to the Linux Kernel"
+  - The Linux kernel release process — https://docs.kernel.org/process/2.Process.html
+  - kernel.org releases page — https://www.kernel.org/category/releases.html
+---
+
+## Overview
+
+"Linux" is used for two different things, and confusing them causes a lot of misunderstanding when you start working on embedded systems:
+
+1. **The Linux kernel** — a single program (`vmlinux`, packaged as `bzImage`, `Image` or `zImage`) that manages the CPU, memory, devices and provides system calls. It is developed at kernel.org, led by Linus Torvalds and thousands of maintainers.
+2. **A Linux system (or distribution)** — the kernel *plus* everything that runs on top of it: the C library, an init system, shells, utilities, libraries and applications. Ubuntu, Debian, Fedora are general-purpose distributions; an image produced by Yocto or Buildroot for a car head unit is also a "Linux system", just a purpose-built one.
+
+The kernel alone cannot do anything useful for a user: it needs at least one user-space program (PID 1, the *init* process) to start. Conversely, every user-space program needs the kernel to touch hardware, allocate memory or talk to other programs.
+
+## Definition
+
+> **Linux kernel**: a monolithic, modular, preemptive, multi-user operating system kernel released under GPL-2.0, which implements the POSIX-like system call interface on more than 20 CPU architectures.
+
+Each word matters:
+
+| Term | Meaning in practice |
+|---|---|
+| **Monolithic** | Schedulers, filesystems, network stack and drivers all run in one address space (kernel space) with full privileges. A driver bug can crash the whole system. |
+| **Modular** | Large parts can be compiled as loadable modules (`.ko`) and inserted at runtime with `modprobe`. |
+| **Preemptive** | A higher-priority task can interrupt a running one, even inside the kernel (`CONFIG_PREEMPT`). With `PREEMPT_RT` (merged into mainline in 6.12) Linux can serve hard real-time workloads. |
+| **Multi-user** | Every process runs with a user ID and group IDs; permissions are enforced by the kernel. |
+| **POSIX-like** | Programs written against POSIX/SUS (`open`, `read`, `fork`, `pthread_create`…) port to Linux with little or no change. |
+
+## Why is it needed?
+
+An operating system kernel exists so that application developers do not need to program hardware directly and so that multiple programs can share one machine safely. Linux specifically became the default choice for embedded products because:
+
+- **Hardware support** — the mainline tree contains drivers for tens of thousands of devices and SoCs. Board vendors (NXP, TI, Renesas, Qualcomm, Rockchip…) ship BSPs based on it.
+- **Networking & connectivity** — a mature TCP/IP stack, Wi-Fi, Bluetooth, CAN (SocketCAN), USB host and device in one kernel.
+- **Licensing** — GPL-2.0 kernel with no per-unit royalties; user space can be proprietary as long as the kernel's GPL obligations are respected.
+- **Ecosystem** — toolchains (GCC, LLVM), build systems (Yocto, Buildroot), debugging (gdb, ftrace, perf) are all free and well documented.
+- **Industry adoption** — Automotive Grade Linux, Android (which uses the Linux kernel), most routers, smart TVs and industrial gateways.
+
+## Core concepts
+
+- **Kernel space vs user space** — two privilege levels enforced by the CPU (e.g. EL1 vs EL0 on Arm64, ring 0 vs ring 3 on x86). See [Linux Kernel vs User Space](/docs/linux-fundamentals/kernel-vs-user-space).
+- **System call** — the only legal door from user space into the kernel (`read()`, `write()`, `ioctl()`…).
+- **Everything is a file** — devices (`/dev/ttyS0`), kernel state (`/proc`, `/sys`) and pipes are accessed with the same `open/read/write/close` API.
+- **Process** — a running program with its own virtual address space; the unit of isolation.
+- **Driver** — kernel code that knows how to talk to one kind of hardware and exposes it through a standard interface.
+- **Init system** — the first user process (PID 1); on most modern systems this is **systemd**, on small embedded systems often BusyBox `init`.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph US["User space (unprivileged)"]
+    APP["Applications<br/>(Qt HMI, media player, your daemon)"]
+    LIB["Libraries<br/>(glibc / musl, libudev, libdbus, libusb)"]
+    SYS["System services<br/>(systemd, udevd, dbus-daemon, NetworkManager)"]
+  end
+  SC["System call interface"]
+  subgraph KS["Kernel space (privileged)"]
+    PM["Process mgmt<br/>& scheduler"]
+    MM["Memory<br/>management"]
+    VFS["VFS &<br/>filesystems"]
+    NET["Network<br/>stack"]
+    DRV["Device drivers<br/>(USB, I2C, GPIO, ...)"]
+  end
+  HW["Hardware: CPU, RAM, storage, USB controller, sensors"]
+  APP --> LIB --> SC
+  SYS --> LIB
+  SC --> PM & MM & VFS & NET
+  VFS --> DRV
+  NET --> DRV
+  DRV --> HW
+  MM --> HW
+```
+
+**How to read this diagram:** applications never touch hardware. They call library functions (e.g. `fopen()` in glibc), which issue system calls. The kernel dispatches each system call to the right subsystem — `open()` goes to the VFS, `socket()` to the network stack, `mmap()` to memory management. Subsystems that need hardware call device drivers, which finally program the registers of a controller. System services are ordinary user-space processes with special roles (starting other services, managing devices, routing messages).
+
+## Components
+
+| Component | Typical implementation | Role |
+|---|---|---|
+| Bootloader | U-Boot, GRUB, systemd-boot | Initializes RAM, loads the kernel and device tree, passes the command line |
+| Kernel | `Image` / `bzImage` + modules in `/lib/modules/$(uname -r)` | Hardware abstraction, scheduling, memory, security |
+| Device tree (Arm/RISC-V) | `.dtb` file | Describes non-discoverable hardware to the kernel |
+| C library | glibc, musl, uClibc-ng | Wraps system calls, provides POSIX API |
+| Init | systemd, BusyBox init, SysV init | Starts and supervises all other processes |
+| Root filesystem | ext4, squashfs, UBIFS image | Holds programs, libraries, configuration |
+| Shell & utilities | bash, BusyBox, coreutils | Interactive and scripted administration |
+
+## Working principles
+
+1. The bootloader loads the kernel into RAM and jumps to it.
+2. The kernel initializes the CPU, memory management, interrupts and built-in drivers, then mounts the root filesystem.
+3. The kernel starts `/sbin/init` (or the program given by `init=`) as PID 1. From then on, the kernel only runs in response to **system calls**, **interrupts** and **exceptions** (e.g. page faults).
+4. Init starts services; services and applications use system calls to get work done.
+
+The details are covered in [Linux Boot Process](/docs/linux-fundamentals/linux-boot-process).
+
+## Kernel release model
+
+```mermaid
+flowchart LR
+  M["Mainline<br/>(Linus' tree)<br/>v6.x-rc1..rc8"] -->|every ~9-10 weeks| R["Release v6.x"]
+  R --> S["Stable v6.x.y<br/>(bug fixes only)"]
+  S -->|"one release per year<br/>is chosen"| L["LTS<br/>(e.g. 6.1, 6.6, 6.12)<br/>maintained 2+ years"]
+  L --> V["Vendor BSP kernel<br/>(SoC vendor patches)"]
+  V --> P["Product kernel<br/>(your board)"]
+```
+
+- A new mainline release appears roughly every 9–10 weeks after a two-week merge window and ~7–8 release candidates.
+- **Stable** kernels (`6.x.y`) receive only backported bug fixes.
+- One release per year becomes **LTS** (Long-Term Support). Products pin an LTS kernel because they need years of security fixes without API churn. The Civil Infrastructure Platform (CIP) maintains selected LTS kernels for 10 years.
+- SoC vendors usually fork an LTS kernel into a **BSP kernel**. The further a BSP drifts from mainline, the harder it is to update — a recurring pain point in automotive projects.
+
+<Callout type="version">
+This knowledge base uses **Linux 6.12 LTS** as its baseline (released November 2024). When an API differs in older LTS kernels you are still likely to meet in BSPs (5.10, 5.15, 6.1, 6.6), the page says so explicitly.
+</Callout>
+
+## Interaction with other components
+
+- **Hardware vendors** provide drivers and device trees → see [Device Tree](/docs/linux-device-driver/device-tree).
+- **Build systems** (Yocto, Buildroot) assemble the kernel, bootloader and root filesystem into a flashable image → see [Embedded Linux Architecture](/docs/embedded-linux/embedded-linux-architecture).
+- **System services** (systemd, D-Bus, udev) glue the kernel's device events to applications → see [systemd Architecture](/docs/linux-system-services/systemd-architecture).
+
+## Linux commands
+
+Identify what you are running on:
+
+```bash
+uname -a                 # kernel version, architecture, build date
+cat /proc/version        # same, plus the compiler used to build the kernel
+cat /etc/os-release      # distribution / image name and version
+ldd --version | head -1  # C library version (glibc); BusyBox/musl systems differ
+ps -p 1 -o comm=         # which init system is PID 1 (systemd, init, ...)
+lsmod | head             # loaded kernel modules
+cat /proc/cmdline        # command line the bootloader passed to the kernel
+```
+
+Example output on an Arm64 development board:
+
+```console
+$ uname -r
+6.12.6-yocto-standard
+$ ps -p 1 -o comm=
+systemd
+$ cat /proc/cmdline
+console=ttymxc1,115200 root=/dev/mmcblk2p2 rootwait rw
+```
+
+## Practical examples
+
+**Exercise 1 — Kernel vs distribution.** On your desktop and on a target board, run `uname -r` and `cat /etc/os-release`. Note that two very different distributions may run the same kernel series, and the same distribution can run different kernels.
+
+**Exercise 2 — Find the kernel configuration.** Many kernels expose their build configuration:
+
+```bash
+# Either of these usually works
+zcat /proc/config.gz | grep -E 'CONFIG_PREEMPT|CONFIG_USB_GADGET='   # needs CONFIG_IKCONFIG_PROC
+grep CONFIG_PREEMPT /boot/config-$(uname -r)
+```
+
+Answer: is the kernel preemptible? Is USB gadget support built in (`=y`), modular (`=m`) or absent?
+
+## Common problems
+
+| Symptom | Likely cause |
+|---|---|
+| A tutorial's driver does not compile | The tutorial targets an older kernel API — check the kernel version it was written for. |
+| `/proc/config.gz` does not exist | `CONFIG_IKCONFIG_PROC` not enabled; look in `/boot` or the build tree instead. |
+| Board vendor kernel lacks a security fix | BSP kernel diverged from LTS; compare `uname -r` with the latest stable release. |

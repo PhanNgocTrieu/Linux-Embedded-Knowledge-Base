@@ -1,0 +1,147 @@
+---
+title: Atomic Operations
+description: Lock-free primitives in the kernel — atomic_t and atomic64_t, refcount_t, bit operations, READ_ONCE/WRITE_ONCE, memory ordering and barriers, and how they map to Arm64 instructions.
+difficulty: Advanced
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Use atomic_t, refcount_t and atomic bitops for counters and flags.
+  - Understand compiler and CPU reordering and why barriers exist.
+  - Apply acquire/release semantics and smp_* barriers correctly.
+  - Know when atomics are not enough and a lock is needed.
+related:
+  - linux-kernel/kernel-synchronization
+  - linux-kernel/spinlock
+  - linux-system-programming/shared-memory
+  - linux-kernel/dma
+references:
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 10 "Atomic Operations", "Ordering and Barriers"
+  - Linux kernel documentation, "Semantics and Behavior of Atomic and Bitmask Operations" — https://docs.kernel.org/core-api/wrappers/atomic_t.html
+  - Linux kernel documentation, "Linux Kernel Memory Barriers" (Documentation/memory-barriers.txt)
+  - include/linux/atomic.h, include/linux/refcount.h in the kernel source tree
+---
+
+## Overview
+
+An **atomic operation** completes as one indivisible step: no other CPU can observe a half-done state. Atomics are the building blocks of every lock, and they are also used directly for counters, flags and reference counts where a full lock would be overkill.
+
+## Why is it needed?
+
+`count++` compiles into *load, add, store*. Two CPUs executing it concurrently can both load 5 and both store 6 — an update is lost. Additionally, modern CPUs (Arm especially) and compilers **reorder** memory accesses for performance; without explicit ordering, another CPU may see a "ready" flag before the data it guards.
+
+## Core APIs
+
+### Integer atomics
+```c
+#include <linux/atomic.h>
+
+atomic_t users = ATOMIC_INIT(0);
+atomic_inc(&users);
+atomic_dec(&users);
+int v = atomic_read(&users);
+if (atomic_dec_and_test(&users)) { /* reached zero */ }
+int old = atomic_xchg(&users, 0);
+int prev = atomic_cmpxchg(&users, 1, 2);        /* compare-and-swap */
+bool ok = atomic_try_cmpxchg(&users, &expected, new);
+atomic64_t bytes = ATOMIC64_INIT(0);
+atomic64_add(len, &bytes);
+```
+
+### refcount_t — for reference counts
+```c
+#include <linux/refcount.h>
+
+struct session { refcount_t ref; /* ... */ };
+refcount_set(&s->ref, 1);
+refcount_inc(&s->ref);                          /* WARNs and saturates instead of overflowing */
+if (refcount_dec_and_test(&s->ref))
+	kfree(s);
+```
+Use `refcount_t` rather than `atomic_t` for object lifetimes: it detects overflow and use-after-free style increments from zero, turning potential exploits into warnings. For embedded objects in the device model, `kref` wraps `refcount_t`.
+
+### Atomic bit operations
+```c
+unsigned long flags;                            /* bit 0 = BUSY, bit 1 = SUSPENDED */
+set_bit(0, &flags);
+clear_bit(0, &flags);
+if (test_and_set_bit(0, &flags))  return -EBUSY;   /* atomic "acquire if free" */
+clear_bit_unlock(0, &flags);                        /* with release semantics */
+__set_bit(1, &flags);                           /* non-atomic variant: only if already serialized */
+```
+
+## Memory ordering
+
+```mermaid
+sequenceDiagram
+  participant P as CPU 0 (producer)
+  participant M as Memory
+  participant C as CPU 1 (consumer)
+  P->>M: data = 42
+  P->>M: smp_store_release(&ready, 1)
+  Note over P,M: release: all earlier stores visible before 'ready'
+  C->>M: smp_load_acquire(&ready) == 1
+  Note over C,M: acquire: later loads cannot move before this load
+  C->>M: read data → guaranteed 42
+```
+
+| Primitive | Guarantees |
+|---|---|
+| `READ_ONCE(x)` / `WRITE_ONCE(x, v)` | Compiler emits exactly one access (no tearing, merging or caching in a register); **no CPU ordering** |
+| `smp_store_release(p, v)` / `smp_load_acquire(p)` | One-way ordering for message passing (preferred) |
+| `smp_wmb()` / `smp_rmb()` / `smp_mb()` | Write/read/full barrier between CPUs |
+| `mb()`, `wmb()`, `rmb()` | Also order against devices (DMA, MMIO) |
+| `dma_wmb()` / `dma_rmb()` | Order CPU accesses to coherent DMA memory (descriptor rings) |
+| Value-returning atomics (`atomic_inc_return`, `xchg`, `cmpxchg`) | Fully ordered |
+| Non-returning atomics (`atomic_inc`) | **Unordered** — add `smp_mb__after_atomic()` if needed |
+| `_acquire` / `_release` / `_relaxed` suffixes | Explicit ordering variants |
+
+On Arm64 these map to instructions such as `LDAR` (load-acquire), `STLR` (store-release), `DMB ISH` (barrier), and LSE atomics (`LDADD`, `CAS`) or LL/SC loops (`LDXR`/`STXR`) on older cores.
+
+## Implementation: lock-free single-producer/single-consumer flag
+
+```c
+struct mailbox {
+	u32 payload[16];
+	int ready;           /* 0 = empty, 1 = full */
+};
+
+/* producer (e.g. IRQ handler) */
+static void mb_post(struct mailbox *mb, const u32 *src)
+{
+	memcpy(mb->payload, src, sizeof(mb->payload));
+	smp_store_release(&mb->ready, 1);       /* publish after the data */
+}
+
+/* consumer (e.g. workqueue) */
+static bool mb_take(struct mailbox *mb, u32 *dst)
+{
+	if (!smp_load_acquire(&mb->ready))      /* see the flag before reading data */
+		return false;
+	memcpy(dst, mb->payload, sizeof(mb->payload));
+	smp_store_release(&mb->ready, 0);       /* hand the buffer back */
+	return true;
+}
+```
+
+This works for exactly one producer and one consumer. With more participants, or with more complex invariants, use a spinlock — correctness beats cleverness.
+
+## When atomics are not enough
+
+- Updating **two related variables** consistently (e.g. head and count) → lock.
+- Check-then-act sequences that are not a single cmpxchg → lock.
+- Anything that sleeps → mutex.
+
+## Testing and debugging
+
+- **KCSAN** (`CONFIG_KCSAN`) detects data races, e.g. plain accesses that should be `READ_ONCE`.
+- **LKMM** (`tools/memory-model/`) with herd7 can formally check small litmus tests of ordering.
+- Test on **Arm hardware** — x86's stronger memory model hides many ordering bugs.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| Counter occasionally wrong under load | Non-atomic `++` on shared variable |
+| Works on x86, flaky on Arm | Missing acquire/release or barrier |
+| `refcount_t: underflow; use-after-free` warning | Extra `put` somewhere — fix the lifetime bug |
+| Loop spinning on a flag never exits | Compiler hoisted the load — use `READ_ONCE()` |

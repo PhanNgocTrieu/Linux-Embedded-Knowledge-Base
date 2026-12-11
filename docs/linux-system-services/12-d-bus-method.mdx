@@ -1,0 +1,161 @@
+---
+title: D-Bus Method
+description: D-Bus method calls end to end — synchronous and asynchronous calls, timeouts, errors, asynchronous method handling in services, interactive authorization, calling methods from C, Python and the command line, and designing methods for long-running operations.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Call D-Bus methods synchronously and asynchronously with sd-bus and from scripts.
+  - Handle timeouts and named errors robustly.
+  - Implement asynchronous method replies in a service.
+  - Design methods for long-running operations without blocking clients.
+related:
+  - linux-system-services/d-bus-message
+  - linux-system-services/d-bus-signal
+  - linux-system-services/d-bus-service
+  - linux-system-services/service-management
+references:
+  - sd_bus_call_method(3) manual page — https://www.freedesktop.org/software/systemd/man/latest/sd_bus_call_method.html
+  - D-Bus Specification, "Method calls" — https://dbus.freedesktop.org/doc/dbus-specification.html
+  - busctl(1) manual page — https://www.freedesktop.org/software/systemd/man/latest/busctl.html
+---
+
+## Overview
+
+A **method call** is a request/response exchange: the caller sends a `METHOD_CALL` and receives a `METHOD_RETURN` or `ERROR` with the matching reply serial. The default timeout is **25 seconds**. Blocking for a reply is simple but dangerous in event-driven programs; asynchronous calls avoid freezing the caller.
+
+## Call flow
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant B as Broker
+  participant S as Service
+  C->>B: METHOD_CALL serial=7 SetRole("device")
+  B->>S: deliver
+  alt success
+    S-->>C: METHOD_RETURN reply_serial=7
+  else failure
+    S-->>C: ERROR com.example.UsbManager1.Error.SwapRejected reply_serial=7
+  else no reply within timeout
+    C->>C: org.freedesktop.DBus.Error.NoReply (client-side timeout)
+  end
+```
+
+## Command line
+
+```bash
+busctl --system call com.example.UsbManager1 /com/example/UsbManager1/ports/port0 \
+  com.example.UsbManager1.Port SetRole s device
+busctl --system --timeout=60 call ...                # custom timeout
+gdbus call --system -d org.freedesktop.systemd1 -o /org/freedesktop/systemd1 \
+  -m org.freedesktop.systemd1.Manager.GetUnit "usb-manager.service"
+dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+  org.freedesktop.DBus.ListNames
+```
+
+## Synchronous call (C)
+
+```c
+sd_bus_error err = SD_BUS_ERROR_NULL;
+sd_bus_message *reply = NULL;
+int r = sd_bus_call_method(bus, "com.example.UsbManager1",
+			   "/com/example/UsbManager1/ports/port0",
+			   "com.example.UsbManager1.Port", "SetRole",
+			   &err, &reply, "s", "device");
+if (r < 0) {
+	if (sd_bus_error_has_name(&err, "com.example.UsbManager1.Error.SwapRejected"))
+		fprintf(stderr, "partner refused: %s\n", err.message);
+	else
+		fprintf(stderr, "call failed: %s\n", err.message ? err.message : strerror(-r));
+}
+sd_bus_error_free(&err);
+sd_bus_message_unref(reply);
+```
+
+## Asynchronous call (C)
+
+```c
+static int on_reply(sd_bus_message *reply, void *userdata, sd_bus_error *ret_error)
+{
+	const sd_bus_error *e = sd_bus_message_get_error(reply);
+
+	if (e)
+		fprintf(stderr, "SetRole failed: %s\n", e->message);
+	else
+		printf("SetRole done\n");
+	return 0;
+}
+
+sd_bus_call_method_async(bus, NULL, "com.example.UsbManager1",
+			 "/com/example/UsbManager1/ports/port0",
+			 "com.example.UsbManager1.Port", "SetRole",
+			 on_reply, NULL, "s", "device");
+/* the event loop (sd_event / sd_bus_process) dispatches on_reply later */
+```
+
+## Python client
+
+```python title="Using dbus-next (asyncio)"
+import asyncio
+from dbus_next.aio import MessageBus
+from dbus_next import BusType
+
+async def main():
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    path = '/com/example/UsbManager1/ports/port0'
+    intro = await bus.introspect('com.example.UsbManager1', path)
+    obj = bus.get_proxy_object('com.example.UsbManager1', path, intro)
+    port = obj.get_interface('com.example.UsbManager1.Port')
+    await port.call_set_role('device')
+    print('role:', await port.get_role())
+
+asyncio.run(main())
+```
+
+## Asynchronous handling in a service
+
+A method whose work takes time (a USB role swap may take seconds) should not block the service's event loop. Keep a reference to the call message and reply later:
+
+```c title="Deferred reply"
+static int method_set_role(sd_bus_message *m, void *userdata, sd_bus_error *err)
+{
+	struct port *p = userdata;
+	const char *role;
+	int r = sd_bus_message_read(m, "s", &role);
+
+	if (r < 0)
+		return r;
+	if (p->pending_call)
+		return sd_bus_error_set(err, "com.example.UsbManager1.Error.Busy", "swap in progress");
+	p->pending_call = sd_bus_message_ref(m);   /* keep the call */
+	start_role_swap(p, role);                   /* returns immediately */
+	return 1;                                   /* reply will be sent later */
+}
+
+/* called from the state machine when the swap finishes */
+static void role_swap_done(struct port *p, int result)
+{
+	if (result < 0)
+		sd_bus_reply_method_errorf(p->pending_call, "com.example.UsbManager1.Error.SwapRejected",
+					   "swap failed: %s", strerror(-result));
+	else
+		sd_bus_reply_method_return(p->pending_call, "");
+	p->pending_call = sd_bus_message_unref(p->pending_call);
+}
+```
+
+If operations may exceed the caller's timeout, return immediately with an operation ID or object path (the "job" pattern, like systemd's `StartUnit` returning a job path) and report completion with a signal.
+
+## Interactive authorization
+
+Callers may set `ALLOW_INTERACTIVE_AUTHORIZATION` (`busctl --allow-interactive-authorization=yes`) so a polkit agent can prompt the user; services must then allow long timeouts for those calls.
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `Connection timed out` / `NoReply` after 25 s | Service blocked or never replied (forgot deferred reply) |
+| `UnknownMethod` | Wrong interface/member/path, or method not exported on that object |
+| `AccessDenied` | Bus policy, polkit, or service-side credential checks |
+| GUI freezes | Synchronous calls on the UI thread — use async |

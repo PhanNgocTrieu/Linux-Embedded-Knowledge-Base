@@ -1,0 +1,134 @@
+---
+title: D-Bus Architecture
+description: D-Bus in depth — the system and session buses, the broker (dbus-daemon, dbus-broker), connections and unique/well-known names, the object model (objects, interfaces, members), message routing, security policy and polkit, activation, and how D-Bus fits into embedded product architectures.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Explain the bus/broker model and the difference between system and session buses.
+  - Describe names, objects, interfaces and members and how they address communication.
+  - Understand message routing, match rules, policy and activation.
+  - Decide how to structure services and APIs in a product with D-Bus.
+related:
+  - linux-fundamentals/d-bus
+  - linux-system-services/d-bus-message
+  - linux-system-services/d-bus-interface
+  - linux-system-services/d-bus-service
+  - usb-development/usb-manager-architecture
+references:
+  - D-Bus Specification — https://dbus.freedesktop.org/doc/dbus-specification.html
+  - freedesktop.org, "D-Bus Tutorial" — https://dbus.freedesktop.org/doc/dbus-tutorial.html
+  - dbus-broker project documentation — https://github.com/bus1/dbus-broker/wiki
+  - sd-bus(3) manual page — https://www.freedesktop.org/software/systemd/man/latest/sd-bus.html
+---
+
+## Overview
+
+[D-Bus](/docs/linux-fundamentals/d-bus) was introduced in Module 01. This series covers it in depth because nearly every embedded Linux product with multiple daemons — automotive infotainment, routers, smart displays — uses D-Bus as its system-level IPC: systemd, NetworkManager, BlueZ, UPower, ModemManager, and product daemons such as a USB manager all expose D-Bus APIs.
+
+## Bus model
+
+```mermaid
+flowchart TB
+  subgraph SystemBus["System bus (/run/dbus/system_bus_socket)"]
+    BR["Broker<br/>(dbus-daemon or dbus-broker)"]
+  end
+  A["usb-manager<br/>:1.42, com.example.UsbManager1"] <--> BR
+  B["HMI app<br/>:1.57"] <--> BR
+  C["systemd<br/>org.freedesktop.systemd1"] <--> BR
+  D["BlueZ<br/>org.bluez"] <--> BR
+  BR --- POL["Policy (XML in /usr/share/dbus-1/system.d)<br/>+ polkit for fine-grained authorization"]
+```
+
+| Bus | Scope | Typical clients |
+|---|---|---|
+| **System bus** | One per system | System daemons, privileged services, product services |
+| **Session bus** | One per user login session | Desktop/HMI apps of that user |
+| Private/peer-to-peer | Direct connection, no broker | Special cases (systemd's private socket to systemctl) |
+
+**Brokers**: the reference `dbus-daemon`, and **dbus-broker** (higher performance, used by Fedora/Arch and many embedded builds). Both implement the same protocol and policy semantics.
+
+## Names
+
+- **Unique name**: assigned by the bus at connection, e.g. `:1.42`; never reused during the bus lifetime.
+- **Well-known name**: requested by a service, e.g. `com.example.UsbManager1`, `org.freedesktop.NetworkManager`. Reverse-DNS, ownership can be queued and handed over (`ReplaceExisting`, `AllowReplacement` flags).
+- Clients address the well-known name; the bus routes to the current owner. `NameOwnerChanged` signals tell clients when a service appears or disappears.
+
+## Object model
+
+```mermaid
+flowchart LR
+  SVC["Service com.example.UsbManager1"] --> O1["Object /com/example/UsbManager1"]
+  SVC --> O2["Object /com/example/UsbManager1/port0"]
+  O1 --> I1["Interface com.example.UsbManager1<br/>methods, signals, properties"]
+  O1 --> I2["org.freedesktop.DBus.Introspectable"]
+  O1 --> I3["org.freedesktop.DBus.Properties"]
+  O2 --> I4["Interface com.example.UsbManager1.Port<br/>Role, Partner, SetRole()"]
+  O2 --> I5["org.freedesktop.DBus.Properties"]
+```
+
+| Concept | Example | Notes |
+|---|---|---|
+| Object path | `/com/example/UsbManager1/port0` | Hierarchical, like files |
+| Interface | `com.example.UsbManager1.Port` | Named contract (methods, signals, properties) |
+| Member | `SetRole`, `RoleChanged`, `Role` | Method, signal or property |
+| Standard interfaces | `Introspectable`, `Properties`, `Peer`, `ObjectManager` | Implemented by bindings |
+
+A full call is addressed as *(destination name, object path, interface, member)*.
+
+## Message routing
+
+```mermaid
+sequenceDiagram
+  participant C as Client :1.57
+  participant B as Broker
+  participant S as Service :1.42 (com.example.UsbManager1)
+  C->>B: METHOD_CALL dest=com.example.UsbManager1 path=/com/example/UsbManager1/port0 SetRole("device")
+  B->>B: resolve owner, check policy
+  B->>S: deliver (sender=:1.57)
+  S-->>B: METHOD_RETURN reply_serial=n
+  B-->>C: deliver reply
+  S->>B: SIGNAL RoleChanged("device") (no destination)
+  B->>C: deliver to all connections with matching match rules
+```
+
+Signals are broadcast to connections that registered **match rules** (`AddMatch`, e.g. `type='signal',interface='com.example.UsbManager1.Port'`). Message types are detailed in [D-Bus Message](/docs/linux-system-services/d-bus-message).
+
+## Security
+
+- **Bus policy** (XML): who may own a name and who may send to which destination/interface/member. Default for the system bus is deny-by-default for sending to services unless their policy allows it.
+- **Credentials**: the broker knows each peer's UID/PID/security label (SO_PEERCRED), services can query them (`GetConnectionCredentials`) to make decisions.
+- **polkit**: for fine-grained, interactive or rule-based authorization (`org.freedesktop.PolicyKit1`), e.g. "may members of group `hmi` switch USB roles?".
+
+## Activation
+
+If a message is sent to a well-known name with no owner, the bus can **start** the service: it looks up `/usr/share/dbus-1/system-services/com.example.UsbManager1.service` and (with systemd) asks systemd to start the unit named in `SystemdService=`. Details in [D-Bus Service](/docs/linux-system-services/d-bus-service).
+
+## Tools
+
+```bash
+busctl list                                         # names on the system bus
+busctl tree com.example.UsbManager1
+busctl introspect com.example.UsbManager1 /com/example/UsbManager1
+busctl monitor com.example.UsbManager1              # watch traffic (root)
+dbus-monitor --system "type='signal',sender='org.freedesktop.systemd1'"
+gdbus introspect --system -d org.freedesktop.systemd1 -o /org/freedesktop/systemd1
+```
+
+## Design guidance for products
+
+| Guideline | Reason |
+|---|---|
+| One well-known name per daemon, versioned interfaces (`...1`, `...2`) | Evolve APIs without breaking clients |
+| Model state as **properties** with `PropertiesChanged`, events as **signals** | Clients can both query and observe |
+| Avoid large payloads (> ~1 MB) and high-frequency traffic | D-Bus is a control plane; use sockets, shared memory, or files for bulk data |
+| Asynchronous handling in services | Never block the bus connection's event loop |
+| Introspection XML checked into the repo | Contracts reviewed like code |
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `org.freedesktop.DBus.Error.AccessDenied` | Bus policy denies send/own |
+| `ServiceUnknown` | Service not running and no activation file |
+| `NoReply` / timeout | Service blocked or deadlocked (synchronous call to itself) |

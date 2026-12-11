@@ -1,0 +1,143 @@
+---
+title: Process Creation
+description: How processes are born, run and die — clone(), copy-on-write, process termination, exit status, waiting for children, and modern alternatives such as posix_spawn and pidfd.
+difficulty: Intermediate
+kernelVersion: "6.12 LTS"
+lastUpdated: 2026-12-11
+objectives:
+  - Describe what the kernel does when a process is created (kernel_clone, copy-on-write).
+  - Terminate processes correctly and decode exit statuses.
+  - Reap children with waitpid() and SIGCHLD, avoiding zombies.
+  - Choose between fork/exec, vfork, posix_spawn and pidfd APIs.
+related:
+  - linux-system-programming/fork-and-exec
+  - linux-fundamentals/process-management
+  - linux-system-programming/signals
+  - linux-kernel/virtual-memory
+references:
+  - Michael Kerrisk, The Linux Programming Interface — Ch. 24 "Process Creation", Ch. 25 "Process Termination", Ch. 26 "Monitoring Child Processes", Ch. 28 "Process Creation and Program Execution in More Detail"
+  - W. Richard Stevens, Stephen Rago, APUE 3rd ed. — Ch. 8 "Process Control"
+  - Robert Love, Linux Kernel Development, 3rd ed. — Ch. 3 "Process Creation"
+  - kernel/fork.c in the kernel source tree
+  - pidfd_open(2) — https://man7.org/linux/man-pages/man2/pidfd_open.2.html
+---
+
+## Overview
+
+Every process on Linux except the very first is created by another process. The classic Unix model splits creation into two steps — **fork** (duplicate the caller) and **exec** (replace the program) — which is covered in detail in [fork() and exec()](/docs/linux-system-programming/fork-and-exec). This page focuses on the whole **life cycle**: creation inside the kernel, termination, and how parents learn about their children's fate.
+
+## Life cycle
+
+```mermaid
+sequenceDiagram
+  participant P as Parent
+  participant K as Kernel
+  participant C as Child
+  P->>K: fork() / clone()
+  K->>K: kernel_clone(): copy_process()<br/>dup task_struct, mm (COW), files, sighand
+  K-->>P: returns child PID
+  K-->>C: returns 0
+  C->>K: execve("/usr/bin/app") (optional)
+  C->>K: exit(status) / killed by signal
+  K->>K: release memory, close fds,<br/>state = EXIT_ZOMBIE
+  K-->>P: SIGCHLD
+  P->>K: waitpid(pid, &status, 0)
+  K-->>P: status, child fully released
+```
+
+## How the kernel creates a process
+
+All creation APIs — `fork()`, `vfork()`, `clone()`, `clone3()` and `pthread_create()` — end in `kernel_clone()` in `kernel/fork.c`, which calls `copy_process()`:
+
+1. Allocate a new `task_struct` and kernel stack (`dup_task_struct()`).
+2. Check limits (`RLIMIT_NPROC`, `pid_max`, cgroup `pids.max`).
+3. Copy or share each resource depending on `CLONE_*` flags: credentials, open files (`copy_files`), filesystem info, signal handlers, namespaces, **memory** (`copy_mm`).
+4. Allocate a PID in each PID namespace.
+5. Make the task runnable (`wake_up_new_task()`), placing it on a run queue.
+
+### Copy-on-write (COW)
+`fork()` does **not** copy the parent's memory. `copy_mm()` duplicates the page tables and marks all writable private pages **read-only** in both processes. When either process writes, the MMU raises a page fault; the kernel then copies just that page. A `fork()` followed immediately by `exec()` therefore copies almost nothing. Details: [Virtual Memory](/docs/linux-kernel/virtual-memory).
+
+## Termination
+
+A process ends by:
+- returning from `main()` or calling `exit()` — runs `atexit` handlers, flushes stdio buffers, then calls `_exit()`;
+- calling `_exit()` directly — no user-space cleanup (use it in a child after a failed `exec`);
+- being killed by a signal (`SIGKILL`, `SIGSEGV`, `SIGABRT`…).
+
+The kernel then closes all descriptors, releases memory, re-parents the children, and keeps a minimal **zombie** entry holding the exit status until the parent collects it.
+
+## Implementation: waiting for children
+
+```c title="spawn_and_wait.c"
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void)
+{
+	pid_t pid = fork();
+	if (pid < 0) { perror("fork"); return 1; }
+
+	if (pid == 0) {                       /* child */
+		execlp("ls", "ls", "-l", "/dev/ttyS0", (char *)NULL);
+		perror("execlp");                 /* only reached if exec failed */
+		_exit(127);                       /* _exit: don't flush parent's stdio buffers twice */
+	}
+
+	int status;
+	if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); return 1; }
+
+	if (WIFEXITED(status))
+		printf("child exited with %d\n", WEXITSTATUS(status));
+	else if (WIFSIGNALED(status))
+		printf("child killed by signal %d%s\n", WTERMSIG(status),
+		       WCOREDUMP(status) ? " (core dumped)" : "");
+	return 0;
+}
+```
+
+| Macro | Meaning |
+|---|---|
+| `WIFEXITED(s)` / `WEXITSTATUS(s)` | Normal exit and its 8-bit code |
+| `WIFSIGNALED(s)` / `WTERMSIG(s)` | Killed by a signal, which one |
+| `WIFSTOPPED(s)` / `WSTOPSIG(s)` | Stopped (needs `WUNTRACED`) |
+
+The shell shows a signal death as `128 + signal`: exit code 139 = 128 + 11 (`SIGSEGV`).
+
+### Reaping asynchronously
+Event-driven daemons should not block in `waitpid()`. Options:
+- `SIGCHLD` handler that loops `while (waitpid(-1, &st, WNOHANG) > 0)`.
+- `signalfd()` for `SIGCHLD` inside an `epoll` loop.
+- **pidfd** (Linux 5.3+): `pidfd_open(pid, 0)` returns a descriptor that becomes readable when the process exits — no signal races, works with `epoll`.
+
+## Choosing a creation API
+
+| API | Use when |
+|---|---|
+| `fork()` + `exec*()` | General case; flexible setup between the two (redirect fds, change dir, drop privileges) |
+| `posix_spawn()` | You only need to run a program with simple setup; on Linux glibc implements it with `clone(CLONE_VM \| CLONE_VFORK)`, fast even for huge parents |
+| `vfork()` | Legacy; child shares memory and parent is suspended until exec — easy to misuse |
+| `clone3()` | Fine-grained control (containers, new namespaces, pidfd at creation) |
+| `pthread_create()` | You need a thread, not a process |
+
+On memory-constrained embedded systems a large process (e.g. a Qt HMI with 500 MB mapped) calling `fork()` must duplicate its page tables, which takes time and can fail under strict overcommit. Prefer `posix_spawn()` to launch helper programs from big processes.
+
+## Linux commands
+
+```bash
+strace -f -e trace=clone,clone3,execve,wait4,exit_group bash -c 'ls >/dev/null'
+cat /proc/sys/kernel/pid_max           # largest PID
+ulimit -u                              # max processes per user
+cat /sys/fs/cgroup/system.slice/myapp.service/pids.max
+```
+
+## Common problems
+
+| Symptom | Cause |
+|---|---|
+| `fork: Resource temporarily unavailable` (EAGAIN) | `RLIMIT_NPROC`, cgroup `pids.max` or `pid_max` reached; a fork bomb or leak |
+| `fork: Cannot allocate memory` | Overcommit policy (`vm.overcommit_memory=2`) and a large parent |
+| Output printed twice | stdio buffer duplicated by `fork()`; `fflush()` before fork, `_exit()` in child |
+| Zombies accumulate | Parent never reaps — add `SIGCHLD` handling or a pidfd |
